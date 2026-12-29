@@ -122,10 +122,19 @@ A given value is a pin that lasts one request (`barca docs pins`):
   refuses the request. One whose recorded file is not on this machine's disk (evicted, or
   recorded only in a remote store) refuses it too, naming `barca get NODE` to bring it back:
   an evaluation fetches nothing from a store, and does not read a result `barca gc` moved
-  into a pack when the result is recorded at a store.
+  into a pack when the result is recorded at a store. With a `file://` store the recorded
+  file is on this machine and is read. An input computed again since (`barca get --refresh
+  NODE`, also when its code is unchanged and its run hash the same) is another input: what
+  was evaluated from its earlier result is not a cache hit.
 - **Several targets are one evaluation**: a node two targets read is computed once.
 - **Nothing changes for anyone else.** No pin is recorded, no run of the project reads the
   given value or a result computed from it, and a schedule's tick is unaffected.
+- **Nothing leaves the scratch.** No `@sink` is written, of a node computed (one with a sink
+  is refused) or of an input read as recorded: an evaluation runs with sinks off whatever
+  `--sinks`, `BARCA_SINKS` or barca.toml say. Nothing is sent to a telemetry integration,
+  whatever `BARCA_TELEMETRY`, `BARCA_SLACK_WEBHOOK_URL` and the `DD_*` variables switch on:
+  no Slack post for a failed evaluation, no Datadog trace of the run or of a step. On a
+  server too.
 
 ## What may be evaluated
 
@@ -143,6 +152,7 @@ and the rule, and nothing runs.
 | An input outside the slice with no recorded result, or whose file is not on this disk | An evaluation never computes or fetches an input |
 | A given node no target reads; a target that reads no given node (use `barca get`); a target that is itself given; a node given twice | Most often a misspelled name |
 | A value over 16 MiB | An evaluation is for values the size of a request |
+| A JSON value holding an integer outside -9223372036854775808 to 18446744073709551615 | It would be read as a float and reach the step rounded (`12345678901234567890123` as `1.2345678901234568e+22`); give it as a string, or as a float (`...0.0`) if the rounding is meant |
 | No target, or no `--given` | Without a given value there is nothing to evaluate |
 
 Targets are named as for `barca get`: a task is refused, an unknown name and a name that
@@ -151,9 +161,16 @@ matches several nodes are the errors `get` gives (name one by its full id, `pipe
 ## Values
 
 - `--given NODE=@path` reads a file: `.json`, `.parquet` or `.csv` by its extension; any other
-  extension is refused. The path is relative to the directory the command is typed in.
+  extension is refused. The path is relative to the directory the command is typed in. It
+  must be a regular file of at most 16 MiB, which is checked before it is read.
 - `--given NODE=<json>` is an inline JSON value: `--given threshold=0.75`, or quoted for your
-  shell, `--given 'raw_form={"email": "ada@example.com", "age": 36}'`.
+  shell, `--given 'raw_form={"email": "ada@example.com", "age": 36}'`. The entry is split at
+  its first `=`, and only a value that starts with `@` is a file: `--given 's="k=@v"'` gives
+  the string `k=@v`.
+- A JSON value reaches the step as barca stores it: compact, with the keys of every object
+  in sorted order (a step that depends on the order of a dict's keys sees them sorted).
+  Integers from -9223372036854775808 to 18446744073709551615 are kept exactly; one outside
+  that range refuses the request.
 - A node that writes json takes a JSON value. A node that writes parquet or csv takes a file in
   that format, or its rows as a JSON list of objects, which barca writes in the node's format
   (this needs pyarrow). A file must load: a `.parquet` that is not one is refused.
@@ -265,7 +282,7 @@ The request (unknown fields are refused):
 | Field | |
 |---|---|
 | `targets` | Required, not empty: the assets to return |
-| `given` | Required, not empty: node to JSON value; a list of row objects for a node that writes a table |
+| `given` | Required, not empty: node to JSON value; a list of row objects for a node that writes a table. A node written twice is refused (400), not read as its last value |
 | `files` | Optional: the deployed files to read; all of them when absent or empty |
 | `queue` | `"next"` (default) or `"first"` |
 | `timeout_seconds` | Default 60; more than 0, at most 86400. Counted from when the request is accepted, time in the queue included |
@@ -279,17 +296,19 @@ still `200`**, with `"status": "failed"`: check `status`, not only the status co
 With `"wait": false` the answer is `202` with `run_id`, `status`, `position`, `queue` and
 `waiting_for`; the result is `run.outcome` of `GET /runs/{run_id}`, for as long as the server
 keeps the run in memory (the values are not recorded, so a restarted server has the run
-without them). The timeout applies all the same.
+without them). The timeout applies all the same. Who else can read that outcome is under
+"What a server keeps" below.
 
 | Status | When |
 |---|---|
-| 400 | A body that is not the request; no target or no given value; `"queue": "last"`; a timeout out of range; a slice that cannot be evaluated; an input outside the slice with no recorded result |
-| 403 | A read-only server; `"queue": "first"` without `[server] queue_first`; a given node not in `[server] given` (checked before the graph is read, so also for a name that is no node) |
+| 400 | A body that is not the request; no target or no given value; a node given twice; a value with an integer outside 64 bits; `"queue": "last"`; a timeout out of range; a slice that cannot be evaluated; an input outside the slice with no recorded result |
+| 403 | A read-only server (before the body is read, so whatever the body is); `"queue": "first"` without `[server] queue_first`; a given node not in `[server] given` (checked before the graph is read, so also for a name that is no node) |
 | 404 | An unknown target or given node |
 | 409 | A name that matches several nodes; an evaluation another request cancelled |
 | 413 | A body over 64 MiB, or one value over 16 MiB |
-| 503 | The server is shutting down |
-| 504 | The timeout: the evaluation was cancelled; the message names the run id, and the run is recorded `failed` |
+| 429 | The evaluations of this server that have not finished already hold 256 MiB of given values; `Retry-After` is set |
+| 503 | The server is shutting down: a new request, and a request that was waiting for an evaluation the stopping server cancelled |
+| 504 | The timeout: the evaluation was cancelled; the message names the run id, and the run is recorded `failed` (also when it ended in the instant after its deadline) |
 
 Errors are the usual envelope (`barca docs contract`). Three refusals depend on recorded state
 and are found once the run has started: an input outside the slice with no recorded result, a
@@ -312,8 +331,14 @@ An evaluation records in a scratch state of its own, never in the project's:
 (`.barca/envs/<env>/evaluate/` with `--env`.) Evaluations use the newest generation while it is
 under an hour old and under 1 GiB, and start a new one otherwise; a generation no evaluation
 holds any more is deleted by the next evaluation that opens the scratch. The bound is checked
-when an evaluation starts, so a generation can exceed 1 GiB by what the evaluations under way
-write, and the last generation stays on disk until the next evaluation, however long that is.
+when an evaluation starts, and the size is measured at most once in 30 seconds, so a
+generation can exceed 1 GiB by what the evaluations under way and those of the next 30
+seconds write, and the last generation stays on disk until the next evaluation, however long
+that is.
+
+The scratch belongs to the environment, not to a process: `barca evaluate` on this machine
+and a `barca serve` of the same project use the same one. A value evaluated here is a cache
+hit for the same value sent to the project's server, and the other way round.
 
 - **A repeated value is a cache hit only while its generation lives**: at most an hour.
 - **Nothing is written to the project's metadata database or artifacts** by an evaluation on
@@ -331,6 +356,17 @@ the memory of the server that accepted the request. So:
 
 - `barca history` and `GET /history`, `GET /runs`, the activity and the totals leave
   evaluations out unless asked: `barca history --triggered-by evaluation`.
+- **What a server keeps in memory, and who can read it.** The given values are held until
+  the run has written them to the scratch, at the latest until it ends; together, the
+  evaluations that have not finished may hold 256 MiB of them (429 past that). The values
+  returned to a request that waited are in its answer only: `GET /runs/{run_id}` and the
+  run's `run_finished` event show the outcome without `values`. With `"wait": false` the
+  values stay in the run's outcome and its `run_finished` event while the server keeps the
+  finished run in memory (an hour, less once the finished runs hold more than 64 MiB), and
+  **every caller that may read the server can read them**: there are no token scopes, and
+  `GET /runs?triggered_by=evaluation` lists the ids. The lines an evaluation's steps print
+  are in the run's events and logs (`GET /runs/{run_id}/events`, `GET /runs/{run_id}`) like any
+  run's, for the same callers: a step that prints its input prints the given value.
 - An evaluation is not resumable. A server that shuts down cancels the ones waiting in its
   queue; a running one finishes within the stop grace or ends `cancelled`. None is started
   again by the next server. After a server was killed, the next one records the evaluation
@@ -348,7 +384,11 @@ the memory of the server that accepted the request. So:
 - Values are JSON or a parquet/csv file; over HTTP and with a server, JSON only (a table as
   rows). There is no binary or multipart body.
 - No named evaluations, and no token scope: on a server, anyone who may start a run may
-  evaluate, for the nodes `[server] given` lists.
+  evaluate, for the nodes `[server] given` lists, and anyone who may read the server may
+  read the output lines of an evaluation's steps and the values of one sent with
+  `"wait": false`.
+- An integer outside 64 bits cannot be given (it is refused, not rounded). One a step
+  *returns* comes back in the answer as a float.
 - A given value and its results are plain files under `.barca/evaluate/` for up to an hour
   after the last evaluation of their generation, or until the next evaluation after that.
 - The web UI has no page for evaluations; its run lists leave them out, as the API's do by

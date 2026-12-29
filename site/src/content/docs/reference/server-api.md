@@ -475,7 +475,10 @@ or not, and never computed. A step that fails still answers `200`, with `"status
 The evaluation is a run in the queue (`"queue": "first"` where the server allows it), is
 cancelled when the client disconnects or at `timeout_seconds` (default 60, answer `504`), and
 is recorded without its values, with `triggered_by: "evaluation"`; run lists leave it out
-unless asked (`?triggered_by=evaluation`). It cannot be replayed (`409`). The fields, every
+unless asked (`?triggered_by=evaluation`). It cannot be replayed (`409`). It writes no sink and
+reports to no telemetry integration. A node given twice, or an integer JSON cannot keep exactly
+(outside the 64-bit range), is refused (`400`); a server already holding 256 MiB of given values
+for evaluations that have not finished answers `429` with `Retry-After`. The fields, every
 status code, what may be evaluated and the limitations are on the
 [barca evaluate](/reference/cli/evaluate/#over-http) page; the schemas are `EvaluateRequest`
 and `EvaluateAnswer` in the [OpenAPI document](/reference/server-api-endpoints/).
