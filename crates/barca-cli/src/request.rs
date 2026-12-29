@@ -283,6 +283,10 @@ pub(crate) struct EvaluateRequest {
     /// Each `--given`, split at its first `=`: the node as typed and the value as typed.
     pub(crate) given: Vec<(String, String)>,
     pub(crate) env: Option<String>,
+    /// `--timeout`, or the default.
+    pub(crate) timeout: std::time::Duration,
+    /// `--queue`: `next` or `first`, with a server only.
+    pub(crate) queue: barca_service::outcome::QueuePlace,
 }
 
 /// `barca plan`.
@@ -545,7 +549,7 @@ impl Request {
                 partition: parse_partition(partition.as_deref())?,
                 plan,
             }),
-            cli @ Cli::Evaluate { .. } => evaluate(cli)?,
+            cli @ Cli::Evaluate { .. } => evaluate(cli, side)?,
             Cli::Plan {
                 files, partition, ..
             } => Request::Plan(PlanRequest {
@@ -735,15 +739,32 @@ fn get_files(
     Ok(())
 }
 
-/// `barca evaluate`: the targets, the files and each `--given NODE=VALUE`, on this machine.
-fn evaluate(cli: Cli) -> Result<Request, CliError> {
+/// `barca evaluate`: the targets, the files and each `--given NODE=VALUE`.
+fn evaluate(cli: Cli, side: Side) -> Result<Request, CliError> {
     let Cli::Evaluate {
-        args, given, env, ..
+        args,
+        given,
+        env,
+        timeout,
+        queue,
+        ..
     } = cli
     else {
         unreachable!("called for `barca evaluate`")
     };
     check_order("evaluate", &args)?;
+    let queue = queue_place("evaluate", queue, side)?;
+    if queue == barca_service::outcome::QueuePlace::Last {
+        return Err(CliError::from_prose(
+            ErrorKind::Usage,
+            "error: --queue last is not taken by `barca evaluate`: an evaluation is waited for, \
+             and one queued behind every scheduled run would time out\nLeave out --queue (next: \
+             ahead of the scheduled runs that wait), or pass --queue first where the server \
+             allows it.",
+        ));
+    }
+    let timeout = barca_service::evaluate::timeout_of(timeout, "--timeout")
+        .map_err(|e| CliError::from_prose(ErrorKind::Usage, format!("error: {e}")))?;
     let (target, files) = split_targets_files(args);
     let targets = targets_arg(target.as_deref())?;
     if targets.is_empty() {
@@ -752,12 +773,18 @@ fn evaluate(cli: Cli) -> Result<Request, CliError> {
             crate::input::EVALUATE_USAGE
         )));
     }
-    check_py_files("evaluate", &files, None)?;
-    if files.is_empty() {
-        return Err(usage_error(&format!(
-            "error: no .py files provided\n\n{}",
-            crate::input::EVALUATE_USAGE
-        )));
+    match side {
+        // No files: every file the server has deployed.
+        Side::Server => server_files("evaluate", &files, None)?,
+        Side::Here => {
+            check_py_files("evaluate", &files, None)?;
+            if files.is_empty() {
+                return Err(usage_error(&format!(
+                    "error: no .py files provided\n\n{}",
+                    crate::input::EVALUATE_USAGE
+                )));
+            }
+        }
     }
     let given = given
         .into_iter()
@@ -777,6 +804,8 @@ fn evaluate(cli: Cli) -> Result<Request, CliError> {
         files,
         given,
         env,
+        timeout,
+        queue,
     }))
 }
 

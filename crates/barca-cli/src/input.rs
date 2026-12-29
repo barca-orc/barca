@@ -456,6 +456,7 @@ pub(crate) fn server_flags(cli: &Cli) -> Option<&ServerFlags> {
         | Cli::Pause { server, .. }
         | Cli::Resume { server, .. }
         | Cli::Gc { server, .. }
+        | Cli::Evaluate { server, .. }
         | Cli::Sql { server, .. } => Some(server),
         _ => None,
     }

@@ -304,10 +304,10 @@ pub(crate) async fn perform(
             )
             .await
         }
+        Request::Evaluate(request) => super::evaluate(server, request, ctx).await,
         Request::Doctor(_)
         | Request::Plan(_)
         | Request::Graph(_)
-        | Request::Evaluate(_)
         | Request::State(_)
         | Request::Serve(_) => {
             unreachable!("only the commands a server has a route for reach here")

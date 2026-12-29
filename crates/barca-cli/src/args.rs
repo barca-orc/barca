@@ -324,6 +324,10 @@ Examples:
   barca evaluate scored --given rows=@rows.json                  # or its rows as a JSON list of objects
   barca evaluate validated --given raw_form=@form.json --env staging   # read the other inputs as that environment recorded them
   barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
+  barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
+  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)
+  barca evaluate validated --given raw_form=@form.json --server --queue first   # ahead of every run waiting in the server's queue ([server] queue_first)
+  barca evaluate validated --given raw_form=@form.json --local   # on this machine, though a `barca serve` is running in this project
 
 More: barca docs evaluate";
 
@@ -939,6 +943,21 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Read the other inputs from this environment's results", long_help = None)]
         env: Option<String>,
+        /// How long the evaluation may take, in seconds (a fraction is allowed; at most
+        /// 86400). Past it the evaluation is cancelled and the command fails (exit 3). On a
+        /// server the time it waits in the run queue counts
+        #[arg(long, value_name = "SECONDS")]
+        #[arg(help = "Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)", long_help = None)]
+        timeout: Option<f64>,
+        /// Where the evaluation joins a server's run queue: `next` (the default) or `first`,
+        /// ahead of every waiting run (refused unless the server sets `[server] queue_first`).
+        /// `last` is refused: an evaluation is waited for. A usage error when the command
+        /// runs on this machine
+        #[arg(long, value_enum, value_name = "PLACE")]
+        #[arg(help = "On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused", long_help = None)]
+        queue: Option<QueueArg>,
+        #[command(flatten)]
+        server: ServerFlags,
     },
     /// Plan or run a local graph document (experimental)
     #[command(after_help = quick_help("graph", GRAPH_HELP), after_long_help = GRAPH_HELP, long_about = None)]

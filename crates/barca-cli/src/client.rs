@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod doctor;
+mod evaluate;
 mod follow;
 mod gc;
 mod inspect;
@@ -57,6 +58,7 @@ mod tests;
 mod transport;
 
 pub(crate) use doctor::doctor_checks;
+use evaluate::evaluate;
 use gc::gc;
 use inspect::{
     activity, history, list, partition_keys, pause, pause_schedule, queue, resume, rollup,

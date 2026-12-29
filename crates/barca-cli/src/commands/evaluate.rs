@@ -51,6 +51,18 @@ pub(crate) async fn perform(request: EvaluateRequest, python: &Path) -> Result<(
         .collect();
     let dag = std::sync::Arc::new(barca_service::load::build_dag(&files, python).await?);
     let (events, log_task) = user_logs(false);
+    // `--timeout`: past it the run is cancelled as Ctrl-C cancels it, and the command fails
+    // with the timeout instead of as a cancelled command.
+    let interrupt = cancel_on_ctrl_c();
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = tokio::spawn({
+        let (interrupt, timed_out, limit) = (interrupt.clone(), timed_out.clone(), request.timeout);
+        async move {
+            tokio::time::sleep(limit).await;
+            timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+            interrupt.interrupt();
+        }
+    });
     let result = barca_service::evaluate::evaluate(
         &cfg,
         dag,
@@ -61,15 +73,24 @@ pub(crate) async fn perform(request: EvaluateRequest, python: &Path) -> Result<(
             files: &files,
         },
         Run {
-            interrupt: cancel_on_ctrl_c(),
+            interrupt,
             event_tx: Some(events),
             agent_mode: false,
             options: Default::default(),
         },
     )
     .await;
+    watchdog.abort();
     let _ = log_task.await;
-    let evaluation = result?;
+    let evaluation = match result {
+        Err(BarcaError::Cancelled) if timed_out.load(std::sync::atomic::Ordering::SeqCst) => {
+            return Err(barca_service::evaluate::timed_out(
+                request.timeout,
+                "--timeout",
+            ));
+        }
+        other => other?,
+    };
     barca_service::outln!(
         "{}",
         serde_json::to_string_pretty(&evaluation)

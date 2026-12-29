@@ -106,6 +106,9 @@ pub(crate) static ROUTES: &[Route] = &[
     route("pin", Named::Runs, true, Configured::Answers, true),
     route("unpin", Named::Runs, true, Configured::Answers, true),
     route("gc", Named::Runs, true, Configured::No, true),
+    // Experimental. A configured server is not used unless it is named: without `--server`
+    // the evaluation reads this machine's own results.
+    route("evaluate", Named::Runs, true, Configured::No, true),
     route("doctor", Named::Checks, false, Configured::Checks, true),
     // It records a run in this machine's history.
     Route {
@@ -127,8 +130,6 @@ pub(crate) static ROUTES: &[Route] = &[
     },
     local("plan"),
     local("graph"),
-    // Stage 1 of the experiment: on this machine only.
-    local("evaluate"),
     local("state"),
     local("serve"),
     local("tokens"),
@@ -197,7 +198,7 @@ fn flag_commands() -> String {
             names.push(route.name);
         }
     }
-    // The sentence ends with `gc and doctor`.
+    // The sentence ends with `evaluate and doctor`.
     match names.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => names.join(""),
