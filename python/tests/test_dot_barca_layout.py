@@ -32,6 +32,11 @@ def frame() -> pd.DataFrame:
     return pd.DataFrame({"a": [1, 2]})
 
 
+@asset(inputs={"squares": squares})
+def doubled(squares: list) -> list:
+    return [2 * x for x in squares]
+
+
 @asset(partitions={"k": partitions(["a", "b"])})
 def keyed(k: str) -> str:
     return k
@@ -76,10 +81,14 @@ def test_top_level_entries_are_in_the_spec(tmp_path):
     barca(project, env, "history")
     barca(project, env, "gc")
     barca(project, env, "get", "keyed", "p.py", "--env", "dev")
+    # An evaluation writes its scratch state, in the default environment and in a named one.
+    barca(project, env, "evaluate", "doubled", "p.py", "--given", "squares=[1, 2]")
+    barca(project, env, "evaluate", "doubled", "p.py", "--given", "squares=[3]", "--env", "dev")
 
     patterns = spec_entries()
     found = sorted(p.name for p in (project / ".barca").iterdir())
     unnamed = [name for name in found if not any(p.match(name) for p in patterns)]
     assert not unnamed, f"not in {SPEC.name}: {unnamed} (found {found})"
     # The run wrote what the spec says such a run writes.
-    assert {"metadata.db", "artifacts", "backups", "envs", ".gitignore"} <= set(found)
+    assert {"metadata.db", "artifacts", "backups", "envs", ".gitignore", "evaluate"} <= set(found)
+    assert (project / ".barca" / "envs" / "dev" / "evaluate").is_dir()

@@ -1,0 +1,231 @@
+# Evaluations
+
+## Scope and status
+
+Specification version: 1. Status: implemented, experimental (#1434).
+Scope: what `barca evaluate`, `barca.evaluate` and `POST /evaluate` compute and read, what they
+refuse, where they record, and what a server keeps of one. The command's flags and JSON are
+owned by the [CLI contract](../../crates/barca-cli/docs/contract.md); the route and its schemas
+by the [HTTP contract](../interfaces/server-api.openapi.yaml); the scratch directory's place
+under `.barca/` by the [layout](../interfaces/dot-barca-layout.md); the run queue, the place
+`first` and the shared capacity by [resources](resources.md); how a held node is decided by
+[cache decisions](cache-decisions.md). The manual is `barca docs evaluate`.
+
+## Entities and state
+
+An evaluation is a request with *targets* (assets to return) and *given* values (a value for
+each of one or more other nodes). It is a run with a run id.
+
+- The **slice** is every node that reads a given node, directly or through other nodes of the
+  slice, within what the targets read. The walk up from the targets stops at a given node: its
+  own inputs are not part of the request.
+- A **boundary** node is an input of a slice node that is neither given nor in the slice.
+- A **given value** is JSON, or a parquet or csv file (on this machine only). Its run hash is
+  the SHA-256 of `barca-given\0`, the format, `\0` and the bytes; JSON is hashed in its compact
+  re-serialized form, and rows converted to a table are hashed as their JSON with the table
+  format in the prefix. It never equals a computed run hash or an uploaded pin's.
+- The **scratch** is `evaluate/` beside an environment's metadata database: generations
+  `g<unix seconds>/`, each with a metadata database, an artifact directory and the given
+  values of its own. An evaluation holds a shared lock on its generation.
+- On a server, the **given values and the returned values live in the accepting process's
+  memory**, attached to the queued run.
+
+## Rules and transitions
+
+**Deciding.** A given node and each boundary node are held for the one run, as a pinned asset
+is held for every run ([cache decisions](cache-decisions.md)): the given node at the supplied
+value, a boundary node at the result the project's runs read it at (its pinned
+materialization, else its latest successful result), stale or not. Held nodes are not computed
+and nothing above them is planned. The nodes of the slice are decided through the cache
+against those held results and computed when they miss; several targets are one plan. The
+answer does not say which boundary inputs were stale.
+
+**Refusing.** A request is refused as a usage error, naming the node and the rule, before
+anything runs, when:
+
+- a slice node is not an asset, is partitioned, reads a `collect()`, is batched, has a sink,
+  is `deterministic=False`, is `freshness=Manual`, or is pinned;
+- a given node is not an unpartitioned asset, or writes pickle (declared, or by its latest
+  recorded result), text or yaml; or the value's format is not the node's (JSON rows for a
+  parquet or csv node are converted, not refused);
+- a boundary node is partitioned, has no recorded result, or its recorded file is not on the
+  local disk (nothing is fetched from a store, and a packed copy of a store object is not
+  resolved);
+- a given node is read by no target, a target reads no given node, a target is itself given,
+  or a node is given twice;
+- there is no target or no given value, a value is over 16 MiB, or a `@path` value has an
+  extension other than `.json`, `.parquet`, `.csv`.
+
+Targets resolve as `get` targets do, so a task, an unknown name and an ambiguous name are the
+errors of `get`.
+
+**Recording.** The run executes with the scratch as its state: its run row, its steps'
+results and their artifacts are written there, and so are the given values. The scratch has no
+ledger, no store and no backup, so nothing of an evaluation is uploaded or posted. The
+project's metadata database and artifact directory are read and not written. On this machine
+that is everything; `barca history` does not list an evaluation.
+
+**The scratch's bound.** An evaluation uses the newest generation while it is at most an hour
+old and not marked full, and starts a new one otherwise; a generation found over 1 GiB when an
+evaluation opens the scratch is marked full. Every other generation whose lock can be taken
+exclusively (no evaluation holds it) is deleted then. So a result computed from a given value
+is a cache hit for at most an hour, a generation can exceed 1 GiB by what the evaluations under
+way write, and the last generation stays until the next evaluation. `barca gc` and the size
+check after a command do not walk the scratch: it is not in the budget, not reported and
+never evicted.
+
+**On a server.** `POST /evaluate` is a mutation: authentication, `--read-only` and draining
+apply as to `POST /runs`. Each given node must be listed in `[server] given` (403 otherwise,
+checked before the names are resolved); the list is the server's and does not apply to an
+evaluation in a process of the caller's own. An evaluation joins the run queue as a requested
+run, takes a run slot and the shared capacity, and may ask for the place `first` under
+`[server] queue_first`; `last` is refused. It shares no in-flight step with another run and
+is in flight for no node of the pipeline. The request waits for the answer until
+`timeout_seconds` (default 60, at most 86400), counted from acceptance; at the deadline the
+evaluation is cancelled, recorded `failed`, and answered 504. A client that goes away while it
+waits cancels it. With `wait: false` the answer is 202 and the result is the run's outcome
+while the server keeps the run in memory.
+
+**A failed step.** The answer is still the evaluation's document: `status` is `failed`,
+`values` holds the targets that succeeded, and each target that failed or was skipped behind
+the failure names the failed node and its error. Over HTTP that is 200. The command prints the
+document and exits 1; `barca.evaluate` raises and returns no partial result.
+
+**What a server keeps.** The run's row in the project's database: `command` `evaluate`,
+`triggered_by` `evaluation`, the principal and reason, no scope, how it ended, and the outcome
+without `values`. No materialization row. Its queue row carries no value and is deleted when
+the run ends. Run lists, the activity and the totals leave evaluations out unless
+`triggered_by=evaluation` is asked for. A replay is refused (409: no recorded scope).
+
+## Invariants
+
+- **INV-EVALUATE-PROJECT-01:** An evaluation writes no result, pin, materialization row or
+  artifact into the project's own state: `get` returns afterwards what it returned before.
+
+- **INV-EVALUATE-BOUNDARY-01:** An evaluation computes only nodes of its slice. A node outside
+  it is read as recorded or the request is refused; it is never computed and never fetched.
+
+- **INV-EVALUATE-VALUES-01:** A given value and a returned value are never written to the
+  project's metadata database, the ledger, the artifact store or a backup. They exist in the
+  scratch of the machine that evaluated and, on a server, in the accepting process's memory.
+
+- **INV-EVALUATE-GIVEN-01:** A server gives a value only to a node listed in `[server] given`.
+
+- **INV-EVALUATE-PICKLE-01:** No pickle supplied by a caller is loaded: a node that writes
+  pickle cannot be given, and a `.pkl` value is refused by its extension.
+
+- **INV-EVALUATE-SCRATCH-01:** A scratch generation is not deleted while an evaluation holds
+  it, by another evaluation or by `barca gc`.
+
+## Failures and recovery
+
+Three refusals depend on recorded state and are found when the run starts, after a server has
+admitted it: a boundary node with no recorded result, a pinned slice node, and a value the
+node cannot take. A waiting request gets 400; with `wait: false` the run ends `failed`.
+
+A given or boundary file removed while the run reads it fails the evaluation with an error
+naming the node; nothing is recomputed.
+
+An evaluation is not resumable, because its values are in memory. A server that stops ends the
+evaluations waiting in its queue `cancelled` (a waiting request gets 503) and lets a running
+one finish within the stop grace or ends it `cancelled`; the next server starts none of them.
+After a killed server, the next start records the evaluation that was running as `failed`
+(`evaluation interrupted: the server stopped while it ran, ...`, an infrastructure error) and
+starts nothing.
+
+A failed step's error text is recorded with the run on a server, and may quote the data the
+step failed on.
+
+A scratch generation left by a killed process holds no lock and is deleted by the next
+evaluation.
+
+## Acceptance and evidence
+
+[The command](../../python/tests/test_evaluate.py):
+`test_one_target_is_computed_from_the_given_value`,
+`test_several_targets_are_one_evaluation_and_a_shared_node_is_computed_once`,
+`test_a_boundary_input_is_read_as_recorded_even_when_it_is_stale`,
+`test_a_boundary_input_that_never_ran_is_a_usage_error`,
+`test_the_same_value_again_is_a_cache_hit`,
+`test_the_projects_own_state_is_untouched`,
+`test_what_cannot_be_evaluated_is_a_usage_error_naming_the_node`,
+`test_a_given_value_must_be_json_or_a_data_file`,
+`test_a_pinned_node_between_the_given_value_and_the_target_is_refused`,
+`test_a_pinned_boundary_input_is_read_at_its_pin`,
+`test_a_failing_step_exits_1_and_returns_the_targets_that_succeeded`,
+`test_given_files_are_read_where_the_command_is_typed`,
+`test_a_table_is_given_as_rows_or_as_a_file_in_the_nodes_format`.
+
+[A real server](../../python/tests/test_evaluate_server.py):
+`test_an_evaluation_answers_with_the_targets_for_the_given_values`,
+`test_a_failed_step_is_an_answer_with_status_failed`,
+`test_what_cannot_be_evaluated_is_refused`,
+`test_a_name_that_matches_several_nodes_is_a_conflict`,
+`test_a_body_over_the_limit_of_the_route_is_refused_whole`,
+`test_a_read_only_server_refuses_an_evaluation`,
+`test_queue_first_is_taken_by_a_server_that_allows_it`,
+`test_an_entry_of_the_setting_that_cannot_be_given_is_a_load_error`,
+`test_without_wait_the_answer_is_the_run_and_its_result_is_read_from_it`,
+`test_at_the_timeout_the_evaluation_is_cancelled_and_the_answer_is_504`,
+`test_a_client_that_goes_away_cancels_its_evaluation`,
+`test_an_evaluation_leaves_the_projects_records_as_they_were`,
+`test_an_evaluation_and_a_run_of_the_same_step_do_not_share_it`,
+`test_an_evaluation_that_waits_is_cancelled_when_the_server_drains`,
+`test_the_command_evaluates_on_a_server_and_prints_as_it_does_here`,
+`test_local_beside_a_running_server_evaluates_on_this_machine`,
+`test_on_this_machine_the_command_has_a_timeout_and_no_queue`,
+`test_a_server_without_the_route_is_refused_before_anything_is_sent`,
+`test_the_python_function_evaluates_here`,
+`test_the_python_function_evaluates_on_a_server`.
+
+The slice, the scratch generations and the given hash:
+[the service's tests](../../crates/barca-service/src/evaluate/tests.rs). The scratch and
+`barca gc`: `the_evaluation_scratch_is_not_measured_and_never_evicted` in
+[the gc tests](../../crates/barca-store/src/gc/tests.rs). The route against the OpenAPI
+document: [the router's tests](../../crates/barca-server/tests/openapi.rs). The manual's
+example, on this machine, from Python and over HTTP: `test_evaluate_topic_example` in
+[the manual's examples](../../python/tests/test_docs_examples.py). The command's JSON:
+the `evaluate` and `evaluate_failed` snapshots of
+[the CLI contract](../../python/tests/test_cli_contract.py).
+
+Not covered by a test: a server killed while an evaluation runs (run by hand on 2026-12-29:
+the restarted server recorded it `failed` as above); a boundary result recorded
+only in a store; the scratch's deletion under concurrent evaluations in several processes
+(the service's tests cover one process).
+
+## Open questions and gaps
+
+Decided by the implementation, among the questions the proposal left open (the proposal and
+the shapes considered are in the history of PR #1435):
+
+- A stale input outside the slice is read anyway. The answer does not list which were stale,
+  which the proposal drafted.
+- A failed step over HTTP is 200 with `status: "failed"`.
+- A step of a run queued `first` goes ahead of a scheduled step past its wait bound
+  ([resources](resources.md)).
+- The scratch: generations of an hour and 1 GiB. History keeps the run without its values and
+  leaves it out of lists by default; the web UI has no view of evaluations.
+- The names: `evaluate`, `given`, `[server] given`, `"queue": "first"`.
+
+Differences from the proposal:
+
+- A repeated value is a cache hit inside a run: it still joins the queue and takes a run slot.
+  The proposal had it served without a slot, as cached reads are.
+- A run started by an evaluation is told apart by `triggered_by: "evaluation"`, not by an
+  `origin`.
+- Additional refusals: a pinned or `Manual` slice node, a given node that writes text or yaml,
+  a partitioned boundary node, a boundary result that is not on the local disk.
+- The bound on the scratch is checked when an evaluation opens it, not continuously, and no
+  timer deletes a generation: the last one stays until the next evaluation.
+
+Still open:
+
+- Partitioned nodes: giving a value for one key, and a slice that fans in.
+- Named evaluations declared in `barca.toml`, on top of this.
+- A token scope for who may call `/evaluate` and ask for `first`; today a server setting
+  decides, for every caller that may start a run.
+- Multipart or binary values over HTTP (a table is rows of JSON there).
+- Replay of an evaluation, which would need the given values kept.
+- Expiry by time: a generation's age is checked only when an evaluation starts.
+- A boundary input recorded only in a store, or packed there, is refused, not fetched.
+- The command, the route and this behavior are experimental and may change in any release.

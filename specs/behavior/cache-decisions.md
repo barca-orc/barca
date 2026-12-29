@@ -46,7 +46,10 @@ OpenAPI `Cache.reason` enum; a test keeps the code's states and reasons equal to
 
 A run (`get`, `run`, a scheduled tick) reads a held node as it is and never computes it: a
 `Manual` asset or task that is not named in `--refresh`, and an asset pinned with `barca pin`
-([freshness](freshness.md), "Freshness policy"). The status prediction (`barca status`,
+([freshness](freshness.md), "Freshness policy"). An evaluation (`barca evaluate`,
+experimental) holds nodes the same way for its one run, in memory and without a pin row: each
+given node at the supplied value and each other input of its slice at the result a run reads;
+[evaluations](evaluate.md) owns which nodes and what is refused. The status prediction (`barca status`,
 `GET /state`, `GET /nodes`, `barca.nodes`, a node's partition grid;
 `RunRules::status` in `crates/barca-decide/src/freshness.rs`) decides by the same rules:
 
