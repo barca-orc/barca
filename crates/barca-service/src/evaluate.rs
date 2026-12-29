@@ -1,4 +1,4 @@
-//! `barca evaluate` (experimental; `specs/proposals/request-inputs.md`): what the target assets
+//! `barca evaluate` (experimental; `specs/behavior/evaluate.md`): what the target assets
 //! would be if each given node had the supplied value.
 //!
 //! A given value is a pin that lasts one request. The nodes that read a given value on the way
@@ -400,7 +400,7 @@ impl Scratch {
         let root = Path::new(&cfg.db_path)
             .parent()
             .unwrap_or(Path::new("."))
-            .join("evaluate");
+            .join(barca_store::gc::EVALUATE_DIR);
         Self::open_at(cfg, &root, SCRATCH_MAX_AGE, SCRATCH_MAX_BYTES)
     }
 

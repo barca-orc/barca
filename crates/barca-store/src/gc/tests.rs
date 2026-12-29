@@ -1119,6 +1119,62 @@ async fn gc_says_what_holds_the_space_it_cannot_free() {
     );
 }
 
+/// The scratch of `barca evaluate` bounds itself and an evaluation under way reads and writes
+/// it: gc does not count it against the limit, report it or delete anything in it.
+#[tokio::test]
+async fn the_evaluation_scratch_is_not_measured_and_never_evicted() {
+    let f = Fixture::new().await;
+    let kept = f
+        .result("a.py:kept", "h1", 4000, "2026-01-01 00:00:00")
+        .await;
+    let before = f.gc(MaxSize::Off, true).await;
+    let scratch = [
+        ".barca/evaluate/g1700000000/artifacts/a.py--out/ab/abcd.json",
+        ".barca/evaluate/g1700000000/given/ffff.json",
+        ".barca/evaluate/g1700000000/metadata.db",
+        ".barca/envs/prod/evaluate/g1700000000/artifacts/a.py--out/ab/abcd.json",
+    ];
+    for rel in scratch {
+        let path = f.root().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![b'x'; 100_000]).unwrap();
+    }
+    let dry = f.gc(MaxSize::Off, true).await;
+    assert_eq!(dry.size_bytes, before.size_bytes, "{dry:?}");
+    assert_eq!(dry.budget_before_bytes, before.budget_before_bytes);
+    assert_eq!(held(&dry, "other"), held(&before, "other"));
+    assert_eq!(held(&dry, "metadata"), held(&before, "metadata"));
+    assert_eq!(
+        disk_usage_in(&f.project, MaxSize::Off).budget_bytes,
+        Some(before.budget_before_bytes)
+    );
+    // Over a limit the project's own result goes; the scratch stays.
+    let result = f.gc(MaxSize::Bytes(1), false).await;
+    assert!(!f.exists(&kept), "{result:?}");
+    for rel in scratch {
+        assert!(f.exists(rel), "{rel} was deleted: {result:?}");
+    }
+    assert!(
+        paths(&result).iter().all(|(_, p)| !p.contains("evaluate")),
+        "{result:?}"
+    );
+    // Only an environment's own `evaluate/`: the name anywhere else is a file like any other.
+    assert!(is_evaluate_scratch(
+        &f.project.barca,
+        &f.project.barca.join("evaluate")
+    ));
+    assert!(is_evaluate_scratch(
+        &f.project.barca,
+        &f.project.barca.join("envs/prod/evaluate")
+    ));
+    for elsewhere in ["sql-cache/evaluate", "envs/evaluate", "artifacts/evaluate"] {
+        assert!(!is_evaluate_scratch(
+            &f.project.barca,
+            &f.project.barca.join(elsewhere)
+        ));
+    }
+}
+
 /// The store check window (#593) lives in the same file as the survey: a survey keeps it, and
 /// it is keyed by environment, store URI and storage options.
 #[tokio::test]

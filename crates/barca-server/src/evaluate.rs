@@ -1,4 +1,4 @@
-//! `POST /evaluate` (experimental; `specs/proposals/request-inputs.md`): what the target
+//! `POST /evaluate` (experimental; `specs/behavior/evaluate.md`): what the target
 //! assets would be if each given node had the value the request supplies.
 //!
 //! An evaluation is a run of this server: it joins the run queue, takes a run slot, waits for

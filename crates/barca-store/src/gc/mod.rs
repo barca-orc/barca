@@ -63,6 +63,11 @@ const SURVEY_EVERY: Duration = Duration::from_secs(24 * 3600);
 
 /// Where lazy inputs keep the byte ranges they fetched (`barca._storage.RANGE_CACHE_DIR`).
 pub(crate) const RANGE_CACHE_DIR: &str = "range-cache";
+/// The scratch state of evaluations (`barca evaluate`), beside an environment's metadata
+/// database: `.barca/evaluate/` and `.barca/envs/<env>/evaluate/`. It bounds itself (an hour
+/// and 1 GiB a generation, `barca_service::evaluate::Scratch`), so nothing here measures it,
+/// counts it against `[cache] max_size` or deletes anything in it ([`is_evaluate_scratch`]).
+pub const EVALUATE_DIR: &str = "evaluate";
 
 /// A `sql-cache` copy or a `range-cache` directory used this recently may be in use by a query:
 /// it is not evicted.
@@ -962,6 +967,20 @@ impl Held {
     }
 }
 
+/// Whether `path` is the evaluations' scratch directory of an environment ([`EVALUATE_DIR`]):
+/// `evaluate/` directly under `.barca/` or under `.barca/envs/<env>/`.
+fn is_evaluate_scratch(barca: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(barca) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    match parts.as_slice() {
+        [name] => *name == EVALUATE_DIR,
+        [envs, _, name] => *envs == "envs" && *name == EVALUATE_DIR,
+        _ => false,
+    }
+}
+
 /// What a file outside the artifact directories is, by its path below `.barca/`.
 fn outside_kind(barca: &Path, path: &Path) -> Held {
     let rel = path.strip_prefix(barca).unwrap_or(path);
@@ -1065,6 +1084,11 @@ fn walk_into(project: &Project, artifacts: bool, mut out: Walk) -> Walk {
                 continue;
             }
             if meta.is_dir() {
+                // Not measured and never evicted: the evaluations' scratch bounds itself, and
+                // an evaluation under way reads and writes it.
+                if !in_tree && is_evaluate_scratch(&project.barca, &path) {
+                    continue;
+                }
                 if tree
                     && path
                         .file_name()
