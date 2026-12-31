@@ -214,8 +214,9 @@ Installed packages, the standard library and dynamic imports are outside the tra
 
 ### Early cutoff
 
-An `@asset(cutoff=True)` (#628, experimental) changes what its consumers fold in, not its own
-run hash (`cutoff` does not count in its definition):
+Assets use `cutoff=True` by default. Set `cutoff=False` to use run-hash
+dependencies and permit same-phase scheduling. This option affects consumers
+and is excluded from the producer definition.
 
 - A consumer folds in, for each step of the cutoff asset it reads, `cutoff<partition>:<digest>`:
   the SHA-256 of the artifact bytes recorded for that step, and the partition it came from

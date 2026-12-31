@@ -16,11 +16,9 @@ use std::collections::{HashSet, VecDeque};
 /// `.py`; with `downstream`, everything below them too.
 pub fn scope(dag: &Dag, target: &str, downstream: bool) -> Result<Vec<String>, BarcaError> {
     if let Some(path) = target.strip_prefix("sink=")
-        && !dag.graph.node_weights().any(|n| {
-            n.decl
-                .sinks
-                .iter()
-                .any(|s| s.declared.as_deref().unwrap_or(&s.path) == path)
+        && !dag.sink_nodes().any(|node| {
+            let s = node.destination;
+            s.declared.as_deref().unwrap_or(&s.path) == path
         })
     {
         return Err(BarcaError::Usage(format!("no sink declares '{path}'")));

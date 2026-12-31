@@ -353,7 +353,8 @@ status-fields`: "Cause", "Root", "Times"). Each query below runs as written, on 
 and on a server (`--server`). The answers shown are over this project, written twenty minutes
 before, with `inbox` and `orders` computed once, `clean`, `reviewed`, `ledger` and `totals`
 never, and two recorded ticks of `inbox` that each waited 400 seconds for a run slot and
-whose run failed before it reached `clean`:
+whose run failed before it reached `clean`. The example uses `cutoff=False` on
+`clean` and `ledger` so downstream states can be predicted before they run.
 
 ```python
 from barca import Always, Manual, Schedule, asset, sensor
@@ -369,7 +370,7 @@ def orders(n: int) -> dict:
     return {"n": n}
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(inputs={"o": orders}, freshness=Always, cutoff=False)
 def clean(o: dict) -> dict:
     return o
 
@@ -379,7 +380,7 @@ def reviewed(c: dict) -> dict:
     return c
 
 
-@asset(freshness=Always)
+@asset(freshness=Always, cutoff=False)
 def ledger() -> dict:
     return {}
 

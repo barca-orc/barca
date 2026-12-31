@@ -35,7 +35,7 @@ PIPELINE = """
         return json.loads((HERE / "versions.json").read_text())
 
 
-    @asset(inputs={"etag": etag})
+    @asset(cutoff=False, inputs={"etag": etag})
     def bronze(etag: str) -> dict:
         return {"etag": etag}
 

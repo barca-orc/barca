@@ -11,6 +11,47 @@ fn parse(value: &Value) -> Result<Dag, GraphDocumentError> {
 }
 
 #[test]
+fn terminal_sinks_have_independent_publication_identity() {
+    let mut doc = fixture();
+    let before = parse(&doc).unwrap();
+    doc["sinks"] =
+        json!([{"asset":"summary","destination":{"path":"report.json","server_only":true}}]);
+    let after = parse(&doc).unwrap();
+    let sink = after
+        .sink_nodes()
+        .find(|n| n.destination.path == "report.json")
+        .unwrap();
+    assert_eq!(sink.input, "summary");
+    assert!(sink.destination.server_only);
+    assert_eq!(
+        before
+            .get_node("summary")
+            .unwrap()
+            .fingerprint
+            .definition_hash,
+        after
+            .get_node("summary")
+            .unwrap()
+            .fingerprint
+            .definition_hash
+    );
+    doc["sinks"][0]["asset"] = json!("manifest");
+    assert!(
+        parse(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("sinks require an asset")
+    );
+    doc["sinks"][0]["asset"] = json!("missing");
+    assert!(
+        parse(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown asset")
+    );
+}
+
+#[test]
 fn lowers_keyed_inherited_collected_and_whole_mapping_bindings() {
     let mut document = fixture();
     document["nodes"].as_array_mut().unwrap().push(json!({

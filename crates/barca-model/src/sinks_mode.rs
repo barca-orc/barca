@@ -6,8 +6,8 @@
 //! run's graph is rewritten before anything is planned, so every later reader of a node's
 //! sinks (the plan, the workers, the publisher, the republishing of cache hits, the pruning of
 //! dataset keys, the publication record) sees the paths the run writes, and none sees the
-//! declared one. A node keeps what it declared in [`NodeDecl::declared_sinks`], which is what
-//! its run hash is made of: the mode never changes a run hash.
+//! declared one. [`NodeDecl::declared_sinks`] preserves the original destinations for
+//! publication tracking. Neither declarations nor mode change a computation hash.
 //!
 //! The Python side does not decide anything: a worker and the sink helpers are told the mode
 //! (`BARCA_SINKS`, [`SinksMode::as_setting`]) and refuse a sink write outside it

@@ -351,7 +351,7 @@ def test_partitions_topic_keyed_sensor_example(binary, topics, tmp_path):
 
 
 def test_partitions_topic_batched_example(binary, topics, tmp_path):
-    """The manual's 20-key set-based example reruns just three changed keys per asset."""
+    """The manual's 20-key set-based example rechecks three retailers with unchanged data."""
     code = next(b for b in blocks(topics["partitions"], "python") if "reading orders of" in b)
     (tmp_path / "pipeline.py").write_text(code)
     versions = {f"r{i:02}": "a" for i in range(20)}
@@ -367,12 +367,12 @@ def test_partitions_topic_batched_example(binary, topics, tmp_path):
     (tmp_path / "versions.json").write_text(json.dumps(versions))
     result(barca(binary, tmp_path, "get", "retailer_versions", "pipeline.py"))
     dry = result(barca(binary, tmp_path, "get", "scored", "pipeline.py", "--dry-run", "--json"))
-    for name in ("orders", "scored"):
-        step = next(s for s in dry["steps"] if s["id"] == f"pipeline.py:{name}")
-        assert step["batch"] == {"grouping": "batch=all", "keys": 3, "calls": 1}
+    steps = {s["id"]: s for s in dry["steps"]}
+    assert steps["pipeline.py:orders"]["batch"] == {"grouping": "batch=all", "keys": 3, "calls": 1}
+    assert steps["pipeline.py:scored"]["action"] == "unknown"
     proc = barca(binary, tmp_path, "get", "scored", "pipeline.py")
     tick = result(proc)
-    assert tick["steps_executed"] == 7
+    assert tick["steps_executed"] == 4  # sensor and three orders, identical rows keep scored cached
     logs = result(barca(binary, tmp_path, "logs", tick["run_id"], "--json"))
     assert "reading orders of 3 retailers" in [line["line"] for line in logs]
 
@@ -633,14 +633,14 @@ def test_assets_topic_env_example(binary, topics, tmp_path):
     # A secret is part of the hash but never printed.
     secret = get(SOURCE_CSV="b.csv", API_TOKEN="hunter2")
     out = result(secret)
-    assert out["steps_executed"] == 2
+    assert out["steps_executed"] == 1  # token changed, raw returned identical bytes
     raw = next(s for s in out["steps"] if s["id"] == "pipeline.py:raw")
     assert raw["env"]["API_TOKEN"] == "<redacted>"
     assert "hunter2" not in secret.stdout + secret.stderr
     assert "API_TOKEN=<redacted>" in secret.stderr
 
     # Unset and empty are different values.
-    assert result(get(SOURCE_CSV="b.csv", API_TOKEN=""))["steps_executed"] == 2
+    assert result(get(SOURCE_CSV="b.csv", API_TOKEN=""))["steps_executed"] == 1
 
     nodes = result(barca(binary, tmp_path, "list", "pipeline.py", "--json"))["nodes"]
     by_id = {n["id"]: n for n in nodes}
@@ -874,7 +874,7 @@ def test_sinks_topic_example(binary, topics, tmp_path):
     pytest.importorskip("pyarrow")
     pd = pytest.importorskip("pandas")
 
-    code = blocks(topics["sinks"], "python")[0]
+    code = next(c for c in blocks(topics["sinks"], "python") if "s3://my-bucket" in c)
     remote = "s3://my-bucket/exports/orders.parquet"
     assert remote in code
     # Same pipeline, with the remote sink pointed at a local path.

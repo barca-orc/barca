@@ -1,5 +1,11 @@
 # Scheduling and `barca serve`
 
+With scheduling enabled, every minute the server checks `Always` assets outside
+the reach of explicit schedules. One cache-aware run refreshes these assets and
+their eligible sinks. It never targets tasks. Paused assets and manual boundaries
+stay held. A missed interval has no backlog. Use `barca serve --no-schedule` for
+a request-only server.
+
 Freshness says when each node is brought up to date, and `barca serve` is the process that
 acts on it: cron schedules, an HTTP API and the web UI, running the deployed code on one machine.
 From another machine, `barca get daily_report --server <url>` (and

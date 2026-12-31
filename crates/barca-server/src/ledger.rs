@@ -99,6 +99,7 @@ async fn post_inner(reads: Reads, lifecycle: Lifecycle, body: &[u8]) -> Result<R
         });
     }
     refuse_if_read_only(&reads.config)?;
+    crate::guards::require_unmanaged()?;
     let post: LedgerPost = serde_json::from_slice(body).map_err(|e| {
         ApiError::BadRequest(format!(
             "the request body is not a ledger post: {e}\nSend {{\"run\": {{...}}, \"steps\": \
@@ -137,6 +138,7 @@ pub async fn refresh(
             "Name the step ids in several requests with the same run_id.",
         )?;
         refuse_if_read_only(&reads.config)?;
+        crate::guards::require_unmanaged()?;
         if lifecycle.is_draining() || lifecycle.shutdown.is_cancelled() {
             return Err(ApiError::Unavailable {
                 message: "this server is shutting down and accepts no new refresh invalidations"

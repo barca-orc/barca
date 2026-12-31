@@ -661,7 +661,7 @@ def test_a_run_with_one_target_stops_at_the_phase_of_a_step_that_failed_whole(tm
         {step.split(":", 1)[1] for stream in phase["streams"] for step in stream["steps"]}
         for phase in json.loads(plan.stdout)["phases"]
     ]
-    assert phases == [{"slow", "quick"}, {"broken", "beside"}, {"after", "end"}], phases
+    assert phases == [{"slow", "quick"}, {"broken", "beside"}, {"after"}, {"end"}], phases
 
     doc = get(root, "end", "p.py", code=1)
     assert doc["failed_node"].startswith("p.py:broken")
@@ -742,10 +742,12 @@ def test_a_server_run_overlaps_phases_and_keeps_to_its_capacity(tmp_path):
 # ─── A key starts when its own keys are done, whenever its step was prepared (#1192) ─────────
 
 # One chain of two partitioned steps: the planner cuts its keys into a chunk per worker.
+# These timing tests exercise readiness inside a phase. Run-hash edges
+# let a consumer prepare before every producer digest is available.
 CHAIN_OF_KEYS = """
 KEYS = [f"k{i}" for i in range(8)]
 
-@asset(partitions={"key": partitions(KEYS)})
+@asset(cutoff=False, partitions={"key": partitions(KEYS)})
 def a(key: str) -> str:
     span(f"a[{key}]", 3.0 if key == "k0" else 0.05)
     return key
@@ -775,17 +777,17 @@ def test_a_key_in_a_chain_waits_for_its_own_key_not_for_the_keys_of_its_chunk(tm
 WIDE = """
 KEYS = ["k0", "k1", "k2", "k3"]
 
-@asset(partitions={"key": partitions(KEYS)})
+@asset(cutoff=False, partitions={"key": partitions(KEYS)})
 def base(key: str) -> int:
     span(f"base[{key}]", SLOW if key == "k0" else 0.05, fail=os.path.exists(f"fail-{key}"))
     return 1
 
-@asset(partitions={"key": partitions(KEYS)})
+@asset(cutoff=False, partitions={"key": partitions(KEYS)})
 def other(key: str) -> int:
     span(f"other[{key}]", 0.05)
     return 1
 
-@asset(inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=1)
+@asset(cutoff=False, inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=1)
 def single(key: list[str], v: dict, o: dict) -> dict:
     span("single[" + ",".join(key) + "]", 0.05)
     return {k: v[k] + o[k] for k in key}
@@ -913,13 +915,13 @@ def test_a_key_whose_input_failed_is_left_out_of_a_call_grouped_beside_that_inpu
 COUNTED = """
 KEYS = ["k0", "k1", "k2", "k3", "k4", "k5"]
 
-@asset(partitions={"key": partitions(KEYS)})
+@asset(cutoff=False, partitions={"key": partitions(KEYS)})
 def base(key: str) -> int:
     slow = os.path.exists(f"slow-{key}")
     span(f"base[{key}]", SLOW if slow else 0.05, fail=os.path.exists(f"fail-{key}"))
     return 1
 
-@asset(partitions={"key": partitions(KEYS)})
+@asset(cutoff=False, partitions={"key": partitions(KEYS)})
 def other(key: str) -> int:
     span(f"other[{key}]", 0.05)
     return 1
@@ -1125,12 +1127,12 @@ def test_a_failed_call_cut_by_count_retries_in_halves_as_any_call_does(tmp_path)
         """
         KEYS = ["k0", "k1", "k2", "k3", "k4"]
 
-        @asset(partitions={"key": partitions(KEYS)})
+        @asset(cutoff=False, partitions={"key": partitions(KEYS)})
         def base(key: str) -> int:
             span(f"base[{key}]", 1.0 if key == "k4" else 0.05)
             return 1
 
-        @asset(partitions={"key": partitions(KEYS)})
+        @asset(cutoff=False, partitions={"key": partitions(KEYS)})
         def other(key: str) -> int:
             span(f"other[{key}]", 0.0)
             return 1
@@ -1164,7 +1166,7 @@ def gate() -> str:
     span("gate", 0.4)
     return "!"
 
-@asset(partitions={"key": partitions(KEYS)})
+@asset(cutoff=False, partitions={"key": partitions(KEYS)})
 def first(key: str) -> str:
     span(f"first[{key}]", SLOW if key == "k0" else 0.05, fail=os.path.exists(f"fail-{key}"))
     return key
@@ -1258,14 +1260,14 @@ def grouped(name: list[str]) -> dict:
     span("grouped[" + ",".join(name) + "]", 0.05)
     return {n: n.upper() for n in name}
 
-@asset()
+@asset(cutoff=False)
 def c0() -> int:
     span("c0", 0.1)
     return 0
 """
     + "".join(
         f"""
-@asset(inputs={{"x": c{i - 1}}})
+@asset(cutoff=False, inputs={{"x": c{i - 1}}})
 def c{i}(x: int) -> int:
     span("c{i}", 0.1)
     return x + 1

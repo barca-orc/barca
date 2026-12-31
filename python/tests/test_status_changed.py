@@ -47,7 +47,7 @@ from pipelines.common import bucket_ltv
 from pipelines.sources import orders
 
 
-@asset(inputs={"rows": orders}, serializer="json")
+@asset(cutoff=False, inputs={"rows": orders}, serializer="json")
 def customer_ltv(rows: list) -> dict:
     return {r["customer"]: bucket_ltv(r["total"]) for r in rows}
 

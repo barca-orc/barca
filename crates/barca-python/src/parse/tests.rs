@@ -719,3 +719,19 @@ fn a_star_import_of_a_module_outside_the_project_is_named_among_those_that_can_b
         0
     );
 }
+
+#[test]
+fn a_terminal_sink_requires_an_existing_asset_and_valid_destination() {
+    let imports = "from barca import asset, sink\n";
+    let node = "@asset()\ndef report(): return 1\n";
+    for declaration in [
+        "sink('', asset=report)",
+        "sink('a', asset=other)",
+        "sink('a', asset=report, server_only=1)",
+        "sink('a', asset=report, asset=report)",
+        "sink('a', asset=report)\nsink('a', asset=report)",
+    ] {
+        assert!(extract_nodes(&format!("{imports}{node}{declaration}"), "p.py").is_err());
+    }
+    assert!(extract_nodes(&format!("{imports}sink('a', asset=report)\n{node}"), "p.py").is_err());
+}

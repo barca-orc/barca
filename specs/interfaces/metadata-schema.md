@@ -376,11 +376,11 @@ every database from before 0.29.2 (#629):
 - `server_state (key, value)` (0.29.4), primary key `key`: settings `barca serve` keeps across
   restarts. `queue_paused_at` (unix seconds) is present while the run queue is paused.
 - `sink_publications (node_id, sink, run_hash, host, run_id, published_at)` (0.34.0, #662),
-  primary key `(node_id, sink)`: the run hash whose output each declared `@sink` path of a step
+  primary key `(node_id, sink)`: the publication hash (step run hash and destination settings) each sink of a step
   (`<node>` or `<node>[<key>]`) holds, the host and run that wrote it, and when (UTC text in
-  SQLite's `datetime('now')` format). A cache hit under another run hash republishes the sink
+  SQLite's `datetime('now')` format). A cache hit under another publication hash rechecks the sink
   ([artifact-formats.md](artifact-formats.md), "Sink publication"). A database without it reads
-  as having no rows, and the step's latest successful row with `sinks_json` stands in. Older
+  as having no rows, so eligible publications are checked again. Older
   binaries ignore the table. From 0.48.0 (#1006) a `run_hash` of `''` records a sink that is
   owed: it was not published, matches no result, and is published by the next run that reaches
   its step. An entry of `sinks_json` has `status` `ok`, `owed` (with `error`) or, on a row of a

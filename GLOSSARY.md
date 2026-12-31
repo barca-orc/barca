@@ -25,7 +25,7 @@ One line each, consistent with `barca docs status`, `barca docs cache` and `barc
 
 **unknown**: not decidable before something upstream runs: dynamic partitions whose source has not run, a sensor with no recorded output, an early-cutoff asset that would run first, or a node the dry run has no step for.
 
-**run hash**: the cache key of one step: a digest of its code, the project code it calls, its decorator arguments that count, its inputs' run hashes, its sensors' values and its declared environment variables. Same run hash, same result.
+**run hash**: the cache key of one step: a digest of its code, the project code it calls, its decorator arguments that count, its input digests (or run hashes with cutoff disabled), its sensors' values and its declared environment variables. Same run hash, same result.
 
 **ledger**: the record of which results exist (run hashes, artifact paths, run history, schedules); the local metadata database, or the server's database in server mode, where the server is its only writer.
 
@@ -33,9 +33,13 @@ One line each, consistent with `barca docs status`, `barca docs cache` and `barc
 
 **environment**: a named, fully separate cache, history and backup set (`--env <name>`, under `.barca/envs/<name>/`); `default` without one.
 
-**cutoff**: `@asset(cutoff=True)`: what reads the asset depends on the bytes it wrote, so a rerun with unchanged output reruns nothing below it.
+**cutoff**: `@asset(cutoff=True)` (the default): what reads the asset depends on the bytes it wrote, so a rerun with unchanged output reruns nothing below it.
 
-**node**: one decorated function (`@asset`, `@task`, `@sensor`) identified as `file.py:name` relative to the project root.
+**node**: a graph definition identified by its document ID or, for Python functions, `file.py:name` relative to the project root.
+
+**sink**: a terminal node that publishes an asset to a destination. Its settings affect publication independently of the asset's computation.
+
+**deployment**: a numbered source snapshot in a managed store. A repository release replaces the baseline and any intervening patch.
 
 **step**: one node in one run: the unit the plan schedules and the result reports (`ran`, `cached`, `skipped`, `failed`).
 

@@ -18,7 +18,7 @@ nodes[].cache.changed : array  (optional)
 nodes[].cache.changed[] : string
 nodes[].cache.detail : string
 nodes[].cache.reason : string
-nodes[].cache.run_hash : string
+nodes[].cache.run_hash : string  (optional)
 nodes[].cache.state : string
 nodes[].cause : string
 nodes[].env : array
@@ -58,7 +58,7 @@ nodes[].shape.keys[] : string
 nodes[].shape.rows : integer  (optional)
 nodes[].shape.type : string
 nodes[].signals : array
-nodes[].stale_since : string
+nodes[].stale_since : null|string
 nodes[].typical_run_seconds : null|number
 rollup : object
 rollup.also_in : array

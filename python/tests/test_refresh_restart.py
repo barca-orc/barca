@@ -82,7 +82,8 @@ def test_new_cli_refresh_recomputes_an_earlier_success(project):
         )
         assert result.returncode == 0, result.stderr
     assert (project / "quick.runs").read_text() == "xxx"
-    assert (project / "slow.runs").read_text() == "xxx"
+    # Refreshing quick alone returned identical bytes. Only refresh-all forces slow.
+    assert (project / "slow.runs").read_text() == "xx"
 
 
 def test_queued_refresh_accepts_another_runs_success(tmp_path, serve):
@@ -119,7 +120,14 @@ def quick() -> int:
 
 
 def test_completed_tasks_can_repeat_after_drain(tmp_path, serve):
-    (tmp_path / "pipeline.py").write_text(PIPELINE.replace("asset", "task"))
+    # Order the tasks without reading the earlier task's result.
+    tasks = (
+        PIPELINE.replace("asset", "task")
+        .replace('{"x": quick}', '{"_x": quick}')
+        .replace("slow(x: dict)", "slow(_x)")
+        .replace('return x["n"] + 1', "return 2")
+    )
+    (tmp_path / "pipeline.py").write_text(tasks)
     server = serve("--no-schedule", "--drain-timeout", "1", env=clean_env(BARCA_POOL_SIZE="2"))
     run_id = server.post("/runs", {"command": "run", "targets": ["slow"]})["run_id"]
     wait_until((tmp_path / "slow.started").exists, "the dependent task to start")

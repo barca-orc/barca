@@ -6,15 +6,24 @@ the roadmap issue (#344) and the adoption tracker (#108).
 
 ## What barca is
 
-An embedded orchestrator. You mark Python functions with `@asset`, `@sensor`, `@task` and `@sink`, barca reads the source without importing it, runs what is stale in worker processes on this machine, and caches results under `.barca/`. It is a binary and a directory, like DuckDB or SQLite, not a service you deploy.
+A Python asset is a function whose result Barca caches. `get` brings it up to date.
+By default consumers reuse their results when the upstream bytes stay the same.
+Sensors observe external data, sinks publish assets and `run` starts tasks.
+See the [vocabulary audit](docs/engineering/vocabulary-audit.md) for the December
+31 changes to earlier decisions recorded below.
 
-`barca serve` is the same binary kept running: cron schedules, an HTTP API and the web UI, and the deployed copy of the pipeline code. **Server mode** means the server owns the ledger, the one record of which results exist, so that several people get the same data. A laptop runs its own work, uploads the artifacts to the store and tells the server; a `--server` run happens on the server itself. Either way every run is one machine, and the server only arbitrates what exists. One ledger, many single-node runs.
+Local commands use a transient engine. A configured project sends `get` and
+`run` to its server by default. `--local` works independently and `--ledger`
+selects local computation with shared storage on ordinary servers. A persistent
+server also keeps automatic assets and eligible sinks fresh between requests.
 
 ## Standing non-goals
 
 - Distributing one run across machines. A remote store holds artifacts and a backup; the server holds the ledger.
 - Sharing state without a server. Two machines writing one bucket is not supported; a store without a server is one machine's backup and cache.
-- Running code sent by a client on the server (experiments, overlays, namespaces). A submitted
+- Running client code through a project HTTP request. A trusted host operator
+  can separately activate a reviewed snapshot while the server is stopped.
+  See [operator deployments](crates/barca-cli/docs/server-mode.md#trusted-operator-deployments). A submitted
   graph is not that: it wires functions the project already offers (`[server] operations`) and
   carries no code. Nor is an evaluation (`POST /evaluate`, experimental): it carries values
   for nodes the server lists (`[server] given`), computed by the project's own assets in a

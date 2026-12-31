@@ -17,7 +17,7 @@ const PIPELINE: &str = r#"
 from barca import asset, task
 
 
-@asset()
+@asset(cutoff=False)
 def numbers() -> list:
     return [1, 2, 3]
 

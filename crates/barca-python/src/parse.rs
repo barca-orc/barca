@@ -98,6 +98,7 @@ pub fn extract_nodes(source: &str, file_path: &str) -> Result<Vec<ExtractedNode>
             nodes.push(extracted);
         }
     }
+    attach_sinks(&module.body, &names, &mut nodes, source, file_path)?;
     fill_lines(&mut nodes, source);
 
     Ok(nodes)
@@ -392,6 +393,8 @@ pub(crate) fn extract_pipeline(
             nodes.push(node);
         }
     }
+    attach_sinks(body, &names, &mut nodes, source, file)
+        .map_err(|e| barca_model::BarcaError::Parse(e.to_string()))?;
     fill_lines(&mut nodes, source);
     // A `group(...)` whose name is in doubt is not left undeclared in silence either. The
     // statements are the ones `groups` reads.
@@ -423,6 +426,88 @@ pub(crate) fn extract_pipeline(
         nodes,
         crate::groups::extract_body_with_names(body, file, &names)?,
     ))
+}
+
+fn attach_sinks(
+    body: &[Stmt],
+    names: &FileNames,
+    nodes: &mut [ExtractedNode],
+    source: &str,
+    file: &str,
+) -> Result<(), ParseError> {
+    for stmt in body {
+        let Stmt::Expr(statement) = stmt else {
+            continue;
+        };
+        let Expr::Call(call) = statement.value.as_ref() else {
+            continue;
+        };
+        if names.barca.recognized(&call.func) != Some("sink") {
+            continue;
+        }
+        let fail = |message: &str| ParseError::InvalidArguments {
+            file: file.into(),
+            function: "sink".into(),
+            line: source[..call.range().start().to_usize()]
+                .matches('\n')
+                .count()
+                + 1,
+            message: message.into(),
+            fix: "Use sink(\"out.json\", asset=report) after defining the asset in this file."
+                .into(),
+        };
+        let mut input = None;
+        let mut seen = std::collections::HashSet::new();
+        for kw in &call.arguments.keywords {
+            if !seen.insert(kw.arg.as_deref()) {
+                return Err(fail("duplicate sink argument"));
+            }
+            match kw.arg.as_deref() {
+                Some("asset") => {
+                    if let Expr::Name(name) = &kw.value {
+                        input = Some(name.id.as_str())
+                    }
+                }
+                Some("serializer" | "server_only" | "partition_by" | "rows_per_file") => (),
+                _ => return Err(fail("unknown sink argument")),
+            }
+        }
+        let name = input.ok_or_else(|| fail("sink requires asset=NAME"))?;
+        let node = nodes
+            .iter_mut()
+            .find(|n| n.kind == NodeKind::Asset && n.function_name == name)
+            .ok_or_else(|| fail("a sink must read an asset defined in this file"))?;
+        if call.arguments.args.len() != 1 {
+            return Err(fail("a sink requires one path"));
+        }
+        let mut sink = try_extract_sink(&statement.value, &names.barca)
+            .ok_or_else(|| fail("a sink requires a literal path"))?;
+        let dims = body
+            .iter()
+            .take_while(|s| s.range().start() < statement.range().start())
+            .find_map(|s| {
+                let Stmt::FunctionDef(f) = s else { return None };
+                if f.name.as_str() != name {
+                    return None;
+                }
+                f.decorator_list.iter().find_map(|d| {
+                    match_node_decorator(&d.expression, &names.barca)
+                        .map(|(_, kw)| crate::sink_args::dimension_order(&kw))
+                })
+            })
+            .ok_or_else(|| fail("define the asset before declaring its sink"))?;
+        if let Some(problem) = crate::sink_args::check_call(call, &dims, source) {
+            return Err(fail(&problem.message));
+        }
+        if sink.is_dataset() {
+            sink.dims = dims
+        }
+        if node.sinks.iter().any(|s| s.path == sink.path) {
+            return Err(fail("duplicate sink path"));
+        }
+        node.sinks.push(sink);
+    }
+    Ok(())
 }
 
 fn try_extract_function(
@@ -683,7 +768,7 @@ fn try_extract_function(
         retries,
         weight,
         deterministic,
-        cutoff,
+        cutoff: kind == NodeKind::Asset && cutoff,
         drop_extra_keys,
         sort_by,
         retry_backoff_seconds,
@@ -1391,7 +1476,7 @@ fn extract_deterministic(keywords: &[&Keyword], source: &str) -> Result<bool, (u
     ))
 }
 
-/// `cutoff=True|False` on `@asset` (#628): a boolean literal, `False` when not written.
+/// `cutoff=True|False` on `@asset` (#628): a boolean literal, `True` when not written.
 /// Anything else is refused with the byte offset of the value: a cutoff that silently did
 /// nothing would rerun everything below the asset, and one read as on by mistake would change
 /// what its consumers' run hashes fold in.

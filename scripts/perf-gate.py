@@ -634,6 +634,7 @@ def unpartitioned(binary: str) -> tuple[bool, dict]:
                     str(project),
                     "--nodes",
                     str(nodes),
+                    "--single-phase",
                 ],
                 check=True,
                 capture_output=True,

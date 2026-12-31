@@ -158,14 +158,24 @@ pub(super) async fn prepare_run(
         .iter()
         .filter_map(|id| id.strip_prefix("sink="))
         .collect();
-    if paused.contains("*") || !held.is_empty() {
+    let server = request.options.host.server_owned();
+    if paused.contains("*")
+        || !held.is_empty()
+        || (!server
+            && dag
+                .graph
+                .node_weights()
+                .any(|n| n.decl.sinks.iter().any(|s| s.server_only)))
+    {
         for node in std::sync::Arc::make_mut(&mut dag).graph.node_weights_mut() {
             let decl = &mut node.decl;
             if decl.sinks.is_empty() {
                 continue;
             }
             let keep = |s: &barca_model::SinkDecl| {
-                !paused.contains("*") && !held.contains(s.declared.as_deref().unwrap_or(&s.path))
+                (server || !s.server_only)
+                    && !paused.contains("*")
+                    && !held.contains(s.declared.as_deref().unwrap_or(&s.path))
             };
             if !decl.sinks.iter().all(keep) {
                 if decl.declared_sinks.is_none() {

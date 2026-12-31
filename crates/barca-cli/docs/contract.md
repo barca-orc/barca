@@ -1811,7 +1811,6 @@ and its dry run:
 | `steps[].partitions.will_run_keys` | array | always |
 | `steps[].partitions.will_run_keys[]` | string | always |
 | `steps[].reason` | string | always |
-| `steps[].run_hash` | string | sometimes |
 | `summary` | object | always |
 | `summary.cached` | integer | always |
 | `summary.unknown` | integer | always |
@@ -2694,12 +2693,10 @@ document has `target` (a name, or `null` for a whole file):
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
 | `steps[].detail` | string | always |
-| `steps[].env` | object | sometimes |
-| `steps[].env.<name>` | null \| string | always |
 | `steps[].id` | string | always |
 | `steps[].kind` | string | always |
 | `steps[].reason` | string | always |
-| `steps[].run_hash` | string | always |
+| `steps[].run_hash` | string | sometimes |
 | `summary` | object | always |
 | `summary.cached` | integer | always |
 | `summary.unknown` | integer | always |
@@ -4036,7 +4033,7 @@ After `total`'s input `numbers` changed its code, `barca status pipeline.py --js
 | `nodes[].cache.changed[]` | string | always |
 | `nodes[].cache.detail` | string | always |
 | `nodes[].cache.reason` | string | always |
-| `nodes[].cache.run_hash` | string | always |
+| `nodes[].cache.run_hash` | string | sometimes |
 | `nodes[].cache.state` | string | always |
 | `nodes[].cause` | string | always |
 | `nodes[].env` | array | always |
@@ -4076,7 +4073,7 @@ After `total`'s input `numbers` changed its code, `barca status pipeline.py --js
 | `nodes[].shape.rows` | integer | sometimes |
 | `nodes[].shape.type` | string | always |
 | `nodes[].signals` | array | always |
-| `nodes[].stale_since` | string | always |
+| `nodes[].stale_since` | null \| string | always |
 | `nodes[].typical_run_seconds` | null \| number | always |
 | `rollup` | object | always |
 | `rollup.also_in` | array | always |
@@ -4190,13 +4187,13 @@ and `barca get total pipeline.py --dry-run --json`:
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
-| `steps[].changed` | array | always |
+| `steps[].changed` | array | sometimes |
 | `steps[].changed[]` | string | always |
 | `steps[].detail` | string | always |
 | `steps[].id` | string | always |
 | `steps[].kind` | string | always |
 | `steps[].reason` | string | always |
-| `steps[].run_hash` | string | always |
+| `steps[].run_hash` | string | sometimes |
 | `summary` | object | always |
 | `summary.cached` | integer | always |
 | `summary.unknown` | integer | always |
@@ -5156,6 +5153,7 @@ stderr. These keys are experimental (0.29, #436).
 | `phases` | array | always |
 | `phases[]` | object | always |
 | `phases[].reason` | object | always |
+| `phases[].reason.node_id` | string | sometimes |
 | `phases[].reason.type` | string | always |
 | `phases[].streams` | array | always |
 | `phases[].streams[]` | object | always |

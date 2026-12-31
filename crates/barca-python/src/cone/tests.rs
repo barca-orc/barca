@@ -1707,7 +1707,15 @@ fn a_node_reached_by_name_contributes_its_definition_not_its_decorator_text() {
             "from barca import asset, partitions, partitions_from\n{sales_decorator}\ndef sales(region):\n    return {revenue}\n\n\n@asset(partitions={{\"region\": partitions_from(sales)}})\ndef margin(region, sales):\n    return sales * 0.2\n"
         )
     };
-    let hash = |decorator: &str, revenue: &str| cone_hash(&pipeline(decorator, revenue), "margin");
+    let hash = |decorator: &str, revenue: &str| {
+        cone_hash(
+            &pipeline(
+                &decorator.replacen("@asset(", "@asset(cutoff=False, ", 1),
+                revenue,
+            ),
+            "margin",
+        )
+    };
     let before = hash(
         "@asset(partitions={\"region\": partitions([\"us\", \"eu\"])})",
         "100",
@@ -1755,9 +1763,9 @@ fn a_cutoff_asset_reached_by_name_adds_a_marker_not_its_code() {
         hash("cutoff=True", "helper() - 2")
     );
     assert!(!hash("cutoff=True", "1").is_empty());
-    assert_ne!(hash("", "1"), hash("", "helper() - 2"));
-    assert_ne!(hash("cutoff=True", "1"), hash("", "1"));
-    assert_eq!(hash("cutoff=False", "1"), hash("", "1"));
+    assert_eq!(hash("", "1"), hash("", "helper() - 2"));
+    assert_eq!(hash("cutoff=True", "1"), hash("", "1"));
+    assert_ne!(hash("cutoff=False", "1"), hash("", "1"));
     // The cutoff asset's own cone still covers what it uses.
     let own = |body: &str| cone_hash(&pipeline("cutoff=True", body), "rates");
     assert_ne!(own("helper()"), own("1"));

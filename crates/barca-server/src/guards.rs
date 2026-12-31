@@ -58,3 +58,14 @@ pub(crate) fn refuse_if_read_only(config: &ServeConfig) -> Result<(), ApiError> 
 pub(crate) fn retry_after_secs(config: &ServeConfig) -> u64 {
     config.resolved.drain_timeout_secs.max(1)
 }
+
+/// Versioned servers have a single writer of code and results. Legacy ledger
+/// mutations and dynamic overlays have no parent snapshot to compare.
+pub(crate) fn require_unmanaged() -> Result<(), ApiError> {
+    if std::env::var_os("BARCA_DEPLOYMENT").is_some() {
+        return Err(ApiError::Forbidden(
+            "this deployment requires a snapshot and expected parent for changes".into(),
+        ));
+    }
+    Ok(())
+}

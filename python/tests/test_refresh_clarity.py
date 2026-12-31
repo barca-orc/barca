@@ -3,7 +3,7 @@
 Verified behaviors this guards (each used to be silent or cryptic):
   * a name that matches no upstream asset is an error, not a silent no-op;
   * `--refresh a b` (space separated) says to use a comma instead of "No such file";
-  * refreshing an asset re-materializes everything downstream of it in the target's cone
+  * refreshing an asset with cutoff disabled re-materializes everything downstream of it in the target's cone
     (cascade, the default since #151); `--no-cascade` refreshes only the named assets and then
     says that cached downstream assets do not reflect the refresh;
   * a step that runs for a long time announces itself instead of looking hung.
@@ -24,12 +24,12 @@ import time
 from barca import asset, task
 
 
-@asset()
+@asset(cutoff=False)
 def src() -> dict:
     return {"t": time.time()}          # different every time it re-runs
 
 
-@asset(inputs={"s": src})
+@asset(cutoff=False, inputs={"s": src})
 def mid(s: dict) -> dict:
     return {"t": s["t"]}
 
@@ -114,12 +114,12 @@ CHAIN = """
 from barca import asset, task
 
 
-@asset()
+@asset(cutoff=False)
 def src() -> int:
     return 1
 
 
-@asset(inputs={"s": src})
+@asset(cutoff=False, inputs={"s": src})
 def mid(s: int) -> int:
     return s + 1
 
@@ -253,11 +253,11 @@ def test_partitioned_no_cascade_warns_once_and_reaches_fan_in(tmp_path, cascade,
     (tmp_path / "pipeline.py").write_text("""
 from barca import asset, collect, partitions
 
-@asset()
+@asset(cutoff=False)
 def src() -> int:
     return 1
 
-@asset(inputs={"s": src}, partitions={"key": partitions(["a", "b"])})
+@asset(cutoff=False, inputs={"s": src}, partitions={"key": partitions(["a", "b"])})
 def mid(key: str, s: int) -> int:
     return s
 

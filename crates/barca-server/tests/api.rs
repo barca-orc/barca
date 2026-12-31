@@ -908,7 +908,11 @@ async fn state_reports_every_node_without_creating_a_db() {
     let nodes = json.as_array().expect("array of node states");
     assert_eq!(nodes.len(), 2);
     for n in nodes {
-        assert_eq!(n["cache"]["state"], "never_run", "{n}");
+        if n["id"].as_str().is_some_and(|id| id.ends_with(":second")) {
+            assert_eq!(n["cache"]["reason"], "cutoff_pending", "{n}");
+        } else {
+            assert_eq!(n["cache"]["state"], "never_run", "{n}");
+        }
         assert!(n["last_materialization"].is_null());
         assert!(n["durations"].is_null());
         assert!(n["next_run"].is_null(), "unscheduled: {n}");
@@ -3259,7 +3263,7 @@ async fn a_kept_state_shows_a_new_run_and_an_edit_at_once() {
 
     let (status, tag, nodes) = state_again(&app, None).await;
     assert_eq!(status, StatusCode::OK, "{nodes}");
-    assert_eq!(cache_state(&nodes, "second"), "never_run");
+    assert_eq!(cache_state(&nodes, "second"), "unknown");
     let tag = settled_state_tag(&app, tag.expect("an ETag"), nodes).await;
 
     // A run: the next answer has it, with no wait.

@@ -311,13 +311,13 @@ A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned 
 ## Sink publication
 
 Version 3. The coordinator records, per step (a partition key is a step) and per declared sink
-path, the run hash whose output the sink holds (`sink_publications`, see
+path, the publication hash combining the producer run hash and destination settings (`sink_publications`, see
 [metadata-schema.md](metadata-schema.md)). It is written with the run's ledger for each sink of a
 step that ran and wrote its sinks, and for each sink of a cache hit that was republished or
 found current.
 
-- A cache hit whose run hash equals the recorded one writes nothing.
-- A cache hit whose run hash differs, or that has no record, is republished: the cached artifact
+- A cache hit whose publication hash equals the recorded one writes nothing.
+- A cache hit whose publication hash differs, or that has no record, is republished: the cached artifact
   is made local (fetched from the artifact store if needed; computed again when it is nowhere,
   which writes the sinks) and `python -m barca._sinks republish` writes each stale sink from it,
   as the worker writes a sink when the step runs: a file sink in the artifact's format is a copy
@@ -327,9 +327,9 @@ found current.
 - Version 7: a sink that fails to be republished is owed, as a sink that is not published when
   its step runs is ("Computed and published"): the cache hit keeps its result, and the sink's
   record is the run hash `''`. In versions 3 to 6 it failed its step.
-- With no record (a database from before version 3), the step's latest successful
-  `materializations` row with `sinks_json` stands in for it, unless that row's sinks were only
-  prepared or were owed (`"status":"prepared"`, `"status":"owed"`).
+- Legacy records cannot prove which settings produced the destination. Check it
+  again on first use. A readable destination with identical encoded bytes is
+  preserved, including when the producer ran under another run hash.
 - A record of a local sink path counts only on the host that wrote it; a remote URI counts from
   any host. Records are not shared through a server's ledger.
 - Version 2 never wrote the sinks of a cache hit: after code A, B, A the sink held B.

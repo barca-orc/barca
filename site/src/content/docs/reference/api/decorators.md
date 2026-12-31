@@ -33,7 +33,7 @@ check in the binary equal), so a type checker and an IDE know them too.
 | `@asset` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `deterministic`, `cutoff`, `batch`, `extra_keys`, `sort_by` |
 | `@sensor` | none | `name`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight` |
 | `@task` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `batch`, `extra_keys`, `sort_by` |
-| `@sink` | one | `serializer`, `partition_by`, `rows_per_file` |
+| `@sink` | one | `asset`, `server_only`, `serializer`, `partition_by`, `rows_per_file` |
 | `partitions()` | one | none |
 | `partitions_from()` | one | none |
 | `batches()` | one | `strict` |

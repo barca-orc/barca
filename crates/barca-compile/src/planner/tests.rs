@@ -1031,9 +1031,9 @@ fn an_input_partitioned_differently_stays_a_phase_barrier() {
 /// its calls as before (#1192).
 #[test]
 fn a_batched_consumer_stays_a_phase_barrier() {
-    let source = "@asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+    let source = "@asset(cutoff=False, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
                   def scored(k: str) -> int:\n    return 1\n\n\n\
-                  @asset(partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
+                  @asset(cutoff=False, partitions={\"k\": partitions([\"a\", \"b\", \"c\"])})\n\
                   def other(k: str) -> int:\n    return 1\n\n\n\
                   @asset(inputs={\"s\": scored, \"o\": other}, \
                   partitions={\"k\": partitions([\"a\", \"b\", \"c\"])}, batch=\"all\")\n\

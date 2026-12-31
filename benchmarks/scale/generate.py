@@ -92,6 +92,8 @@ def write_keys(dest: Path, count: int) -> None:
 
 def dag(dest: Path, args: argparse.Namespace) -> dict:
     n, shape, per_file, width = args.nodes, args.shape, args.per_file, args.width
+    # The coordinator work gate measures a single phase with all nodes loaded.
+    options = "cutoff=False, " if args.single_phase else ""
     deps: list[list[int]] = []
     for i in range(n):
         if shape == "deep":
@@ -131,13 +133,14 @@ def dag(dest: Path, args: argparse.Namespace) -> dict:
                 params = ", ".join(f"a{k}: int" for k in range(len(deps[i])))
                 total = " + ".join(f"a{k}" for k in range(len(deps[i])))
                 lines += [
-                    f"@asset(inputs={{{inputs}}})",
+                    f"@asset({options}inputs={{{inputs}}})",
                     f"def n{i}({params}) -> int:",
                     f"    return ({total}) % 1000003 + 1",
                     "",
                 ]
             else:
-                lines += ["@asset", f"def n{i}() -> int:", f"    return {i}", ""]
+                decorator = "@asset(cutoff=False)" if args.single_phase else "@asset"
+                lines += [decorator, f"def n{i}() -> int:", f"    return {i}", ""]
         (dest / f"f{f:04d}.py").write_text("\n".join(lines))
     # `sink` reads every node nothing else reads, through fan-ins of at most 50.
     loose = [i for i in range(n) if i not in consumed]
@@ -152,14 +155,14 @@ def dag(dest: Path, args: argparse.Namespace) -> dict:
     for g, group in enumerate(groups):
         inputs = ", ".join(f"'a{k}': n{d}" for k, d in enumerate(group))
         lines += [
-            f"@asset(inputs={{{inputs}}})",
+            f"@asset({options}inputs={{{inputs}}})",
             f"def g{g}(**values: int) -> int:",
             "    return sum(values.values()) % 1000003",
             "",
         ]
     inputs = ", ".join(f"'a{g}': g{g}" for g in range(len(groups)))
     lines += [
-        f"@asset(inputs={{{inputs}}})",
+        f"@asset({options}inputs={{{inputs}}})",
         "def sink(**values: int) -> int:",
         "    return sum(values.values())",
         "",
@@ -732,6 +735,7 @@ def main() -> None:
         "scenario", choices=["dag", "partitions", "batched", "fanin", "issue1192", "issue1160"]
     )
     parser.add_argument("dest", type=Path)
+    parser.add_argument("--single-phase", action="store_true", help="dag: use run-hash edges")
     parser.add_argument("--nodes", type=int, default=2000)
     parser.add_argument("--shape", choices=["deep", "wide", "layered"], default="layered")
     parser.add_argument("--per-file", type=int, default=250)

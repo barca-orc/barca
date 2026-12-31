@@ -12,6 +12,12 @@ digests](../interfaces/materialization-digests.md).
 Approved changes to revision ordering and shared execution are separate in
 [approved ownership](current-state-and-execution.md).
 
+A writable scheduling server checks automatic assets outside explicit tick
+coverage every 60 seconds. A check uses normal cache and pause decisions,
+does not catch up missed intervals, and never independently targets a task.
+The [deployment integration test](../../python/tests/test_deployment.py)
+exercises an idle project without cron declarations.
+
 Server pauses can also name `*` or `sink=PATH`. The first holds every server asset
 at its existing result and skips ticks. The second holds writes to that declared
 destination while allowing its producer to refresh. Both use persistent pause rows

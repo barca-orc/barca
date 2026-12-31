@@ -1034,6 +1034,56 @@ queue entries, and each node's `running` badge. Cancel is reachable on these sur
 notice after starting a run, with the same confirmation dialog. While health or ownership is
 unknown, Cancel stays visible but disabled and explains what is being checked.
 
+## Trusted operator deployments
+
+Use `python -m barca.deploy` for a single POSIX host with a private store per
+environment, outside the source checkout. Only operators trusted to execute
+arbitrary Python on that host should receive write access. Review the code and
+bundle before activation. Even verification can execute it with the operator's
+filesystem, network and environment access. There is no sandbox or HTTP upload.
+Keep receipts and bundles private because they can contain source and data.
+
+```sh
+python -m barca.deploy release /srv/store ./repo --reason "reviewed release"
+python -m barca.deploy serve /srv/store --port 8274
+```
+
+On the host, export the active source and receipt. Transfer both to the client
+through your existing trusted channel. Edit the checkout and build a candidate.
+
+```sh
+python -m barca.deploy pull /srv/store checkout > parent.json
+python -m barca.deploy build checkout --parent parent.json --target report > patch.json
+```
+
+For a JSON boundary, add `--server http://localhost:8274 --input source` to
+fetch an upstream value for local computation. Repeat `--target` or `--input`
+as needed. Local builds suppress sinks unless you pass `--publish-local DIR`.
+The operator transfers the reviewed bundle back, drains and stops the managed
+server, then runs these commands on the host.
+
+```sh
+python -m barca.deploy patch /srv/store patch.json --reason "incident 123"
+python -m barca.deploy current /srv/store
+python -m barca.deploy serve /srv/store --port 8274
+```
+
+Activation serializes version allocation, checks the complete parent receipt,
+replays submitted results with sinks disabled and rejects changed inputs or
+values. On a stale parent, pull again, reapply the edit and rebuild. Retrying
+the identical request returns its original receipt. A patch must preserve node
+IDs and kinds. The next release replaces the patch. Pins survive both operations.
+Server publication follows the next eligible get or automatic refresh. With
+`--no-schedule`, request the asset explicitly. Managed servers reject ledger
+writes and dynamic submissions.
+
+The snapshot includes Python files and helpers, excluding hidden directories,
+build outputs and virtual environments. Install dependencies separately on both
+machines. Generations use an empty project configuration and local storage.
+Allow space for a copy of state and relative outputs per generation. Paths
+inside a generation change on activation. Old generations are retained.
+The bundle limit is 32 MiB. Use the launcher for all access to this store.
+
 ## Submitted graphs
 
 Experimental. A running server also takes nodes as JSON. List the files whose functions a

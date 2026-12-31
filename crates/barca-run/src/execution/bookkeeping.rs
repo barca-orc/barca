@@ -426,7 +426,7 @@ impl RunResults {
                         run_hash: if owed {
                             barca_db::sink_publications::OWED.to_string()
                         } else {
-                            run_hash.clone()
+                            sink.publication_hash(run_hash)
                         },
                     });
             }

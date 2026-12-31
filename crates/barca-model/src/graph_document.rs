@@ -40,6 +40,8 @@ struct Envelope<'a> {
     graph_id: String,
     #[serde(default)]
     groups: Vec<crate::ir::NodeGroup>,
+    #[serde(default)]
+    sinks: Vec<Publication>,
     #[serde(borrow)]
     nodes: &'a RawValue,
 }
@@ -71,7 +73,7 @@ struct Node {
     execution: Execution,
     #[serde(default = "yes")]
     deterministic: bool,
-    #[serde(default)]
+    #[serde(default = "yes")]
     cutoff: bool,
     #[serde(default)]
     drop_extra_keys: bool,
@@ -136,9 +138,18 @@ enum Batch {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    asset: String,
+    destination: Sink,
+}
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Sink {
+    #[serde(default)]
+    server_only: bool,
     path: String,
     serializer: Option<SerializerKind>,
     #[serde(default)]
@@ -246,6 +257,28 @@ impl DocumentSource {
                     format!("duplicate node ID '{id}'"),
                 ));
             }
+        }
+        // Lower terminal sink edges into the producer's publication plan.
+        // Both forms use the same validation and execution path.
+        for (i, sink) in envelope.sinks.into_iter().enumerate() {
+            let node = nodes.get_mut(&sink.asset).ok_or_else(|| {
+                invalid(
+                    format!("sinks[{i}].asset"),
+                    format!("unknown asset '{}'", sink.asset),
+                )
+            })?;
+            if node
+                .sinks
+                .iter()
+                .any(|old| old.path == sink.destination.path)
+            {
+                return Err(invalid(
+                    format!("sinks[{i}].destination"),
+                    "duplicate sink path",
+                ));
+            }
+            node.sinks.push(sink.destination);
+            node.validate()?;
         }
         Ok(Self {
             graph_id: envelope.graph_id,
@@ -876,7 +909,6 @@ impl Node {
             ("inputs", json!(self.inputs)),
             ("partitions", json!(self.partitions)),
             ("output_format", json!(self.output_format)),
-            ("sinks", json!(self.sinks)),
             ("sort_by", json!(self.sort_by)),
         ];
         let definition_hash = crate::keyed::value_hash(&json!(["barca-graph-document-v1", fields]));
@@ -926,6 +958,7 @@ impl Node {
                     .sinks
                     .iter()
                     .map(|sink| SinkDecl {
+                        server_only: sink.server_only,
                         path: sink.path.clone(),
                         serializer: sink.serializer,
                         partition_by: sink.partition_by.clone(),
@@ -942,7 +975,7 @@ impl Node {
                 retry_backoff_seconds: self.execution.retry_backoff_seconds,
                 weight: self.execution.weight,
                 deterministic: self.deterministic,
-                cutoff: self.cutoff,
+                cutoff: self.kind == NodeKind::Asset && self.cutoff,
                 drop_extra_keys: self.drop_extra_keys,
                 sort_by: self.sort_by.clone(),
             },

@@ -24,7 +24,7 @@ def aligned(c: str, k: str) -> str:
 def fan_in(ks: dict) -> int:
     return len(ks)
 
-@asset()
+@asset(cutoff=False)
 def plain() -> int:
     return 1
 
@@ -151,7 +151,11 @@ fn cutoff_does_not_change_the_assets_own_definition_hash() {
         .fingerprint
         .definition_hash
         .clone();
-    let source = PIPELINE.replacen("@asset(cutoff=True)\ndef dims", "@asset()\ndef dims", 1);
+    let source = PIPELINE.replacen(
+        "@asset(cutoff=True)\ndef dims",
+        "@asset(cutoff=False)\ndef dims",
+        1,
+    );
     let nodes = barca_python::parse::extract_nodes(&source, "t.py").unwrap();
     let without = barca_python::link::build(&nodes).unwrap();
     let without = without.get_node("t.py:dims").unwrap();

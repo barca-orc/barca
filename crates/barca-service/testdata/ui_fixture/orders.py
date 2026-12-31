@@ -16,26 +16,26 @@ def orders_feed() -> tuple[bool, str]:
     return True, "batch-2026-11-17"
 
 
-@asset(inputs={"version": orders_feed})
+@asset(cutoff=False, inputs={"version": orders_feed})
 def orders(version: str) -> list[dict]:
     """Fresh: a cached result for this code and these inputs."""
     return [{"order_id": 1, "customer_id": 7, "amount": 42.0, "version": version}]
 
 
-@asset()
+@asset(cutoff=False)
 def customers() -> list[dict]:
     """Fresh, and paused (`barca pause customers`)."""
     return [{"customer_id": 7, "segment": "business"}]
 
 
-@asset(inputs={"orders": orders, "customers": customers})
+@asset(cutoff=False, inputs={"orders": orders, "customers": customers})
 def orders_enriched(orders: list, customers: list) -> list[dict]:
     """Stale with a cause: its code changed since its last run, and a queued run covers it."""
     segments = {c["customer_id"]: c["segment"] for c in customers}
     return [{**o, "segment": segments[o["customer_id"]]} for o in orders]
 
 
-@asset(inputs={"orders": orders_enriched}, freshness=Schedule("0 * * * *"))
+@asset(cutoff=False, inputs={"orders": orders_enriched}, freshness=Schedule("0 * * * *"))
 def revenue_hourly(orders: list) -> dict:
     """On an hourly schedule whose 14:00 tick waits for a run slot; its input is stale."""
     return {"revenue": sum(o["amount"] for o in orders)}
@@ -43,9 +43,10 @@ def revenue_hourly(orders: list) -> dict:
 
 # The keys are written out: literal keys are read without importing this file.
 @asset(
+    cutoff=False,
     partitions={
         "day": partitions(["2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"])
-    }
+    },
 )
 def sales_by_day(day: str) -> dict:
     """Partitioned: three keys cached, one failed, one never computed."""
@@ -53,6 +54,7 @@ def sales_by_day(day: str) -> dict:
 
 
 @asset(
+    cutoff=False,
     inputs={"sales": sales_by_day},
     partitions={
         "day": partitions(["2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"])
@@ -69,7 +71,7 @@ def fx_rates() -> dict:
     return {"EUR": 1.08}
 
 
-@asset()
+@asset(cutoff=False)
 def forecast() -> dict:
     """Never run."""
     return {"growth": 0.08}

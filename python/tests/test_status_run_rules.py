@@ -33,7 +33,7 @@ def baseline(n: int) -> dict:
     return {"n": n}
 
 
-@asset(inputs={"base": baseline})
+@asset(cutoff=False, inputs={"base": baseline})
 def direct(base: dict) -> dict:
     return base
 
@@ -53,7 +53,7 @@ def after_gate(g: dict) -> dict:
     return g
 
 
-@asset(inputs={"n": feed})
+@asset(cutoff=False, inputs={"n": feed})
 def plain(n: int) -> dict:
     return {"n": n}
 
@@ -245,8 +245,9 @@ def test_status_agrees_with_what_each_tick_records(project, serve):
     cache = nodes["under_plain"]["cache"]
     assert (cache["state"], cache["reason"]) == ("stale", "upstream_stale"), cache
     served_dry = _steps(project, "under_plain", "--dry-run")
-    assert [served_dry[n]["action"] for n in ("plain", "under_plain")] == ["cached", "cached"], (
-        served_dry
-    )
+    assert [served_dry[n]["action"] for n in ("plain", "under_plain")] == [
+        "cached",
+        "cached",
+    ], served_dry
     dry = _steps(project, "under_plain", "--dry-run", "--local")
     assert [dry[n]["action"] for n in ("plain", "under_plain")] == ["run", "run"], dry

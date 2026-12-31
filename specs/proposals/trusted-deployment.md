@@ -1,6 +1,9 @@
 # Trusted client code deployment
 
-Status: unapproved design for review, unimplemented. This proposes an explicit exception to
+Status: unapproved remote service. The [operator workflow](../../crates/barca-cli/docs/server-mode.md#trusted-operator-deployments)
+implements single-host offline activation using trusted OS access, Python source
+snapshots and JSON result replay. It grants no HTTP deployment authority and
+provides no sandbox. The isolated remote service below remains unimplemented. This proposes an explicit exception to
 [DIRECTION.md](../../DIRECTION.md). Existing `POST /dynamic` accepts wiring for
 deployed operations only. It must remain safe to enable that feature without enabling
 code deployment. None of the names below describes a shipped route.

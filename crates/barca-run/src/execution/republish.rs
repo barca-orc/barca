@@ -1,8 +1,8 @@
 //! Republishing the sinks of cache hits (#662).
 //!
 //! A step served from cache does not run, so its `@sink`s are not written by a worker. Each
-//! sink records the run hash it last published (`barca_db::sink_publications`); a cache hit whose
-//! run hash differs (code A -> B -> A) is republished from the cached artifact by
+//! sink records its publication hash (`barca_db::sink_publications`). A cache hit whose
+//! hash differs (code A -> B -> A or a new encoding) is republished from the cached artifact by
 //! `python -m barca._sinks republish`, without running the step. One that matches writes
 //! nothing. A sink that cannot be republished is owed, as one that is not published when its
 //! step runs is (#1006): the step keeps its result, and the next run tries again.
@@ -65,17 +65,9 @@ pub(super) async fn republish_sinks<'p>(
         };
         let mut sinks = Vec::new();
         for sink in &node.decl.sinks {
-            match published.verdict(&host, id, &sink.path, run_hash) {
+            match published.verdict(&host, id, &sink.path, &sink.publication_hash(run_hash)) {
                 Verdict::Current => {}
-                // A redirected sink (`--sinks local:<dir>`) has no history: the step's
-                // earlier runs wrote the declared path, or another directory.
-                Verdict::Adopt if sink.declared.is_some() => sinks.push(sink.clone()),
-                Verdict::Adopt => session.state.results.publications.push(Publication {
-                    node_id: id.clone(),
-                    sink: sink.path.clone(),
-                    run_hash: run_hash.clone(),
-                }),
-                Verdict::Stale => sinks.push(sink.clone()),
+                Verdict::Adopt | Verdict::Stale => sinks.push(sink.clone()),
             }
         }
         if !sinks.is_empty() {
@@ -220,8 +212,14 @@ pub(super) async fn republish_sinks<'p>(
                         .or_default() += 1;
                     session.state.results.publications.push(Publication {
                         node_id: item.node_id.clone(),
+                        run_hash: session
+                            .prepared
+                            .dag
+                            .get_node(recover::base_of(&item.node_id))
+                            .and_then(|n| n.decl.sinks.iter().find(|s| s.path == sink.path))
+                            .map(|s| s.publication_hash(&run_hash))
+                            .unwrap_or_else(|| barca_db::sink_publications::OWED.to_string()),
                         sink: sink.path,
-                        run_hash: run_hash.clone(),
                     });
                 }
             }

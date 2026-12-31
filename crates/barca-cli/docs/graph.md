@@ -70,6 +70,11 @@ barca graph pipeline.json result
 Use a new `code_digest` when you change the Python function or result-affecting code it
 uses. The producer is responsible for this digest.
 
+Local Python documents can declare terminal publications alongside `nodes`.
+For example, add `"sinks":[{"asset":"summary","destination":{"path":"out.json"}}]`
+to the document for an asset named `summary`. Changing the destination leaves
+the computation cache intact. Submitted documents cannot introduce sinks.
+
 ## Local DuckDB assets
 
 With the DuckDB CLI on PATH, a local document can compute tables without starting a

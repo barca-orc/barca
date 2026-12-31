@@ -15,9 +15,24 @@ In Python, `barca.get("report", server=False, sinks="off")` disables publication
 one local call. The same `sinks=` choices work on `barca.run`. A server checks the
 requested mode against its own configuration.
 
+A sink is a terminal node that publishes the result of one asset. Declare it after
+the asset in the same module. This example writes the local file on both local
+and served runs. Only a long-running server writes the second destination.
 
-`@sink` writes an asset's output to an extra location whenever the asset materializes, for
-example to export a file for another system. It is stacked on top of `@asset`.
+```python
+from barca import asset, sink
+
+@asset()
+def report():
+    return {"orders": 42}
+
+sink("report.json", asset=report)
+sink("published.json", asset=report, server_only=True)
+```
+
+A notebook that uses a configured server can still publish through it. Use
+`barca.get("report", server=False, sinks="off")` for independent computation
+without writes. The stacked form below remains shorthand for the same nodes.
 
 ```python
 import pandas as pd
@@ -52,10 +67,10 @@ def summary() -> dict:
 - A parquet or CSV sink needs a DataFrame, Arrow table or DuckDB relation. Anything else is a sink
   failure: barca never writes pickle bytes under a `.parquet` or `.csv` name.
 - Several `@sink` decorators may be stacked on one asset.
-- A sink is written when its asset runs. Adding a `@sink` or editing one (its path or
-  `serializer=`) changes the asset's run hash, so the next run executes the asset and writes
-  the sink ([The Cache](/reference/cache/)). A cache hit writes a sink only when the sink holds another run
-  hash's output ("Cache hits" below).
+- Adding or changing a sink keeps the asset’s run hash. The next eligible run can
+  publish from its cached artifact. Each destination tracks the producer version,
+  format and dataset layout separately. The first eligible hit after upgrading
+  checks older records again and compares encoded bytes before rewriting.
 - What `@sink` takes is in the table in [Assets, Sensors and Inputs: Accepted arguments](/reference/assets/#accepted-arguments). A path
   passed as `path=`, no path, a second positional argument (`@sink("out.txt", "json")`) or any
   other keyword is an error when the file is read, exit 2. Up to 0.18.1 `@sink(path=...)`
@@ -143,12 +158,12 @@ What follows from that:
 
 ## Cache hits
 
-Barca records which run hash each sink last published: per sink, per partition key of a
-partitioned asset. When the asset is served from cache:
+Barca records a publication hash per destination and partition key. It includes
+the producer run hash and the sink settings. When the asset is served from cache:
 
-- If the sink holds the cached run hash's output, nothing is written.
-- If it holds another one, the sink is written again from the cached artifact, and the step
-  does not run. Code A, then B, then A again: the third run is a cache hit on A, and the sink,
+- If the publication hash matches, nothing is written.
+- When the hash changes, Barca publishes from the cached artifact and skips
+  replacing identical bytes at readable destinations. Code A, then B, then A again: the third run is a cache hit on A, and the sink,
   which held B, holds A again. Each sink that was written prints a line on stderr:
 
   ```
@@ -165,15 +180,15 @@ partitioned asset. When the asset is served from cache:
 - A sink that cannot be written this way is owed, like a sink that is not published when the
   step runs ("Computed and published" above): a warning, `sinks` in the run's JSON, exit 0,
   and the next run tries again. Up to 0.47 it failed the step.
-- barca does not look at what is at the path: a sink file deleted or edited by hand is not
-  written again while its run hash stays the same. `--refresh` naming the asset runs it, which
+- A matching record skips destination inspection. A file deleted or edited by
+  hand stays that way until the next publication check. `--refresh` naming the asset runs it, which
   writes the sink.
 - The record is per machine. A sink on this machine's disk counts as published only by runs on
   this machine; a `s3://`, `gs://` or `abfss://` sink written by another machine (another
   laptop, a server) is not known here, so a run here may write it again, and a run here that
   matches its own record does not see what another machine wrote there since.
-- A metadata DB from before 0.34.0 has no record. The asset's last run that wrote sinks stands
-  in for it, so upgrading writes nothing that is current.
+- Older records contain only the run hash or lack publication history, so
+  the first eligible run after an upgrade can check a sink again.
 
 ## Redirecting or disabling sinks for a run
 
@@ -256,8 +271,8 @@ that cannot be published; a dataset with such a link is not pruned at all until 
 removed. Nothing is read from a declared destination either: no store is listed, and no
 credentials for it are needed.
 
-**The cache.** A step's run hash is made of the sinks it declares, in every mode, so a run
-with `--sinks` reads and writes the same cached results as any other run. What differs is
+**The cache.** A step's run hash excludes sinks and publication mode. A run with
+`--sinks` reads and writes the same cached results as any other run. What differs is
 the record of what each destination holds, which is kept per path:
 
 - *A step that such a run computes* leaves its declared sinks **owed**: `barca status` shows

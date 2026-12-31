@@ -406,10 +406,10 @@ async fn bracketed_canonical_paths_register_complete_partition_identities() {
 
 const LEDGER: &str = r#"
 from barca import asset, sensor
-@asset()
+@asset(cutoff=False)
 def a() -> int:
     return 1
-@asset(inputs={"a": a})
+@asset(cutoff=False, inputs={"a": a})
 def b(a: int) -> int:
     return a + 1
 @sensor()

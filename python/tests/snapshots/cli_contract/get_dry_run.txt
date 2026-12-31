@@ -6,12 +6,10 @@ steps : array
 steps[] : object
 steps[].action : string
 steps[].detail : string
-steps[].env : object  (optional)
-steps[].env.<name> : null|string
 steps[].id : string
 steps[].kind : string
 steps[].reason : string
-steps[].run_hash : string
+steps[].run_hash : string  (optional)
 summary : object
 summary.cached : integer
 summary.unknown : integer

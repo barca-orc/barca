@@ -24,6 +24,7 @@ pub(crate) async fn submit(
     body: String,
 ) -> Result<(StatusCode, Json<Receipt>), ApiError> {
     refuse_if_read_only(&state.reads.config)?;
+    crate::guards::require_unmanaged()?;
     refuse_if_draining(&state.lifecycle, &state.reads.config)?;
     let sources = &state.reads.sources;
     let one_at_a_time = sources.submitting.lock().await;

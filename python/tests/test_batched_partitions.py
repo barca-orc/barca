@@ -434,19 +434,20 @@ def test_a_call_that_raises_fails_every_key_and_a_retry_reruns_only_failed_keys(
 # ─── Failed keys block their own keys (#764) ─────────────────────────────────
 
 CHAIN = (
-    FAILING_KEYS
+    # This checks blocked-key diagnostics with known consumer hashes.
+    FAILING_KEYS.replace("@asset(", "@asset(cutoff=False, ")
     + """
 @asset()
 def prices() -> int:
     return 2
 
 # A second input ends the planner's chain: `promo` and `orders` are a phase after `scored`.
-@asset(partitions={"retailer": partitions_from(scored)}, batch="all", inputs={"prices": prices})
+@asset(cutoff=False, partitions={"retailer": partitions_from(scored)}, batch="all", inputs={"prices": prices})
 def promo(retailer: list[str], scored: dict, prices: int) -> dict:
     _called("promo", retailer)
     return {r: {"promo": scored[r]["r"] * prices} for r in retailer}
 
-@asset(partitions={"retailer": partitions_from(promo)})
+@asset(cutoff=False, partitions={"retailer": partitions_from(promo)})
 def orders(retailer: str, promo: dict) -> dict:
     return {"orders": promo["promo"]}
 

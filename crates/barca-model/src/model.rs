@@ -495,6 +495,9 @@ impl NodeRef {
 /// A `@sink` decorator stacked on an `@asset`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinkDecl {
+    /// Publish only when the run is hosted by a long-running server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_only: bool,
     /// Output path (local, s3://, gs://, etc.). A path ending in `/` is a dataset sink.
     pub path: String,
     /// Serializer kind override.
@@ -512,12 +515,24 @@ pub struct SinkDecl {
     pub dims: Vec<String>,
     /// Set on a sink a run redirected (`--sinks local:<dir>`, #1389): the path the code
     /// declares, while `path` is where this run writes it. Absent on a sink as declared, so
-    /// a declared sink serializes as it always did (it is part of the run hash).
+    /// a declared sink serializes as it always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<str>>,
 }
 
 impl SinkDecl {
+    /// Bind publication to the encoding as well as the asset result. The path is
+    /// already a primary key in the publication ledger.
+    pub fn publication_hash(&self, run_hash: &str) -> String {
+        crate::keyed::value_hash(&serde_json::json!([
+            run_hash,
+            self.serializer,
+            self.partition_by,
+            self.rows_per_file,
+            self.dims
+        ]))
+    }
+
     /// A path ending in `/` is a dataset prefix, written as a Hive-partitioned dataset.
     pub fn is_dataset(&self) -> bool {
         self.path.ends_with('/')

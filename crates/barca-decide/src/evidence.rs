@@ -104,7 +104,7 @@ mod tests {
 
     const PIPELINE: &str = r#"
 from barca import asset, collect, partitions
-@asset(partitions={"k": partitions(["a", "b"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b"])})
 def part(k: str) -> str:
     return k
 @asset(inputs={"every": collect(part)}, partitions={"k": partitions(["a", "b"])})

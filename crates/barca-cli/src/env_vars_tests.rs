@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 /// why. A name ending in `*` stands for every name with that prefix.
 const INTERNAL_ENV_VARS: &[(&str, &str)] = &[
     (
+        "BARCA_DEPLOYMENT",
+        "generation number set by the trusted deployment launcher to disable writers without a parent",
+    ),
+    (
         "BARCA_WORKER*",
         "set by the coordinator on its own Python worker processes",
     ),

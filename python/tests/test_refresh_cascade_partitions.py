@@ -30,12 +30,12 @@ def called(name):
 def data():
     return Path("data.txt").read_text().strip()
 
-@asset(partitions={"account": partitions(KEYS)})
+@asset(cutoff=False, partitions={"account": partitions(KEYS)})
 def drivers(account: str) -> str:
     called("drivers " + account)
     return account + ":" + data()
 
-@asset(partitions={"account": partitions(KEYS)})
+@asset(cutoff=False, partitions={"account": partitions(KEYS)})
 def cutoffs(account: str) -> str:
     called("cutoffs " + account)
     return account + ":" + data()
@@ -49,14 +49,14 @@ def app(rows: list) -> list:
 """
 
 UNBATCHED = """
-@asset(inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)})
+@asset(cutoff=False, inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)})
 def monetized(account: str, drivers: str, cutoffs: str) -> str:
     called("monetized " + account)
     return drivers + "|" + cutoffs
 """
 
 BATCHED = """
-@asset(inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)}, batch=2)
+@asset(cutoff=False, inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)}, batch=2)
 def monetized(account: list[str], drivers: dict, cutoffs: dict) -> dict:
     for k in account:
         called("monetized " + k)

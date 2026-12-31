@@ -2722,7 +2722,7 @@ async fn partition_grid_and_key_match_contract() {
         dir.path().join("pipeline.py"),
         r#"
 from barca import asset, partitions, partitions_from
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> dict:
     if k == "b":
         raise ValueError(f"no rows for {k}")
@@ -2967,7 +2967,7 @@ async fn with_upstream_is_carried_by_a_run_its_dry_run_its_scope_and_its_replay(
         dir.path().join("pipeline.py"),
         r#"
 from barca import asset, collect, partitions
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> int:
     return len(k)
 @asset(inputs={"values": collect(base)})

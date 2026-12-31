@@ -5,17 +5,17 @@ const CHAINED: &str = r#"
 from barca import asset, collect, partitions_from
 
 
-@asset()
+@asset(cutoff=False)
 def keys() -> list:
     return ["a", "b", "c"]
 
 
-@asset(partitions={"region": partitions_from(keys)})
+@asset(cutoff=False, partitions={"region": partitions_from(keys)})
 def sales(region: str) -> dict:
     return {"region": region}
 
 
-@asset(partitions={"region": partitions_from(sales)})
+@asset(cutoff=False, partitions={"region": partitions_from(sales)})
 def margin(region: str, sales: dict) -> dict:
     return sales
 

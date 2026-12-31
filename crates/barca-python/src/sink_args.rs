@@ -52,13 +52,29 @@ pub(crate) fn check(
         .iter()
         .find_map(|decorator| match &decorator.expression {
             Expr::Call(call) if barca.recognized(&call.func) == Some("sink") => {
+                if let Some(kw) = keyword(call, "asset") {
+                    return Some(Problem {
+                        offset: kw.value.range().start().to_usize(),
+                        message: "a stacked sink already has an asset".into(),
+                        fix: "Move sink(path, asset=name) after the function.".into(),
+                    });
+                }
                 check_call(call, dims, source)
             }
             _ => None,
         })
 }
 
-fn check_call(call: &ast::ExprCall, dims: &[String], source: &str) -> Option<Problem> {
+pub(crate) fn check_call(call: &ast::ExprCall, dims: &[String], source: &str) -> Option<Problem> {
+    if let Some(kw) = keyword(call, "server_only")
+        && !matches!(&kw.value, Expr::BooleanLiteral(_))
+    {
+        return Some(Problem {
+            offset: kw.value.range().start().to_usize(),
+            message: "server_only must be a boolean literal".into(),
+            fix: "Use server_only=True or server_only=False".into(),
+        });
+    }
     let path = match call.arguments.args.first() {
         Some(Expr::StringLiteral(path)) => path,
         // A path barca cannot read declares no sink it could write: refused, not dropped
@@ -87,6 +103,13 @@ fn check_call(call: &ast::ExprCall, dims: &[String], source: &str) -> Option<Pro
             offset,
             message,
             fix,
+        });
+    }
+    if path.value.to_string().trim().is_empty() {
+        return Some(Problem {
+            offset: path.range().start().to_usize(),
+            message: "a sink path cannot be empty".into(),
+            fix: "Use a file path or dataset directory".into(),
         });
     }
     let path = path.value.to_string();

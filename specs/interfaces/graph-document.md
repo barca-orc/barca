@@ -44,10 +44,10 @@ The DAG orders nodes by ID independently of submission order.
 | `freshness` | `{"type":"Always"}`, `{"type":"Manual"}` or `{"type":"Schedule","value":"* * * * *"}`. Sensors default to Manual. Assets and tasks default to Always. |
 | `schedule` | Optional for Schedule freshness. Fields are `max_failures` (positive 32-bit integer), `timeout_seconds` (unsigned 64-bit integer, zero means unlimited) and `batch` (the per-run batch override string). Omitted values use scheduler defaults. |
 | `batch` | `{"type":"size","size":64}`, `{"type":"all"}` or `{"type":"groups","groups":[["delivery=A","delivery=B"]],"strict":false}`. Sizes are positive. Groups contain distinct key labels. Omission gives one key per call. |
-| `sinks` | Array of objects with `path` and optional `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
+| `sinks` | Array of objects with `path` and optional `server_only` (default false), `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
 | `env` | List of declared environment names, empty by default. The run hash incorporates resolved values. |
 | `execution` | Object with `weight` (default 1), `retries` (total attempts, default 1), `retry_backoff_seconds` (default 0), `timeout_seconds` (default 0). Weight and attempts are positive integers. Retry backoff is a nonnegative number whose attempt-scaled delay must fit a duration. Timeout is a nonnegative integer in seconds. |
-| `deterministic`, `cutoff` | Booleans, default `true` and `false` respectively. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
+| `deterministic`, `cutoff` | Booleans, both default `true` for assets. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
 | `drop_extra_keys` | Batched output control, default `false`. It requires `batch`. |
 | `sort_by` | List of column names a returned table is sorted by before it is written, empty by default: each key's rows of a batched call's table, or the one table of a node without `batch`. |
 
@@ -94,11 +94,20 @@ axes are unsupported by the existing planner. Submit resolved static keys and
 resolved groups for computed partition and batching rules. Python expressions
 are outside the document grammar.
 
+## Terminal sinks
+
+The envelope accepts `sinks` entries such as
+`{"asset":"summary","destination":{"path":"report.json","server_only":true}}`.
+The asset belongs to this document. The compiler lowers this edge to the same
+publication plan as a node’s nested `sinks` array. Sink settings are separate
+from computation identity. A cache hit can publish a new destination. The
+dynamic HTTP endpoint refuses both forms of sink declarations.
+
 ## Fingerprints and runtime capabilities
 
 Barca hashes canonical JSON for the definition fingerprint. It includes the
 document version domain, graph ID, kind, runtime, payload, producer code digest,
-declared input bindings and partition definitions, output format, sinks and
+declared input bindings and partition definitions, output format and
 sort columns. Object key order and graph node order do not affect the hash.
 Array order is significant. Changing batch size, retries, backoff, timeouts,
 weight, or freshness keeps the definition hash stable. Upstream results and

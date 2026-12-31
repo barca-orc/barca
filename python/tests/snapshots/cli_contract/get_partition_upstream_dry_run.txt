@@ -27,7 +27,6 @@ steps[].partitions.will_run : integer
 steps[].partitions.will_run_keys : array
 steps[].partitions.will_run_keys[] : string
 steps[].reason : string
-steps[].run_hash : string  (optional)
 summary : object
 summary.cached : integer
 summary.unknown : integer

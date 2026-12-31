@@ -29,18 +29,22 @@ def test_following_the_nodes_of_a_run_costs_the_same_for_each_whatever_their_num
         for layer in range(layers):
             for i in range(width):
                 if layer == 0:
-                    lines += ["@asset()", f"def n0_{i}() -> int:", "    return 1", ""]
+                    lines += ["@asset(cutoff=False)", f"def n0_{i}() -> int:", "    return 1", ""]
                 else:
                     a, b = f"n{layer - 1}_{i}", f"n{layer - 1}_{(i + 1) % width}"
                     lines += [
-                        f'@asset(inputs={{"a": {a}, "b": {b}}})',
+                        f'@asset(cutoff=False, inputs={{"a": {a}, "b": {b}}})',
                         f"def n{layer}_{i}(a: int, b: int) -> int:",
                         "    return a + b",
                         "",
                     ]
         last = ", ".join(f'"x{i}": n{layers - 1}_{i}' for i in range(width))
         params = ", ".join(f"x{i}: int" for i in range(width))
-        lines += [f"@asset(inputs={{{last}}})", f"def done({params}) -> int:", "    return 0"]
+        lines += [
+            f"@asset(cutoff=False, inputs={{{last}}})",
+            f"def done({params}) -> int:",
+            "    return 0",
+        ]
         (root / "p.py").write_text("\n".join(lines) + "\n")
         proc = barca(
             root,

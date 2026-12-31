@@ -825,7 +825,7 @@ def first(k: str) -> str:
 @sensor(partitions={"k": partitions(KEYS)})
 def second(k: str) -> str:
     return k
-@asset(partitions={"k": partitions(KEYS)}, inputs={"a": first, "b": second})
+@asset(cutoff=False, partitions={"k": partitions(KEYS)}, inputs={"a": first, "b": second})
 def reader(k: str, a: str, b: str) -> str:
     return a + b
 @asset(partitions={"k": partitions(KEYS)}, inputs={"value": reader})
@@ -946,7 +946,7 @@ def tail(k: str, value: str) -> str:
 
     #[test]
     fn ordinary_partition_domains_use_preparation_windows_too() {
-        let source = SOURCE.replace("@sensor(", "@asset(");
+        let source = SOURCE.replace("@sensor(", "@asset(cutoff=False, ");
         let (dag, phases) = fixture_with(&source);
         let keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
         for base in ["t.py:first", "t.py:second", "t.py:reader", "t.py:tail"] {

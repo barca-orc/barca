@@ -388,6 +388,11 @@ def test_the_contract_case_table_prints_the_same_locally_and_through_a_server(tm
 def test_the_planning_pipeline_prints_the_same_locally_and_through_a_server(tmp_path):
     local = write_planning_pipeline(tmp_path / "local")
     served = write_planning_pipeline(tmp_path / "served")
+    # The two projects write different Parquet bytes. Compare the same graph
+    # identities on both machines using definition-based edges for this fixture.
+    for project in (local, served):
+        source = project.root / "assets.py"
+        source.write_text(source.read_text().replace("@asset(", "@asset(cutoff=False, "))
     tasks = ",".join(local.names("task"))
     table = [(case, [tasks if a == "TASKS" else a for a in argv]) for case, argv in PLANNING_TABLE]
     results, diffs = _parity(local.root, served.root, table, ("assets.py",))
@@ -406,7 +411,7 @@ REGIONS = ["emea", "apac"]
 MANY = [f"k{i:04}" for i in range(1203)]
 
 
-@asset(partitions={"day": partitions(DAYS), "region": partitions(REGIONS)})
+@asset(cutoff=False, partitions={"day": partitions(DAYS), "region": partitions(REGIONS)})
 def events(day: str, region: str) -> list:
     if day == "d2" and region == "apac":
         raise ValueError(f"no rows for {region} on {day}")

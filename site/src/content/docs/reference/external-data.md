@@ -100,10 +100,10 @@ asset and records nothing, so it answers "is this up to date?" below a sensor wi
 
 ## Early cutoff: `@asset(cutoff=True)`
 
-An asset's consumers fold in its run hash, so when it reruns (its code, an upstream or a sensor
-it reads changed) everything below it reruns, even when it wrote exactly the bytes it wrote
-before. A global step that every partition key reads is the expensive case: one rerun reruns
-every key. `cutoff=True` makes what reads the asset depend on the bytes it wrote instead:
+By default each consumer uses the asset’s output digest. If an edit changes
+the asset’s code and leaves its bytes unchanged, consumers can reuse their
+results. Use `cutoff=False` on a producer to use its run hash instead and
+allow same-phase planning. Switching modes can cause a one-time cache miss.
 
 ```python
 from pathlib import Path
@@ -185,12 +185,9 @@ How it works:
 - Only on `@asset`. A sensor's output already counts below it; a task is never served from
   cache. Experimental ([CLI Contract](/reference/cli-contract/)).
 
-Why opt-in, not automatic for small outputs: turning cutoff on reruns everything below the
-asset once, so turning it on for every asset in an upgrade would rerun every pipeline; and every
-cutoff asset ends its chain and makes what reads it `unknown` in a dry run until it has run.
-Whether an output is small is only known after it ran, so an automatic rule would change the
-plan and the dry run from run to run. You choose where the extra phase pays for itself: a global
-step read by many keys, or one whose inputs change more often than its result.
+Use `cutoff=False` when the cost of an extra planning phase outweighs reuse,
+for example in a long chain of cheap operations. The choice applies to all
+consumers of that producer and stays the same across output sizes.
 
 See also: [The Cache](/reference/cache/), [Assets, Sensors and Inputs: Sensors](/reference/assets/#sensors), [The Run Hash](/reference/hashing/), [barca status](/reference/cli/status/).
 

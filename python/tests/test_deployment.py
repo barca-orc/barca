@@ -1,0 +1,196 @@
+"""Trusted single-host deployment and publication from an asset version."""
+
+import copy
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from barca import deploy
+
+from .helpers import barca, clean_env, free_port, wait_until
+from .served import Serve
+
+PIPELINE = """
+from barca import asset, sink, task
+from helper import value
+
+@asset()
+def source():
+    return value()
+
+@asset(inputs={"n":source})
+def report(n):
+    return n + 1
+
+@task(inputs={"n":report})
+def never(n):
+    with open("task-ran", "w") as output:
+        output.write(str(n))
+
+sink("local.json", asset=report)
+sink("served.json", asset=report, server_only=True)
+"""
+
+
+@pytest.fixture
+def project(tmp_path):
+    repo, store = tmp_path / "repo", tmp_path / "store"
+    repo.mkdir()
+    (repo / "pipeline.py").write_text(PIPELINE)
+    (repo / "helper.py").write_text("def value(): return 5\n")
+    base = deploy.promote(
+        store, deploy.build(repo, deploy.current(store), []), "release", "initial"
+    )
+    return repo, store, base
+
+
+def test_two_promotions_one_parent_and_recovery(project, tmp_path):
+    repo, store, base = project
+    candidates = []
+    for n in [10, 20]:
+        (repo / "helper.py").write_text(f"def value(): return {n}\n")
+        candidates.append(deploy.build(repo, base, ["report"]))
+
+    def submit(bundle):
+        try:
+            return deploy.promote(store, bundle, "patch", "incident-123")
+        except ValueError as error:
+            assert "stale parent" in str(error)
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(submit, candidates))
+    assert answers.count(None) == 1
+    winner = answers.index(None) ^ 1
+    head = deploy.current(store)
+    assert head["number"] == 2 and head["baseline"] == 1
+    assert head["digest"] == candidates[winner]["digest"] != base["digest"]
+    assert submit(candidates[winner]) == head
+    assert not (store / head["directory"] / "served.json").exists()
+    checkout = tmp_path / "checkout"
+    assert deploy.pull(store, checkout) == head
+    assert (checkout / "helper.py").read_text() == candidates[winner]["manifest"]["files"][
+        "helper.py"
+    ]
+    replacement = deploy.promote(store, deploy.build(checkout, head, []), "release", "reviewed")
+    assert replacement["baseline"] == replacement["number"] == 3
+    assert replacement["digest"] == head["digest"] and replacement["kind"] == "release"
+
+
+def test_reject_inconsistent_candidate_and_reused_request(project):
+    repo, store, base = project
+    candidate = deploy.build(repo, base, ["report"])
+    wrong = copy.deepcopy(candidate)
+    wrong["parent"]["digest"] = "inconsistent"
+    with pytest.raises(ValueError, match="stale parent"):
+        deploy.promote(store, wrong, "patch", "race")
+    wrong = copy.deepcopy(candidate)
+    wrong["manifest"]["files"]["helper.py"] += "\n"
+    with pytest.raises(ValueError, match="digest"):
+        deploy.promote(store, wrong, "patch", "tampered")
+    wrong = copy.deepcopy(candidate)
+    wrong["results"]["report"]["value"] = -1
+    with pytest.raises(ValueError, match="inputs changed"):
+        deploy.promote(store, wrong, "patch", "wrong value")
+    assert deploy.current(store) == base
+    deploy.promote(store, candidate, "patch", "incident")
+    with pytest.raises(ValueError, match="request ID"):
+        deploy.promote(store, candidate, "patch", "different")
+
+
+def test_activation_preserves_pins_and_rejects_removal(project):
+    repo, store, base = project
+    root = store / base["directory"]
+    assert barca(root, "get", "report").returncode == 0
+    published = (root / "local.json").read_bytes()
+    (root / "override.json").write_text("10")
+    pin = barca(root, "pin", "source", "--from-file", "override.json", "--json")
+    assert pin.returncode == 0, pin.stderr
+    (repo / "helper.py").write_text("def value(): return 20\n")
+    head = deploy.promote(store, deploy.build(repo, base, []), "release", "update")
+    assert (store / head["directory"] / "local.json").read_bytes() == published
+    result = barca(store / head["directory"], "get", "report", "-o", "value")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == 11
+    (repo / "pipeline.py").write_text("from barca import asset\n@asset()\ndef new(): return 0\n")
+    with pytest.raises(ValueError, match="pinned asset"):
+        deploy.promote(store, deploy.build(repo, head, []), "release", "remove")
+    assert deploy.current(store) == head
+
+
+def test_versioned_server_owns_lock_refuses_legacy_writers_and_refreshes(project):
+    repo, store, base = project
+    port = free_port()
+    root = store / base["directory"]
+    url = f"http://127.0.0.1:{port}"
+
+    def ready():
+        try:
+            with urllib.request.urlopen(url + "/health", timeout=1) as response:
+                return response.status == 200
+        except OSError:
+            return False
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "barca.deploy", "serve", str(store), "--port", str(port)],
+        env=clean_env(),
+    )
+    try:
+        wait_until(ready, proc=proc)
+        with pytest.raises(ValueError, match="Drain"):
+            deploy.promote(store, deploy.build(repo, base, []), "patch", "while running")
+        for route in ["/dynamic", "/ledger/runs", "/ledger/refresh"]:
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        url + route, data=b"{}", headers={"Content-Type": "application/json"}
+                    ),
+                    timeout=5,
+                )
+            assert err.value.code == 403
+        wait_until((root / "served.json").exists, "automatic publication", timeout=85, proc=proc)
+        assert json.loads((root / "served.json").read_text()) == 6
+        assert not (root / "task-ran").exists()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+def test_new_and_conditional_sink_publish_without_recomputing(project):
+    repo, _, _ = project
+    first = barca(repo, "get", "report", "--json")
+    assert first.returncode == 0, first.stderr
+    assert (repo / "local.json").exists() and not (repo / "served.json").exists()
+    (repo / "pipeline.py").write_text(PIPELINE + '\nsink("more.json", asset=report)\n')
+    second = barca(repo, "get", "report", "--json")
+    assert json.loads(second.stdout)["steps_executed"] == 0
+    assert (repo / "more.json").read_text() == "6"
+    (repo / "helper.py").write_text("def value(): return 2+3\n")
+    changed = barca(repo, "get", "report", "--json")
+    assert json.loads(changed.stdout)["steps_executed"] == 1
+    with Serve(repo, "--no-schedule") as server:
+        result = barca(repo, "get", "report", "--server", server.url, "--json")
+        assert result.returncode == 0, result.stderr
+        assert (repo / "served.json").read_text() == "6"
+
+
+def test_remote_parent_local_step_and_verified_publication(project, tmp_path):
+    repo, store, base = project
+    out = tmp_path / "out"
+    with Serve(store / base["directory"], "--no-schedule") as server:
+        bundle = deploy.build(
+            repo, base, ["report"], server=server.url, inputs=["source"], publish_local=out
+        )
+    assert bundle["results"]["report"]["value"] == 6
+    assert list(out.rglob("local.json"))
+    receipt = deploy.promote(store, bundle, "patch", "handoff")
+    root = store / receipt["directory"]
+    with Serve(root, "--no-schedule") as server:
+        report = barca(repo, "get", "report", "--server", server.url, "--json")
+        assert report.returncode == 0, report.stderr
+        assert json.loads(report.stdout)["steps_executed"] == 0
+        assert (root / "served.json").read_text() == "6"

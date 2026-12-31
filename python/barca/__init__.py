@@ -145,7 +145,7 @@ def asset(
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = False,
+    cutoff: bool = True,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
     sort_by: list[str] | None = None,
@@ -167,7 +167,7 @@ def asset[F: Callable[..., Any]](
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = False,
+    cutoff: bool = True,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
     sort_by: list[str] | None = None,
@@ -373,11 +373,15 @@ def sink(
     path: str,
     /,
     *,
+    asset: Callable[..., Any] | None = None,
+    server_only: bool = False,
     serializer: Serializer | None = None,
     partition_by: list[str] | tuple[str, ...] | None = None,
     rows_per_file: int | None = None,
 ) -> Callable[[F], F]:
-    """Declare a sink output (stacked on @asset).
+    """Declare a publication from an asset. Use sink("out.json", asset=report)
+    after defining report, or stack @sink("out.json") on the asset.
+    server_only=True suppresses publication in local runs.
 
     path may be local or a remote URI (abfss://, s3://, gs://). serializer
     overrides the format ("json", "pickle", "parquet", "csv"); it defaults to the

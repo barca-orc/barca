@@ -80,9 +80,8 @@ pub(crate) const RULES: &[Rule] = &[
     },
     Rule {
         part: SINK,
-        counts: Counts::Yes,
-        reason: "a cached step writes a sink only when it holds another run hash's output \
-                 (`barca docs sinks`), so a new or edited sink has to run the asset to be written",
+        counts: Counts::No,
+        reason: "a sink reads the cached result and has its own publication identity",
     },
     Rule {
         part: OTHER_DECORATOR,

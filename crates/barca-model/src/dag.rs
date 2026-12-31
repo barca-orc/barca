@@ -17,6 +17,25 @@ use crate::ir::{DagNode, EdgeKind, NodeGroup, NodeKind};
 
 pub use crate::dag_error::DagError;
 
+/// A terminal publication node. Its sole input is an asset. The execution
+/// planner can fuse it with its producer or run it from an existing artifact.
+#[derive(Debug, Clone, Copy)]
+pub struct SinkNode<'a> {
+    pub input: &'a str,
+    pub destination: &'a crate::model::SinkDecl,
+}
+
+impl Dag {
+    pub fn sink_nodes(&self) -> impl Iterator<Item = SinkNode<'_>> {
+        self.graph.node_weights().flat_map(|n| {
+            n.decl.sinks.iter().map(|destination| SinkNode {
+                input: &n.id,
+                destination,
+            })
+        })
+    }
+}
+
 /// The constructed DAG — validated, acyclic, ready for plan generation.
 #[derive(Debug, Clone)]
 pub struct Dag {

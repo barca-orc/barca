@@ -451,11 +451,11 @@ def last(t, s):
     const LATE: &str = "\
 from barca import asset, partitions, collect
 
-@asset(partitions={'j': partitions(['p'])})
+@asset(cutoff=False, partitions={'j': partitions(['p'])})
 def slow_keys(j):
     return j
 
-@asset(partitions={'k': partitions(['a', 'b'])})
+@asset(cutoff=False, partitions={'k': partitions(['a', 'b'])})
 def first(k):
     return k
 

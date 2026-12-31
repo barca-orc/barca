@@ -378,7 +378,7 @@ These are all the arguments barca's decorators and helpers take:
 | `@asset` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `deterministic`, `cutoff`, `batch`, `extra_keys`, `sort_by` |
 | `@sensor` | none | `name`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight` |
 | `@task` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `batch`, `extra_keys`, `sort_by` |
-| `@sink` | one | `serializer`, `partition_by`, `rows_per_file` |
+| `@sink` | one | `asset`, `server_only`, `serializer`, `partition_by`, `rows_per_file` |
 | `partitions()` | one | none |
 | `partitions_from()` | one | none |
 | `batches()` | one | `strict` |
@@ -573,7 +573,8 @@ export SOURCE_CSV=b.csv
 barca get summary pipeline.py --agent     # raw and summary run again
 ```
 
-- Changing a declared variable re-materializes the asset and everything downstream of it.
+- Changing a declared variable re-materializes the asset. By default downstream
+  steps rerun only when its bytes change.
   Unset is its own value, distinct from an empty string. Variables that are not declared are
   not part of the cache key.
 - A declared variable that is not set in barca's environment is read from the project's `.env`

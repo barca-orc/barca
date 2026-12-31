@@ -19,12 +19,12 @@ import time
 from barca import asset, task
 
 
-@asset()
+@asset(cutoff=False)
 def src() -> dict:
     return {"t": time.time()}
 
 
-@asset(inputs={"s": src})
+@asset(cutoff=False, inputs={"s": src})
 def mid(s: dict) -> dict:
     return {"t": s["t"]}
 
@@ -41,7 +41,7 @@ from barca import asset, collect, partitions
 KEYS = os.environ.get("BARCA_TEST_KEYS", "a,b,c").split(",")
 
 
-@asset(partitions={"k": partitions([x for x in KEYS])})
+@asset(cutoff=False, partitions={"k": partitions([x for x in KEYS])})
 def part(k: str) -> dict:
     return {"k": k}
 

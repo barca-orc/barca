@@ -17,12 +17,12 @@ command would run without running it.
 |---|---|
 | Normal, cache-aware | `barca get target pipeline.py` |
 | Recompute everything in the cone | `barca get target pipeline.py --refresh-all` |
-| Recompute chosen assets and everything downstream of them | `barca get target pipeline.py --refresh a,b` |
-| Recompute only the chosen assets | `barca get target pipeline.py --refresh a,b --no-cascade` |
+| Recompute chosen assets and update affected consumers | `barca get target pipeline.py --refresh a,b` |
+| Suppress forced propagation along run-hash edges | `barca get target pipeline.py --refresh a,b --no-cascade` |
 | Recompute some keys of a partitioned target | `barca get sales pipeline.py --partition region=emea --refresh sales` |
 | Run a task, cached upstream | `barca run task pipeline.py` |
-| Run a task, refresh chosen upstream assets and everything downstream of them | `barca run task pipeline.py --refresh a,b` |
-| Run a task, refresh only the chosen assets | `barca run task pipeline.py --refresh a,b --no-cascade` |
+| Run a task and update consumers of chosen upstream assets | `barca run task pipeline.py --refresh a,b` |
+| Run a task without forced propagation along run-hash edges | `barca run task pipeline.py --refresh a,b --no-cascade` |
 | Run a task, refresh all upstream assets | `barca run task pipeline.py --refresh-all` |
 
 `barca get` and `barca run` take the same three flags. On `get` the target is an asset, so
@@ -31,8 +31,9 @@ command would run without running it.
 
 ### Exactly what `--refresh` does
 
-- `--refresh a,b` re-materializes the assets you name **and every asset downstream of them** in
-  the target's cone (the cascade), so the refreshed data reaches the target. A step re-run by the
+- `--refresh a,b` re-materializes the named assets. By default consumers run
+  when their input bytes change. With `cutoff=False` on a producer, the refresh
+  also forces its consumers in the target's cone to run. A step re-run by the
   cascade reports `reason: "refresh_cascade"` and a `detail` naming the asset it cascaded from.
 - It takes one comma-separated list; `--refresh a b` is an error, although `get` and `run` take
   targets separated by spaces: `barca get total --refresh a b pipeline.py` exits 2 with "'b'
@@ -42,17 +43,16 @@ command would run without running it.
   typo never silently does nothing.
 - It does **not** rebuild the upstream of what you name, or assets in the cone that do not depend
   on it. Those keep serving from cache.
-- It does **not** reach assets outside the target's cone. When a refresh writes new bytes, a
-  consumer that another target reads keeps its run hash and its old result, and `barca status`
-  reports it `cached`: refresh again with a target below it, or name it in `--refresh`
-  ([Batched Partitions: When a consumer's keys are stale](/reference/batched-partitions/#when-a-consumers-keys-are-stale)).
+- It does **not** run assets outside the target's cone. A consumer outside the
+  cone sees changed bytes on its next request. With `cutoff=False` its input
+  hash can remain unchanged, so refresh again with a target below it.
 - The cascade stops at an `@asset(cutoff=True)`: what reads it is decided by the bytes the
   refresh wrote ([External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue)). Same bytes, it stays cached and carries no warning; new
   bytes, it runs as `not_materialized`. Name it in `--refresh`, or use `--refresh-all`, to
   recompute it anyway.
-- `--no-cascade` re-materializes **only** the assets you name. Run hashes cover definitions and
-  upstream hashes, not output contents, so a cached downstream asset still matches and the
-  refreshed data never reaches it. Barca prints
+- `--no-cascade` disables forced propagation. Byte-based edges still react
+  to changed data. On `cutoff=False` edges a cached result can still match
+  even after the producer wrote different bytes. Barca prints
   `warning: 'mid' was served from cache but depends on refreshed 'src' ...` when this happens.
   Partitioned consumers report this once per node when any cached keys depend on the
   refresh, and the warning propagates through cached consumers to downstream fan-ins.

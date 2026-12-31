@@ -10,12 +10,19 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Breaking
 
+- Asset consumers now use output bytes by default. Set `cutoff=False` for run-hash dependencies and same-phase planning. Existing downstream steps can miss once and predictions can be unknown until the producer completes.
+- Scheduling-enabled servers refresh uncovered automatic assets every minute, including their eligible sinks. Use `--no-schedule` to disable automatic work.
+- Sink declarations have their own publication identity. Changing them no longer invalidates the asset. Older publication records are checked again on first use.
+
 - Task results cannot feed other tasks. Use an asset for data or an underscore input for ordering.
 
 - `evaluate` now requires every input outside the computed slice, including cached and pinned inputs. Supply each with `--given` or Python's `given=`. A missing input exits 2 or returns HTTP 400.
 - With `BARCA_SERVER` or `[server] url`, `get` and `run` now use deployed code by default. Use `--ledger` for local computation with shared storage, or `--local` for independent execution (`server=False` in Python).
 
 ### Features
+
+- Use `sink("out.json", asset=report, server_only=True)` to limit publication to served runs. Stacked declarations continue to work.
+- `python -m barca.deploy` supports trusted single-host release snapshots, emergency patches, stale-parent checks and rollback by redeployment.
 
 - Local graph documents can run DuckDB SQL assets directly against Parquet inputs.
 

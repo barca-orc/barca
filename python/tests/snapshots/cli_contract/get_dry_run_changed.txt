@@ -5,13 +5,13 @@ dry_run : boolean
 steps : array
 steps[] : object
 steps[].action : string
-steps[].changed : array
+steps[].changed : array  (optional)
 steps[].changed[] : string
 steps[].detail : string
 steps[].id : string
 steps[].kind : string
 steps[].reason : string
-steps[].run_hash : string
+steps[].run_hash : string  (optional)
 summary : object
 summary.cached : integer
 summary.unknown : integer

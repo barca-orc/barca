@@ -1296,7 +1296,7 @@ fn the_number_of_positional_arguments_is_checked() {
     for (decorators, message, fix) in [
         (
             "@asset()\n@sink()",
-            "@sink takes one positional argument (`path`), and is called with none. @sink accepts: serializer",
+            "@sink takes one positional argument (`path`), and is called with none. @sink accepts: asset, server_only, serializer",
             "Write it like `@sink(\"path/to/file.json\", serializer=\"json\")`.",
         ),
         (

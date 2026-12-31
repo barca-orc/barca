@@ -135,7 +135,8 @@ def test_status_on_a_fresh_project_reports_never_run_and_writes_nothing(project)
     assert by["src"]["last_materialization"] is None
     assert by["report"]["kind"] == "task"
     assert by["report"]["cache"]["state"] == "always_runs"
-    assert result["summary"]["never_run"] == 2
+    assert result["summary"]["never_run"] == 1
+    assert by["mid"]["cache"]["reason"] == "cutoff_pending"
     assert not (project / ".barca").exists(), "status must not create .barca"
 
 
@@ -167,15 +168,15 @@ def test_sample_rows_are_opt_in_and_bounded(project):
     assert src["shape"]["sample"] == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
 
 
-def test_changing_code_marks_the_asset_and_its_downstream_stale(project):
+def test_changing_code_leaves_downstream_waiting_for_new_bytes(project):
     ok(barca(project, "get", "mid", "pipeline.py"))
     path = project / "pipeline.py"
     path.write_text(path.read_text().replace('"name": "a"', '"name": "z"'))
     by = nodes(status(project, "pipeline.py"))
     assert by["src"]["cache"]["state"] == "stale"
     assert by["src"]["cache"]["reason"] == "changed"
-    assert by["mid"]["cache"]["state"] == "stale"
-    assert by["mid"]["cache"]["reason"] == "upstream_stale"
+    assert by["mid"]["cache"]["state"] == "unknown"
+    assert by["mid"]["cache"]["reason"] == "cutoff_pending"
     assert "src" in by["mid"]["cache"]["detail"]
     # The previous materialization is still reported.
     assert by["src"]["last_materialization"]["status"] == "success"
@@ -285,8 +286,8 @@ def test_partitioned_assets_summarize_per_key_state(project):
         "missing_keys": ["k=c"],
         "behind": 1,
     }
-    assert grown["summary"]["cache"]["state"] == "stale"
-    assert grown["summary"]["cache"]["reason"] == "upstream_stale"
+    assert grown["summary"]["cache"]["state"] == "unknown"
+    assert grown["summary"]["cache"]["reason"] == "cutoff_pending"
 
 
 SLOW_FIRST_KEY = """

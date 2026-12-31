@@ -176,6 +176,9 @@ HELPER_EDITS = {
 def test_editing_a_helper_module_invalidates_exactly_its_users(planning_pipeline, edit):
     module, old, new, users = HELPER_EDITS[edit]
     root = planning_pipeline.root
+    # Compare the entire dependency cone before any input bytes exist.
+    source_file = root / "assets.py"
+    source_file.write_text(source_file.read_text().replace("@asset(", "@asset(cutoff=False, "))
     before = run_hashes(root)
     path = root / module
     source = path.read_text()
@@ -314,7 +317,7 @@ def test_a_registry_source_switch_is_seen_only_when_declared(planning_pipeline):
     declared = get_exited(root, V2_CSV)
     assert {s: declared[s]["status"] for s in declared} == {
         "account_exit_registry": "ran",
-        "exited_accounts": "ran",
+        "exited_accounts": "cached",  # newly declared input, same registry bytes
     }
     # The declared name covers the pattern; the other registry variables are still reported.
     assert "*_REGISTRY_CSV" not in declared["account_exit_registry"].get("undeclared_env", [])

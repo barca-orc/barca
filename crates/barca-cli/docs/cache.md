@@ -10,15 +10,15 @@ can be in, incremental runs and environments. Forcing a recompute and `--dry-run
 | What changed | What runs again |
 |---|---|
 | Nothing | No asset: each is served from cache. Sensors and tasks in the run still run |
-| An asset's code, or helper code it calls | That asset and everything downstream of it |
-| A value a `@sensor` returns | The assets that read the sensor, and everything downstream |
-| A variable listed in the asset's `env=[...]` | That asset and everything downstream |
-| `inputs=`, `serializer=`, a partition dimension name or `partitions_from` source, a `@sink(...)`, or another decorator wrapping the function | That asset and everything downstream |
+| An asset's code, or helper code it calls | That asset, then consumers if the bytes change |
+| A value a `@sensor` returns | Direct consumers, then downstream steps as their inputs change |
+| A variable listed in the asset's `env=[...]` | That asset, then consumers if the bytes change |
+| `inputs=`, `serializer=`, a partition dimension name or `partitions_from` source or another decorator wrapping the function | That asset, then consumers if the bytes change |
 | `retries=`, `timeout_seconds=`, `freshness=` or another option that does not change the result, or formatting | Nothing (`barca docs hashing`, "Which decorator arguments count") |
 | A file, table or bucket the asset reads in its own body, or an environment variable it does not list | Nothing: barca cannot see it. Read it through a `@sensor` (`barca docs external-data`) or list it in `env=` |
 | A new partition key | That key's steps, and any `collect()` of the asset |
-| An `@asset(cutoff=True)` reran and wrote the same bytes | Nothing below it (`barca docs external-data`, "Early cutoff") |
-| Nothing, but you want a recompute | `--refresh name` reruns it and what is downstream; `--refresh-all` reruns the cone (`barca docs refresh`) |
+| An asset reran with the default `cutoff=True` and wrote the same bytes | Nothing below it (`barca docs external-data`, "Early cutoff") |
+| Nothing, but you want a recompute | `--refresh name` reruns it and checks downstream inputs; `--refresh-all` reruns the cone (`barca docs refresh`) |
 
 Tasks and sensors are never served from cache: they run every time they are in a run.
 `barca status` says which state each node is in and why, and `--dry-run` shows what would run.

@@ -92,7 +92,7 @@ def regional_report(region: str, r: int) -> str:
 
 
 def source(cutoff: bool = True) -> str:
-    return PIPELINE.format(customers=CUSTOMERS, cutoff=", cutoff=True" if cutoff else "")
+    return PIPELINE.format(customers=CUSTOMERS, cutoff=f", cutoff={cutoff}")
 
 
 def run(project: Path, *args: str) -> subprocess.CompletedProcess:
@@ -314,20 +314,20 @@ def test_with_a_server_a_cutoff_consumer_is_a_ledger_hit(tmp_path):
         roots[name] = root
     server = Server(roots["server"], port)
     try:
-        get(roots["a"], "summary")
+        get(roots["a"], "summary", "--ledger")
         assert keys_run(calls(roots["a"]), "billed") == len(CUSTOMERS)
 
         # B's feed moved but rounds the same: `rates` runs here, every consumer is a hit on
         # the server's ledger, fetched from the store.
         set_rate(roots["b"], 0.93)
-        res = get(roots["b"], "summary")
+        res = get(roots["b"], "summary", "--ledger")
         assert calls(roots["b"]) == ["rates"]
         assert step(res, "billed")["status"] == "cached"
         assert step(res, "summary")["status"] == "cached"
 
         # A dry run against the ledger: nothing pending once B recorded the new `rates`.
         set_rate(roots["a"], 0.93)
-        proc = run(roots["a"], "get", "summary", "pipeline.py", "--dry-run", "--json")
+        proc = run(roots["a"], "get", "--ledger", "summary", "pipeline.py", "--dry-run", "--json")
         assert proc.returncode == 0, proc.stderr
         dry = json.loads(proc.stdout)
         assert step(dry, "rates")["action"] == "cached"

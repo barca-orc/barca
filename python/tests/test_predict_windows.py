@@ -471,7 +471,7 @@ def child_{i}(key: str, first: int) -> int:
             ), proc.stderr
         documents.append(scrub(json.loads(proc.stdout)))
     assert documents[0] == documents[1]
-    assert documents[1]["summary"] == {"cached": 0, "unknown": 0, "will_run": 2021}
+    assert documents[1]["summary"] == {"cached": 0, "unknown": 2000, "will_run": 21}
 
 
 @pytest.mark.parametrize(

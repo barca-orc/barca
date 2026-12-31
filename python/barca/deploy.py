@@ -1,0 +1,452 @@
+"""Trusted, offline deployments for a single host. See barca docs server-mode.
+
+Only an operator with filesystem access to the deployment store can activate code.
+A bundle is executable code. Review it before applying it, just like a checkout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from barca.api import _find_binary
+
+LIMIT = 32 * 1024 * 1024
+EMPTY = {"number": 0, "digest": None, "baseline": None}
+
+
+def _encode(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_encode(value)).hexdigest()
+
+
+def _read(path: str) -> dict:
+    with contextlib.nullcontext(sys.stdin.buffer) if path == "-" else open(path, "rb") as stream:
+        data = stream.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError("deployment input exceeds 32 MiB")
+    obj = json.loads(data)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def _sources(root: Path) -> dict[str, str]:
+    files = {}
+    for directory, dirs, names in os.walk(root):
+        dirs[:] = [
+            d
+            for d in dirs
+            if not d.startswith(".")
+            and d not in {"__pycache__", "node_modules", "venv", "target", "target-local"}
+        ]
+        for name in names:
+            if name.startswith(".") or not name.endswith(".py"):
+                continue
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"expected a regular source file at {path}")
+            files[path.relative_to(root).as_posix()] = path.read_bytes().decode()
+    if not files:
+        raise ValueError("no Python source files")
+    return files
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+    if not files or len(files) > 4096:
+        raise ValueError("expected 1 to 4096 Python files")
+    for name, source in files.items():
+        path = PurePosixPath(name)
+        if (
+            path.is_absolute()
+            or str(path) != name
+            or path.suffix != ".py"
+            or any(part.startswith(".") for part in path.parts)
+            or "\\" in name
+            or not isinstance(source, str)
+        ):
+            raise ValueError(f"invalid source path or content {name!r}")
+        compile(source, name, "exec")
+        dest = root / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as f:
+            f.write(source.encode())
+
+
+def _environment() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("BARCA_") and k not in {"PYTHONPATH", "PYTHONHOME"}
+    }
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _run(root: Path, *args: str) -> dict:
+    run = subprocess.run(
+        [_find_binary(), *args, "--local", "--json"],
+        cwd=root,
+        env=_environment(),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if run.returncode:
+        raise ValueError(run.stderr.strip() or "Barca refused candidate")
+    return json.loads(run.stdout)
+
+
+def _result(root: Path, target: str, mode: str = "off") -> dict:
+    if not target or target.startswith("-"):
+        raise ValueError("expected an asset target")
+    run = _run(root, "get", target, "--sinks", mode, "-o", "value")
+    versions = {step["id"]: step["run_hash"] for step in run["steps"]}
+    value = run["final_output"]
+    return {"inputs_and_definitions": versions, "value": value, "content": _digest(value)}
+
+
+def _import_input(work: Path, server: str, name: str) -> dict:
+    """Pin a server result only in this build's temporary workspace."""
+    if not name or name.startswith("-"):
+        raise ValueError("invalid input name")
+    env = _environment()
+    if "BARCA_SERVER_TOKEN" in os.environ:
+        env["BARCA_SERVER_TOKEN"] = os.environ["BARCA_SERVER_TOKEN"]
+    response = subprocess.run(
+        [_find_binary(), "get", name, "--server", server, "--json", "-o", "value"],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if response.returncode:
+        raise ValueError(response.stderr.strip())
+    run = json.loads(response.stdout)
+    value = run["final_output"]
+    identity = _pin_input(work, name, value)
+    versions = {s["id"]: s["run_hash"] for s in run["steps"]}
+    if identity not in versions:
+        raise ValueError("input does not identify the same unpartitioned server asset")
+    return {"id": identity, "versions": versions, "content": _digest(value)}
+
+
+def _pin_input(work: Path, name: str, value: Any) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        f.write(_encode(value))
+        f.flush()
+        pin = _run(work, "pin", name, "--from-file", f.name)
+    return pin["node_id"]
+
+
+def build(
+    root: Path,
+    parent: dict,
+    targets: list[str],
+    *,
+    server: str | None = None,
+    inputs: list[str] | None = None,
+    publish_local: Path | None = None,
+) -> dict:
+    """Capture the exact sources before computing, isolated from checkout edits."""
+    files = _sources(root)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        _write(work, files)
+        (work / "barca.toml").touch()
+        graph = _run(work, "list")["nodes"]
+        if not graph:
+            raise ValueError("empty graph")
+        if inputs and (not server or not targets):
+            raise ValueError("--input requires --server and --target")
+        imported = {name: _import_input(work, server, name) for name in inputs or [] if server}
+        mode = f"local:{publish_local.resolve()}" if publish_local else "off"
+        results = {target: _result(work, target, mode) for target in targets}
+        for record in imported.values():
+            used = False
+            for result in results.values():
+                versions = result["inputs_and_definitions"]
+                if record["id"] in versions:
+                    used = True
+            if not used:
+                raise ValueError("the chosen server input is outside the target graph")
+    manifest = {"files": files, "graph": graph}
+    bundle = {
+        "parent": parent,
+        "manifest": manifest,
+        "digest": _digest(manifest),
+        "results": results,
+        "imports": imported,
+        "request": uuid.uuid4().hex,
+    }
+    if len(_encode(bundle)) >= LIMIT:
+        raise ValueError("bundle exceeds 32 MiB")
+    return bundle
+
+
+@contextlib.contextmanager
+def _database(store: Path):
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(store / "deployments.db", timeout=30)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS activations (
+            number INTEGER PRIMARY KEY AUTOINCREMENT, request TEXT UNIQUE NOT NULL,
+            payload TEXT NOT NULL, receipt TEXT NOT NULL, bundle BLOB NOT NULL,
+            activated_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        yield db
+
+
+def _head(db: sqlite3.Connection) -> dict:
+    row = db.execute("SELECT receipt FROM activations ORDER BY number DESC LIMIT 1").fetchone()
+    return json.loads(row[0]) if row else dict(EMPTY)
+
+
+def current(store: Path) -> dict:
+    with _database(store) as db:
+        return _head(db)
+
+
+def _lock(store: Path):
+    lock = (store / "active.lock").open("a+b")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise ValueError("deployment busy. Drain the active server before promoting") from None
+    return lock
+
+
+def _ids(graph: list[dict]) -> dict[str, str]:
+    return {n["id"]: n["kind"] for n in graph}
+
+
+def _verify_results(work: Path, bundle: dict) -> None:
+    # A supplied JSON input has an upload hash on the laptop. Recreate that
+    # exact boundary separately so validation never changes a live operator pin.
+    with tempfile.TemporaryDirectory() as tmp:
+        replay = Path(tmp)
+        if bundle["imports"]:
+            _write(replay, bundle["manifest"]["files"])
+            (replay / "barca.toml").touch()
+        for name, record in bundle["imports"].items():
+            observed = _result(work, name)
+            if (
+                observed["content"] != record["content"]
+                or observed["inputs_and_definitions"] != record["versions"]
+                or _pin_input(replay, name, observed["value"]) != record["id"]
+            ):
+                raise ValueError(f"upstream {name} changed. Pull current and recompute")
+        for target, claimed in bundle["results"].items():
+            observed = _result(work, target)
+            checked = _result(replay, target) if bundle["imports"] else observed
+            if _encode(checked) != _encode(claimed) or observed["content"] != claimed["content"]:
+                raise ValueError(
+                    f"result or inputs changed for {target}. Pull current and recompute"
+                )
+
+
+def promote(store: Path, bundle: dict, kind: str, reason: str) -> dict:
+    """Commit the generation and its result provenance under one compare-and-swap."""
+    if kind not in {"release", "patch"} or not reason.strip():
+        raise ValueError("expected a release or patch with a reason")
+    payload = _digest([kind, reason, bundle])
+    with _database(store) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute(
+            "SELECT payload, receipt FROM activations WHERE request=?", (bundle["request"],)
+        ).fetchone()
+        if previous:
+            if previous[0] != payload:
+                raise ValueError("request ID already used for another payload")
+            return json.loads(previous[1])
+        head = _head(db)
+        if bundle["parent"] != head:
+            raise ValueError(
+                f"stale parent. Pull version {head['number']} ({head['digest']}) and recompute"
+            )
+        manifest = bundle["manifest"]
+        if _digest(manifest) != bundle["digest"] or len(_encode(bundle)) > LIMIT:
+            raise ValueError("bad snapshot digest or size")
+        if kind == "patch" and not head["number"]:
+            raise ValueError("deploy a repository release first")
+        with _lock(store):
+            work = Path(tempfile.mkdtemp(prefix="generation-", dir=store))
+            try:
+                _write(work, manifest["files"])
+                (work / "barca.toml").touch()
+                graph = _run(work, "list")["nodes"]
+                if not graph or graph != manifest["graph"]:
+                    raise ValueError("graph does not match source snapshot")
+                if head["number"]:
+                    old = store / head["directory"]
+                    old_graph = json.loads(
+                        db.execute(
+                            "SELECT bundle FROM activations WHERE number=?", (head["number"],)
+                        ).fetchone()[0]
+                    )["manifest"]["graph"]
+                    if kind == "patch" and _ids(graph) != _ids(old_graph):
+                        raise ValueError("a patch must preserve the deployed node IDs and kinds")
+                    # A publication row can refer to a relative path in the project.
+                    # Carry its bytes with the ledger, keeping code from the new snapshot.
+                    shutil.copytree(
+                        old,
+                        work,
+                        dirs_exist_ok=True,
+                        symlinks=True,
+                        ignore=shutil.ignore_patterns(
+                            ".barca", "*.py", "*.pyc", "__pycache__", "barca.toml"
+                        ),
+                    )
+                    if (old / ".barca").exists():
+                        shutil.copytree(
+                            old / ".barca", work / ".barca", dirs_exist_ok=True, symlinks=True
+                        )
+                        pins = _run(work, "pin")["pins"]
+                        for pin in pins:
+                            if _ids(graph).get(pin["node_id"].split("[", 1)[0]) != "asset":
+                                raise ValueError("release would remove a pinned asset")
+                _verify_results(work, bundle)
+                if _sources(work) != manifest["files"]:
+                    raise ValueError("candidate changed its own source")
+                cursor = db.execute(
+                    "INSERT INTO activations(request,payload,receipt,bundle) VALUES(?,?,?,?)",
+                    (bundle["request"], payload, "{}", _encode(bundle)),
+                )
+                number = cursor.lastrowid
+                receipt = {
+                    "number": number,
+                    "digest": bundle["digest"],
+                    "kind": kind,
+                    "baseline": number if kind == "release" else head["baseline"],
+                    "reason": reason,
+                    "directory": work.name,
+                    "parent": head["number"],
+                    "results": {k: v["content"] for k, v in bundle["results"].items()},
+                }
+                db.execute(
+                    "UPDATE activations SET receipt=? WHERE number=?", (_encode(receipt), number)
+                )
+                db.commit()
+                return receipt
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                    shutil.rmtree(work, ignore_errors=True)
+                raise
+
+
+def pull(store: Path, dest: Path) -> dict:
+    with _database(store) as db, db:
+        db.execute("BEGIN")
+        head = _head(db)
+        if not head["number"]:
+            raise ValueError("no active deployment")
+        bundle = json.loads(
+            db.execute(
+                "SELECT bundle FROM activations WHERE number=?", (head["number"],)
+            ).fetchone()[0]
+        )
+    dest.mkdir()
+    _write(dest, bundle["manifest"]["files"])
+    return head
+
+
+def serve(store: Path, args: list[str]) -> None:
+    with _lock(store) as lock, _database(store) as db:
+        head = _head(db)
+        if not head["number"]:
+            raise ValueError("no active deployment")
+        work = store / head["directory"]
+        manifest = json.loads(
+            db.execute(
+                "SELECT bundle FROM activations WHERE number=?", (head["number"],)
+            ).fetchone()[0]
+        )["manifest"]
+        if _sources(work) != manifest["files"] or (work / "barca.toml").read_bytes():
+            raise ValueError("deployment files differ from the activated snapshot")
+        binary = _find_binary()
+        os.chdir(work)
+        os.set_inheritable(lock.fileno(), True)
+        os.execve(
+            binary,
+            [binary, "serve", *args],
+            dict(_environment(), BARCA_DEPLOYMENT=str(head["number"])),
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ["current", "release", "build", "patch", "pull", "serve"]:
+        cmd = commands.add_parser(name)
+        if name != "build":
+            cmd.add_argument("store", type=Path)
+        if name in {"release", "build", "pull"}:
+            cmd.add_argument("directory", type=Path)
+        if name in {"release", "patch"}:
+            cmd.add_argument("--reason", required=True)
+        if name == "build":
+            cmd.add_argument("--parent", required=True)
+            cmd.add_argument("--target", action="append", default=[])
+            cmd.add_argument("--server")
+            cmd.add_argument("--input", action="append", default=[])
+            cmd.add_argument("--publish-local", type=Path)
+        if name == "patch":
+            cmd.add_argument("bundle")
+        if name == "serve":
+            cmd.add_argument("--port", type=int, default=8274)
+            cmd.add_argument("--no-schedule", action="store_true")
+    a = parser.parse_args()
+    try:
+        if a.action == "build":
+            result = build(
+                a.directory,
+                _read(a.parent),
+                a.target,
+                server=a.server,
+                inputs=a.input,
+                publish_local=a.publish_local,
+            )
+        elif a.action == "release":
+            if a.store.resolve().is_relative_to(a.directory.resolve()):
+                raise ValueError("keep the deployment store outside the source directory")
+            result = promote(a.store, build(a.directory, current(a.store), []), "release", a.reason)
+        elif a.action == "patch":
+            result = promote(a.store, _read(a.bundle), "patch", a.reason)
+        elif a.action == "pull":
+            result = pull(a.store, a.directory)
+        elif a.action == "serve":
+            serve(a.store, ["--port", str(a.port), *(["--no-schedule"] if a.no_schedule else [])])
+            return
+        else:
+            result = current(a.store)
+        print(_encode(result).decode())
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        SyntaxError,
+        sqlite3.Error,
+        subprocess.TimeoutExpired,
+    ) as e:
+        parser.error(str(e))
+
+
+if __name__ == "__main__":
+    main()
