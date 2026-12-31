@@ -528,7 +528,9 @@ A writable server checks the metadata WAL every minute. `GET /health` reports th
 measurement under `metadata_wal`: remaining bytes, the threshold (64 MiB), whether the WAL
 exceeded it before the check, frame counts, and any blocker. Above the threshold the server
 also tries TRUNCATE with a 100 ms busy timeout. An external transaction can keep the WAL
-growing until its reader closes. The next check retries.
+growing until its reader closes. If another database operation holds the file lock
+for 100 ms, the server reports `busy: true` with `frames` and `checkpointed` set to
+`-1` because it could not measure them. The next check retries.
 
 
 With `--env <name>` the database is `.barca/envs/<name>/metadata.db`. If `.barca/metadata.db` (the

@@ -24,11 +24,29 @@ pub async fn maintain_wal(path: &str, threshold: u64) -> Result<Option<WalCheckp
         return Ok(None);
     }
     let wait = Duration::from_millis(100);
-    let _lock = tokio::time::timeout(wait, acquire_file_lock(path, DB_FILE_LOCK_WAIT))
-        .await
-        .map_err(|_| {
-            BarcaError::Db("metadata WAL checkpoint waiting for a database operation".into())
-        })??;
+    let size = || match fs::metadata(format!("{path}-wal")) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(BarcaError::Db(format!("cannot measure metadata WAL: {e}"))),
+    };
+    // A restore, snapshot or ordinary write can own the file for longer
+    // than this maintenance pass. Report contention and retry next tick.
+    let _lock = match tokio::time::timeout(wait, acquire_file_lock(path, DB_FILE_LOCK_WAIT)).await {
+        Ok(result) => result?,
+        Err(_) => {
+            let wal_bytes = size()?;
+            return Ok(Some(WalCheckpoint {
+                blocker: Some("waiting for a database operation".into()),
+                busy: true,
+                checkpointed: -1,
+                frames: -1,
+                measured_at: barca_model::events::log_timestamp(),
+                over_threshold: wal_bytes > threshold,
+                threshold_bytes: threshold,
+                wal_bytes,
+            }));
+        }
+    };
     let db = Builder::new_local(path)
         .flags(libsql::OpenFlags::SQLITE_OPEN_READ_WRITE)
         .build()
@@ -36,11 +54,6 @@ pub async fn maintain_wal(path: &str, threshold: u64) -> Result<Option<WalCheckp
         .map_err(db_open_error)?;
     let conn = db.connect().map_err(db_open_error)?;
     conn.busy_timeout(wait).map_err(db_open_error)?;
-    let size = || match fs::metadata(format!("{path}-wal")) {
-        Ok(m) => Ok(m.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(BarcaError::Db(format!("cannot measure metadata WAL: {e}"))),
-    };
     let before = size()?;
     let over_threshold = before > threshold;
     let mut result = checkpoint_row(&conn, "PRAGMA main.wal_checkpoint(PASSIVE)").await?;
@@ -110,6 +123,23 @@ pub(super) async fn checkpoint_row(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+
+    #[tokio::test]
+    async fn a_busy_file_defers_maintenance_until_the_next_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db").display().to_string();
+        init_db(&path).await.unwrap();
+        let lock = acquire_file_lock(&path, DB_FILE_LOCK_WAIT).await.unwrap();
+        let busy = maintain_wal(&path, 1).await.unwrap().unwrap();
+        assert!(busy.busy);
+        assert_eq!(
+            busy.blocker.as_deref(),
+            Some("waiting for a database operation")
+        );
+        assert_eq!((busy.frames, busy.checkpointed), (-1, -1));
+        drop(lock);
+        assert!(!maintain_wal(&path, 1).await.unwrap().unwrap().busy);
+    }
 
     #[tokio::test]
     async fn external_reader_blocks_truncation_until_it_closes() {
