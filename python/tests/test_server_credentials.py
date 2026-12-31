@@ -184,10 +184,10 @@ def test_credentials_cover_execution_stream_ledger_and_cancel(proxy, monkeypatch
     client, deployed, url, env, expected, state = proxy
     remote = cli(client, env, "get", "value", "pipeline.py", "--server", "--json")
     assert remote.returncode == 0, remote.stderr
-    cached = cli(client, env, "get", "value", "pipeline.py", "--refresh-all", "--json")
+    cached = cli(client, env, "get", "--ledger", "value", "pipeline.py", "--refresh-all", "--json")
     assert cached.returncode == 0, cached.stderr
-    # No --server: run locally against the configured server's ledger and publish the result.
-    local = cli(client, env, "run", "job", "pipeline.py", "--json")
+    # --ledger: run locally against the configured server's ledger and publish the result.
+    local = cli(client, env, "run", "--ledger", "job", "pipeline.py", "--json")
     assert local.returncode == 0, local.stderr
     if "BARCA_SERVER_TOKEN" in env:
         monkeypatch.setenv("BARCA_SERVER_TOKEN", env["BARCA_SERVER_TOKEN"])

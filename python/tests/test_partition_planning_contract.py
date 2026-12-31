@@ -31,16 +31,16 @@ def test_cold_warm_reports_and_plan_use_execution_pool(tmp_path):
 from pathlib import Path
 Path("imported").touch()
 
-@asset()
+@asset(cutoff=False)
 def seed(): return 1
 
-@asset(inputs={{"seed": seed}}, partitions={{"k": partitions({keys!r})}})
+@asset(cutoff=False, inputs={{"seed": seed}}, partitions={{"k": partitions({keys!r})}})
 def part(k, seed): return {{"k": k}}
 
-@asset(inputs={{"part": part}}, partitions={{"k": partitions({keys!r})}})
+@asset(cutoff=False, inputs={{"part": part}}, partitions={{"k": partitions({keys!r})}})
 def double(k, part): return {{"k": k}}
 
-@asset(inputs={{"parts": collect(part), "doubles": collect(double)}})
+@asset(cutoff=False, inputs={{"parts": collect(part), "doubles": collect(double)}})
 def total(parts, doubles): return len(parts) + len(doubles)
 """
     previews = []
@@ -118,10 +118,10 @@ def test_mixed_dimensions_fail_before_import_or_run(tmp_path, command, dimension
 from pathlib import Path
 Path("imported").touch()
 
-@asset()
+@asset(cutoff=False)
 def keys(): return ["x"]
 
-@asset(partitions={{"k": partitions_from(keys), "tier": {dimension}}})
+@asset(cutoff=False, partitions={{"k": partitions_from(keys), "tier": {dimension}}})
 def mixed(k, tier): return k + tier
 
 @task(inputs={{"values": collect(mixed)}})
@@ -152,10 +152,10 @@ def test_complete_hash_boundary_preserves_bracketed_source_paths(tmp_path, pool,
         """from barca import asset, task
 from pathlib import Path
 Path("imported").touch()
-@asset()
+@asset(cutoff=False)
 def producer() -> int:
     return 41
-@asset(inputs={"value": producer})
+@asset(cutoff=False, inputs={"value": producer})
 def answer(value: int) -> int:
     return value + 1
 @task(inputs={"value": answer})

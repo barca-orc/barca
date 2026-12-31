@@ -344,3 +344,37 @@ def test_cli_submits_exact_document_without_running_it(tmp_path):
                 assert response.read() == path.read_bytes()
         assert not server.get("/runs")["runs"]
         assert get(server, "species") == EACH_50
+
+
+def test_duckdb_uses_only_a_deployed_query_and_tracks_edits(tmp_path):
+    import shutil
+
+    if not shutil.which("duckdb"):
+        pytest.skip("needs DuckDB CLI")
+    root = make_project(tmp_path / "p", '[server]\noperations = ["approved.sql"]\n', ops="")
+    query = root / "approved.sql"
+    query.write_text("select 42 as answer")
+    sql = node(
+        "answer", runtime="duckdb", content={"source_file": "approved.sql"}, output_format="parquet"
+    )
+    with server_on(root, "--no-schedule") as server:
+        for content in [
+            {"sql": "select 1"},
+            {"source_file": "unlisted.sql"},
+            {"source_file": "approved.sql", "sql": "select 1"},
+        ]:
+            refused(
+                server, document("tables", {**sql, "content": content}), "listed .sql operation"
+            )
+        submit(server, document("tables", sql))
+
+        def answer():
+            result = server.post("/runs", {"command": "get", "targets": ["answer"]})
+            run = server.finished(result["run_id"])["run"]
+            assert run["status"] == "success", run
+            return run["outcome"]["steps"][0]["status"]
+
+        assert answer() == "ran"
+        assert answer() == "cached"
+        query.write_text("select 43 as answer")
+        assert answer() == "ran"

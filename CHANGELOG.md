@@ -8,8 +8,13 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Run partitioned DuckDB graphs with Parquet collection and file sinks, and
+  submit references to approved SQL files. Reject stale ledger writes, remember
+  confirmed uploads to write-only sinks and support managed deployment restarts.
+
 ### Breaking
 
+- Upgrade both sides of `--ledger` together. Clients now require the server to confirm a matching graph digest. Older pending posts without a digest cannot be replayed.
 - Asset consumers now use output bytes by default. Set `cutoff=False` for run-hash dependencies and same-phase planning. Existing downstream steps can miss once and predictions can be unknown until the producer completes.
 - Scheduling-enabled servers refresh uncovered automatic assets every minute, including their eligible sinks. Use `--no-schedule` to disable automatic work.
 - Sink declarations have their own publication identity. Changing them no longer invalidates the asset. Older publication records are checked again on first use.

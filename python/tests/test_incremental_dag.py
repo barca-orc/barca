@@ -200,7 +200,7 @@ def test_explicit_refresh_invalidates_the_proof_before_a_default_get(tmp_path):
     project(tmp_path)
     get(tmp_path)
     result, _ = get(tmp_path, "--partition", "customer=c0", "--refresh", "cleaned")
-    assert result["steps_executed"] == 3
+    assert result["steps_executed"] == 2  # The refreshed bytes match.
     result, _ = get(tmp_path)
     assert result["steps_executed"] == 1
 

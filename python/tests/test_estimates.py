@@ -34,25 +34,25 @@ def inbox() -> int:
     return 1
 
 
-@asset(inputs={"n": inbox}, freshness=Always)
+@asset(cutoff=False, inputs={"n": inbox}, freshness=Always)
 def orders(n: int) -> dict:
     time.sleep(0.6)
     return {"n": n, "version": VERSION}
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(cutoff=False, inputs={"o": orders}, freshness=Always)
 def clean(o: dict) -> dict:
     time.sleep(0.8)
     return o
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(cutoff=False, inputs={"o": orders}, freshness=Always)
 def side(o: dict) -> dict:
     time.sleep(0.4)
     return o
 
 
-@asset(inputs={"c": clean, "s": side}, freshness=Always)
+@asset(cutoff=False, inputs={"c": clean, "s": side}, freshness=Always)
 def report(c: dict, s: dict) -> dict:
     time.sleep(0.5)
     return {"c": c, "s": s}
@@ -63,7 +63,7 @@ def gate(o: dict) -> dict:
     return {"n": o["n"]}
 
 
-@asset(inputs={"g": gate}, freshness=Always)
+@asset(cutoff=False, inputs={"g": gate}, freshness=Always)
 def below_gate(g: dict) -> dict:
     return g
 
@@ -73,7 +73,7 @@ def feed() -> float:
     return time.time()
 
 
-@asset(inputs={"f": feed}, freshness=Always)
+@asset(cutoff=False, inputs={"f": feed}, freshness=Always)
 def feed_rows(f: float) -> dict:
     time.sleep(3.0)
     return {"f": f}

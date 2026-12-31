@@ -92,7 +92,13 @@ def test_local_ledger_announcement_and_store_error_are_redacted(tmp_path, proxy)
         "from barca import asset\n@asset()\ndef value(): return 1\n"
     )
     result = helpers.barca(
-        tmp_path, "get", "pipeline.py", "--json", env={**_env(), "BARCA_SERVER": url}, timeout=QUICK
+        tmp_path,
+        "get",
+        "pipeline.py",
+        "--ledger",
+        "--json",
+        env={**_env(), "BARCA_SERVER": url},
+        timeout=QUICK,
     )
     assert result.returncode == 2
     assert "[barca] server " in result.stderr

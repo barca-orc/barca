@@ -46,7 +46,7 @@ def source() -> list:
     return KEYS
 
 
-@asset(partitions={{"k": {domain}}})
+@asset(cutoff=False, partitions={{"k": {domain}}})
 def first(k: str) -> str:
     ran("first", [k])
     return k * 2

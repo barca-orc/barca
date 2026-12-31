@@ -64,10 +64,8 @@ def smoke_test(_db_migrate, _deploy_api) -> dict:
 # ─── Nested top-level task: the whole release ─────────────────────────────────
 
 
-@task(inputs={"migrate": db_migrate, "api": deploy_api, "_smoke_test": smoke_test})
-def release(migrate: dict, api: dict, _smoke_test) -> dict:
-    """Top-level release task. Depends on the sub-tasks (data + ordering), so
-    ``barca run release`` pulls in the entire tree: config → migrate/deploy →
-    smoke_test → release."""
-    print(f"[task] release complete: db={migrate['migrated']} api={api['deployed']}")
+@task(inputs={"_smoke_test": smoke_test})
+def release(_smoke_test) -> dict:
+    """Release once the smoke test and both deployments have completed."""
+    print("[task] release complete")
     return {"released": True}

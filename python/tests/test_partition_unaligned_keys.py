@@ -27,13 +27,13 @@ HEAD = "from barca import asset, partitions, partitions_from\n"
 STATIC = (
     HEAD
     + """
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def first(k: str) -> str:
     return k + "!"
-@asset(partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
 def third(k: str, s: list) -> str:
     return f"{k}: {sorted(s)}"
 """
@@ -43,16 +43,16 @@ def third(k: str, s: list) -> str:
 CHAINED = (
     HEAD
     + """
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> str:
     return k + "!"
-@asset(partitions={"k": partitions_from(base)})
+@asset(cutoff=False, partitions={"k": partitions_from(base)})
 def first(k: str, base: str) -> str:
     return base
-@asset(partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(partitions={"k": partitions_from(second)})
+@asset(cutoff=False, partitions={"k": partitions_from(second)})
 def third(k: str, second: list) -> str:
     return f"{k}: {sorted(second)}"
 """
@@ -62,16 +62,16 @@ def third(k: str, second: list) -> str:
 TWO_DIMS = (
     HEAD
     + """
-@asset(partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])})
 def first(k: str, day: str) -> str:
     return k + day + "!"
-@asset(
+@asset(cutoff=False,
     partitions={"k": partitions(["a", "b", "c", "x", "y"]), "day": partitions(["d1", "d2"])},
     inputs={"value": first},
 )
 def second(k: str, day: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(
+@asset(cutoff=False,
     partitions={"k": partitions(["a", "b", "c", "x", "y"]), "day": partitions(["d1", "d2"])},
     inputs={"s": second},
 )
@@ -85,16 +85,16 @@ def third(k: str, day: str, s: list) -> str:
 LATE = (
     HEAD
     + """
-@asset
+@asset(cutoff=False)
 def keys() -> list:
     return ["a", "b", "c", "x", "y"]
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def first(k: str) -> str:
     return k + "!"
-@asset(partitions={"k": partitions_from(keys)}, inputs={"value": first})
+@asset(cutoff=False, partitions={"k": partitions_from(keys)}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(partitions={"k": partitions_from(second)})
+@asset(cutoff=False, partitions={"k": partitions_from(second)})
 def third(k: str, second: list) -> str:
     return f"{k}: {sorted(second)}"
 """
@@ -105,16 +105,16 @@ def third(k: str, second: list) -> str:
 LATE_UPSTREAM = (
     HEAD
     + """
-@asset
+@asset(cutoff=False)
 def keys() -> list:
     return ["a", "b", "c"]
-@asset(partitions={"k": partitions_from(keys)})
+@asset(cutoff=False, partitions={"k": partitions_from(keys)})
 def first(k: str) -> str:
     return k + "!"
-@asset(partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(partitions={"k": partitions_from(second)})
+@asset(cutoff=False, partitions={"k": partitions_from(second)})
 def third(k: str, second: list) -> str:
     return f"{k}: {sorted(second)}"
 """
@@ -125,13 +125,13 @@ def third(k: str, second: list) -> str:
 BATCHED = (
     HEAD
     + """
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def first(k: str) -> str:
     return k + "!"
-@asset(partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first}, batch="all")
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first}, batch="all")
 def second(k: list, value: dict) -> dict:
     return {key: v if isinstance(v, list) else [v] for key, v in value.items()}
-@asset(partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
 def third(k: str, s: list) -> str:
     return f"{k}: {sorted(s)}"
 """

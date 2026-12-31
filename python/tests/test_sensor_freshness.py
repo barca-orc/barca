@@ -33,7 +33,7 @@ def blob_etag() -> str:
     return etag
 
 
-@asset(inputs={"etag": blob_etag})
+@asset(cutoff=False, inputs={"etag": blob_etag})
 def bronze(etag: str) -> dict:
     return {"etag": etag}
 
@@ -285,12 +285,12 @@ SENSOR_FREE = """
 from barca import asset, partitions, task
 
 
-@asset()
+@asset(cutoff=False)
 def raw() -> dict:
     return {"v": 1}
 
 
-@asset(inputs={"raw": raw})
+@asset(cutoff=False, inputs={"raw": raw})
 def clean(raw: dict) -> dict:
     return {"v": raw["v"] * 2}
 
@@ -354,6 +354,6 @@ def test_sensor_free_run_hashes_do_not_depend_on_the_partition_keys_or_the_forma
         '@asset(inputs={"clean": clean}, partitions={"region": partitions(["us", "eu"])})',
         "@asset(\n    partitions={'region': partitions(['us', 'eu', 'apac'])},  # one more\n"
         "    description='By region',\n    inputs={'clean': clean},\n)",
-    ).replace("@asset()", '@asset(description="Raw", retries=2)')
+    ).replace("@asset(cutoff=False)", '@asset(cutoff=False, description="Raw", retries=2)')
     assert "'apac'" in edited and 'description="Raw"' in edited
     assert sensor_free_run_hashes(tmp_path, edited) == PINNED_0_19

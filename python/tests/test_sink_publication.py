@@ -287,3 +287,27 @@ def test_a_step_publishes_its_own_sinks_past_the_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(_sinks, "_waiting", (0.0, 0))
     monkeypatch.setenv("BARCA_SINK_STAGING_BUDGET", "99")
     assert _sinks.over_budget(staging)
+
+
+def test_write_only_sink_reuses_only_confirmed_bytes(tmp_path, monkeypatch):
+    from barca import _sinks
+
+    monkeypatch.chdir(tmp_path)
+    writes = []
+    target = "s3://reports/out.json"
+    source = tmp_path / "result.json"
+
+    class WriteOnly:
+        def open(self, *args):
+            raise PermissionError("write-only")
+
+    def upload(src, dest):
+        writes.append((dest, src.read_bytes()))
+        return src.stat().st_size
+
+    monkeypatch.setattr(_sinks._storage, "get_fs", lambda uri: WriteOnly())
+    monkeypatch.setattr(_sinks, "copy_file", upload)
+    for contents in [b"1", b"1", b"2", b"2"]:
+        source.write_bytes(contents)
+        assert _sinks._publish_file(source, target) == 1
+    assert writes == [(target, b"1"), (target, b"2")]

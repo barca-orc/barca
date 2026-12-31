@@ -18,32 +18,32 @@ PIPELINE = """
 from barca import asset, collect, partitions, task
 
 
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> int:
     return {"a": 1, "b": 2, "c": 3}[k]
 
 
-@asset(partitions={"day": partitions(["d1", "d2"])})
+@asset(cutoff=False, partitions={"day": partitions(["d1", "d2"])})
 def rate(day: str) -> int:
     return {"d1": 10, "d2": 20}[day]
 
 
-@asset(inputs={"values": collect(base)})
+@asset(cutoff=False, inputs={"values": collect(base)})
 def total(values: list) -> int:
     return sum(values)
 
 
-@asset(inputs={"b": base, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, inputs={"b": base, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
 def share(k: str, b: int, t: int) -> str:
     return f"{k}: {b} of {t}"
 
 
-@asset(inputs={"s": share}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, inputs={"s": share}, partitions={"k": partitions(["a", "b", "c"])})
 def report(k: str, s: str) -> str:
     return s.upper()
 
 
-@asset(
+@asset(cutoff=False,
     inputs={"b": base, "t": total, "rates": collect(rate)},
     partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])},
 )
@@ -310,7 +310,7 @@ def test_a_target_without_selected_keys_beside_one_with_them_is_refused_for_what
         source
         + """
 
-@asset(inputs={"t": total})
+@asset(cutoff=False, inputs={"t": total})
 def doubled(t: int) -> int:
     return t * 2
 """
@@ -351,12 +351,12 @@ def feed(k: str) -> int:
     return {"a": 1, "b": 2, "c": 3}[k]
 
 
-@asset(inputs={"values": collect(feed)})
+@asset(cutoff=False, inputs={"values": collect(feed)})
 def total(values: list) -> int:
     return sum(values)
 
 
-@asset(inputs={"f": feed, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, inputs={"f": feed, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
 def share(k: str, f: int, t: int) -> str:
     return f"{k}: {f} of {t}"
 """

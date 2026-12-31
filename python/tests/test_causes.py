@@ -27,12 +27,12 @@ def inbox() -> int:
     return 1
 
 
-@asset(inputs={"n": inbox}, freshness=Always)
+@asset(cutoff=False, inputs={"n": inbox}, freshness=Always)
 def orders(n: int) -> dict:
     return {"n": n, "version": VERSION}
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(cutoff=False, inputs={"o": orders}, freshness=Always)
 def clean(o: dict) -> dict:
     return o
 
@@ -42,12 +42,12 @@ def reviewed(c: dict) -> dict:
     return c
 
 
-@asset(freshness=Always)
+@asset(cutoff=False, freshness=Always)
 def ledger() -> dict:
     return {}
 
 
-@asset(inputs={"l": ledger}, freshness=Always)
+@asset(cutoff=False, inputs={"l": ledger}, freshness=Always)
 def totals(l: dict) -> dict:
     return l
 """
@@ -392,7 +392,7 @@ def pulse() -> int:
     return 1
 
 
-@asset(inputs={"p": pulse}, freshness=Always)
+@asset(cutoff=False, inputs={"p": pulse}, freshness=Always)
 def beat(p: int) -> dict:
     return {"p": p, "version": VERSION}
 
@@ -402,7 +402,7 @@ def feed() -> float:
     return time.time()
 
 
-@asset(inputs={"f": feed}, freshness=Always)
+@asset(cutoff=False, inputs={"f": feed}, freshness=Always)
 def feed_rows(f: float) -> dict:
     time.sleep(3.0)
     return {"f": f}
@@ -487,11 +487,11 @@ def test_poller_never_sees_a_freshness_promise_through_a_pause(tmp_path, serve):
     source.write_text(
         QUEUE
         + """
-@asset(inputs={"value": beat}, freshness=Always)
+@asset(cutoff=False, inputs={"value": beat}, freshness=Always)
 def summary(value: dict) -> dict:
     return value
 
-@asset(inputs={"value": summary}, freshness=Always)
+@asset(cutoff=False, inputs={"value": summary}, freshness=Always)
 def report(value: dict) -> dict:
     return value
 """

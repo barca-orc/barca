@@ -885,6 +885,14 @@ async fn explain_dag_once(
         streamed.list_keys(&mut members, &mut will_run)?;
         if let Some(wanted) = hashes {
             streamed.list_hashes(wanted)?;
+            // An undecided consumer has no confirmed current hashes. The full
+            // predictor omits it from all_outputs, but windows may already have
+            // staged provisional hashes before seeing the upstream decision.
+            if wanted.cached && !unknown_ids.is_empty() {
+                wanted
+                    .hashes
+                    .retain(|id, _| !unknown_ids.contains_key(recover::base_of(id)));
+            }
         }
         barca_store::text::trace_since("dry run: keys listed", t0);
     }

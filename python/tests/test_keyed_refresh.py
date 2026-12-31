@@ -18,24 +18,24 @@ def called(name):
     with Path("calls.txt").open("a") as f:
         f.write(name + "\\n")
 
-@asset(partitions={"account": partitions(KEYS)})
+@asset(cutoff=False, partitions={"account": partitions(KEYS)})
 def source(account: str) -> str:
     called("source " + account)
     if account == "A" and Path("fail").exists():
         raise RuntimeError("source unavailable")
     return account
 
-@asset(inputs={"s": source}, partitions={"account": partitions(KEYS)})
+@asset(cutoff=False, inputs={"s": source}, partitions={"account": partitions(KEYS)})
 def aligned(account: str, s: str) -> str:
     called("aligned " + account)
     return s + "!"
 
-@asset(inputs={"s": aligned}, partitions={"account": partitions(KEYS)}, batch="all")
+@asset(cutoff=False, inputs={"s": aligned}, partitions={"account": partitions(KEYS)}, batch="all")
 def batched(account: list[str], s: list[str]) -> list[str]:
     called("batched " + ",".join(account))
     return s
 
-@asset(inputs={"values": collect(batched)})
+@asset(cutoff=False, inputs={"values": collect(batched)})
 def final(values: list[str]) -> list[str]:
     called("final")
     return values
@@ -94,7 +94,9 @@ def test_refresh_set_preserves_siblings_and_full_fanin(project, selected):
 
 def test_keyed_cutoff_stops_cascade(project):
     path = project / "pipeline.py"
-    path.write_text(PIPELINE.replace("@asset(partitions=", "@asset(cutoff=True, partitions=", 1))
+    path.write_text(
+        PIPELINE.replace("@asset(cutoff=False, partitions=", "@asset(cutoff=True, partitions=", 1)
+    )
     get(project, "final")
     calls(project)
     result = get(project, "final", "--refresh", "source[account=A]")

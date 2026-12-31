@@ -20,57 +20,57 @@ from barca import asset, collect, partitions, partitions_from, task
 RETAILERS = ["r1", "r2", "r3", "r4", "r5"]
 
 
-@asset()
+@asset(cutoff=False)
 def rate() -> int:
     return 3
 
 
-@asset(partitions={"currency": partitions(["eur", "usd"])})
+@asset(cutoff=False, partitions={"currency": partitions(["eur", "usd"])})
 def fx(currency: str) -> dict:
     return {"currency": currency, "rate": 2 if currency == "eur" else 1}
 
 
-@asset(inputs={"rate": rate}, partitions={"retailer": partitions(RETAILERS)})
+@asset(cutoff=False, inputs={"rate": rate}, partitions={"retailer": partitions(RETAILERS)})
 def orders(retailer: str, rate: int) -> dict:
     return {"retailer": retailer, "orders": int(retailer[1:]) * rate}
 
 
-@asset(partitions={"retailer": partitions_from(orders)})
+@asset(cutoff=False, partitions={"retailer": partitions_from(orders)})
 def revenue(retailer: str, orders: dict) -> dict:
     return {"retailer": retailer, "revenue": orders["orders"] * 10}
 
 
-@asset(inputs={"fx": fx}, partitions={"retailer": partitions_from(revenue)})
+@asset(cutoff=False, inputs={"fx": fx}, partitions={"retailer": partitions_from(revenue)})
 def margin(retailer: str, revenue: dict, fx: list) -> dict:
     return {"retailer": retailer, "margin": revenue["revenue"] * len(fx)}
 
 
-@asset(inputs={"orders": orders}, partitions={"retailer": partitions(["r1", "r2", "r3", "r4", "r5"])})
+@asset(cutoff=False, inputs={"orders": orders}, partitions={"retailer": partitions(["r1", "r2", "r3", "r4", "r5"])})
 def audit(retailer: str, orders: dict) -> dict:
     return {"retailer": retailer, "ok": orders["retailer"] == retailer}
 
 
-@asset(partitions={"retailer": partitions(["r1", "r9"])})
+@asset(cutoff=False, partitions={"retailer": partitions(["r1", "r9"])})
 def returns(retailer: str) -> dict:
     return {"retailer": retailer}
 
 
-@asset(inputs={"all": collect(margin)})
+@asset(cutoff=False, inputs={"all": collect(margin)})
 def total(all: list) -> int:
     return sum(m["margin"] for m in all)
 
 
-@asset(inputs={"total": total})
+@asset(cutoff=False, inputs={"total": total})
 def board(total: int) -> str:
     return f"total {total}"
 
 
-@asset()
+@asset(cutoff=False)
 def names() -> list:
     return ["r1", "r2", "r7"]
 
 
-@asset(partitions={"retailer": partitions_from(names)})
+@asset(cutoff=False, partitions={"retailer": partitions_from(names)})
 def late(retailer: str) -> str:
     return retailer.upper()
 
@@ -379,7 +379,7 @@ def test_shared_dynamic_source_keeps_separate_compound_dimension_selections(tmp_
 def source():
     return {"a": 1, "b": 2, "c": 3}
 
-@asset(partitions={"x": partitions_from(source), "y": partitions_from(source)})
+@asset(cutoff=False, partitions={"x": partitions_from(source), "y": partitions_from(source)})
 def pair(x: str, y: str):
     return f"{x}/{y}"
 """)
@@ -408,7 +408,7 @@ def test_exact_compound_keys_do_not_run_cross_product_neighbors(tmp_path, runtim
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, partitions, partitions_from\n\n"
         + source
-        + f"@asset(partitions={dims})\n"
+        + f"@asset(cutoff=False, partitions={dims})\n"
         + 'def raw(day, region):\n    return {"day": day, "region": region}\n\n'
         + f'@asset(inputs={{"raw": raw}}, partitions={dims})\ndef result(raw, day, region):\n    return raw\n'
     )

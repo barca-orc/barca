@@ -25,7 +25,7 @@ PIPELINE = """
 from barca import asset
 
 
-@asset()
+@asset(cutoff=False)
 def numbers() -> list:
     return [3, 4]
 

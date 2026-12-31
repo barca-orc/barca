@@ -10272,6 +10272,9 @@ components:
       required:
       - hashes
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         hashes:
           type: array
           items:
@@ -10311,6 +10314,9 @@ components:
       required:
       - results
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         results:
           type: array
           items:
@@ -10322,8 +10328,11 @@ components:
     LedgerRefresh:
       type: object
       additionalProperties: false
-      required: [run_id, accepted_at, nodes]
+      required: [run_id, graph_digest, accepted_at, nodes]
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         run_id: {type: string, minLength: 1}
         accepted_at:
           type: number
@@ -10342,11 +10351,15 @@ components:
     LedgerRun:
       type: object
       required:
+      - graph_digest
       - run_id
       - command
       - status
       - started_at
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         run_id:
           type: string
           description: The run id on the posting machine; recorded as client_run_id.

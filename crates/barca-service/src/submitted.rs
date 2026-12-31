@@ -2,7 +2,7 @@
 //! force, and the one graph they make with the project's own definitions
 //! (`specs/behavior/submitted-graphs.md`).
 //!
-//! A submitted node names a function of a file the project lists under `[server] operations`.
+//! A submitted node names a Python function or SQL query file the project lists under `[server] operations`.
 //! No code travels in a document.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -164,7 +164,12 @@ impl Project<'_> {
                 dag.files_read.push(file);
             }
         }
-        let (offered, problems) = operations(&self.cfg.project_root, &listed);
+        let python: Vec<_> = listed
+            .iter()
+            .filter(|f| !f.ends_with(".sql"))
+            .cloned()
+            .collect();
+        let (offered, problems) = operations(&self.cfg.project_root, &python);
         for node in dag.graph.node_weights_mut() {
             if !submitted.contains(&node.id) {
                 continue;
@@ -180,6 +185,23 @@ impl Project<'_> {
             }
             if !node.decl.sinks.is_empty() {
                 return Err(refused("a submitted node cannot declare sinks".into()));
+            }
+            if node.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME {
+                // Never evaluate SQL supplied over HTTP. Resolve one exact
+                // operator-approved file and bind its bytes into this revision.
+                let name = node.invoke.content.get("source_file").and_then(|f|f.as_str())
+                    .filter(|_|node.invoke.content.as_object().is_some_and(|o|o.len()==1))
+                    .and_then(|file|listed.iter().find(|p|p.as_str()==file && p.ends_with(".sql")))
+                    .ok_or_else(||refused("this server runs no 'duckdb' runtime with inline SQL. Name a listed .sql operation in source_file".into()))?;
+                let sql = std::fs::read_to_string(self.cfg.project_root.join(name))
+                    .map_err(|_| refused(format!("cannot read deployed operation {name}")))?;
+                node.fingerprint.definition_hash = barca_model::hash::definition_hash(
+                    &node.fingerprint.definition_hash,
+                    &barca_model::hash::sha256_hex(sql.as_bytes()),
+                    "submitted-sql",
+                );
+                node.invoke.content = serde_json::json!({"sql":sql});
+                continue;
             }
             let Some(mut function) = python_content(node)? else {
                 return Err(refused(format!(
@@ -232,6 +254,13 @@ impl Project<'_> {
                 })
                 .collect::<HashMap<_, _>>();
             node.invoke = function.into_invocation();
+        }
+        for node in dag
+            .graph
+            .node_weights()
+            .filter(|n| submitted.contains(&n.id))
+        {
+            check_duckdb(dag, node)?;
         }
         Ok(())
     }
@@ -488,4 +517,45 @@ pub(crate) fn manual_nodes(root: &Path, named: &HashSet<String>) -> Option<HashS
         return None;
     }
     barca_python::manual::manual_nodes(root, named)
+}
+
+pub(crate) fn check_duckdb(dag: &Dag, node: &barca_model::ir::DagNode) -> Result<(), BarcaError> {
+    if node.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME {
+        use barca_model::model::{NodeKind, SerializerKind};
+        let parquet = Some(SerializerKind::Parquet);
+        let decl = &node.decl;
+        if node.invoke.content["sql"]
+            .as_str()
+            .is_none_or(|q| q.trim().is_empty())
+            || node
+                .invoke
+                .content
+                .as_object()
+                .is_none_or(|obj| obj.len() != 1)
+            || decl.kind != NodeKind::Asset
+            || decl.artifact_serializer != parquet
+            || decl.batch.is_some()
+            || decl.sinks.iter().any(|s| {
+                s.is_dataset()
+                    || s.serializer
+                        .is_some_and(|kind| kind != SerializerKind::Parquet)
+                    || (s.serializer.is_none()
+                        && !s.path.to_ascii_lowercase().ends_with(".parquet"))
+            })
+            || node
+                .resolved_inputs
+                .values()
+                .chain(node.resolved_collected.values())
+                .any(|id| {
+                    dag.get_node(id)
+                        .is_none_or(|n| n.decl.artifact_serializer != parquet)
+                })
+        {
+            return Err(BarcaError::Usage(format!(
+                "{}: DuckDB requires content.sql, a Parquet asset, Parquet inputs, Parquet file sinks and no batching",
+                node.id
+            )));
+        }
+    }
+    Ok(())
 }

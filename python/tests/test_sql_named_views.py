@@ -26,7 +26,7 @@ PIPELINE = """
 from barca import Manual, asset, collect, partitions, partitions_from, sensor, task
 
 
-@asset
+@asset(cutoff=False)
 def plain() -> list:
     return [{"x": 1}, {"x": 2}]
 

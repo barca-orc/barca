@@ -34,25 +34,25 @@ def _called(name, key):
         f.write(f"{name}[{key}]\\n")
 
 
-@asset(partitions={"k": partitions(KEYS)})
+@asset(cutoff=False, partitions={"k": partitions(KEYS)})
 def base(k: str) -> int:
     _called("base", f"k={k}")
     return 10 + int(k[1:])
 
 
-@asset(inputs={"values": collect(base)})
+@asset(cutoff=False, inputs={"values": collect(base)})
 def total(values: list) -> int:
     _called("total", len(values))
     return sum(values)
 
 
-@asset(inputs={"s": total}, partitions={"other": partitions(["x", "y"])})
+@asset(cutoff=False, inputs={"s": total}, partitions={"other": partitions(["x", "y"])})
 def by_other(other: str, s: int) -> str:
     _called("by_other", f"other={other}")
     return f"{other}{s}"
 
 
-@asset(inputs={"o": collect(by_other), "b": base}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=False, inputs={"o": collect(by_other), "b": base}, partitions={"k": partitions(KEYS)})
 def outk(k: str, o: list, b: int) -> str:
     _called("outk", f"k={k}")
     return f"{k} {b} {sorted(o)}"
@@ -184,37 +184,37 @@ def _called(name, key):
         f.write(f"{name}[{key}]\\n")
 
 
-@asset(partitions={"k": partitions(K)})
+@asset(cutoff=False, partitions={"k": partitions(K)})
 def a(k: str) -> int:
     _called("a", k)
     return 1 + int(k[1:])
 
 
-@asset(partitions={"d": partitions(D)})
+@asset(cutoff=False, partitions={"d": partitions(D)})
 def x(d: str) -> int:
     _called("x", d)
     return 100 * (1 + int(d[1:]))
 
 
-@asset(inputs={"own": a, "allx": collect(x)}, partitions={"k": partitions(K)})
+@asset(cutoff=False, inputs={"own": a, "allx": collect(x)}, partitions={"k": partitions(K)})
 def b(k: str, own: int, allx: list) -> str:
     _called("b", k)
     return f"{k} {own} {sorted(allx)}"
 
 
-@asset(inputs={"own": x, "alla": collect(a)}, partitions={"d": partitions(D)})
+@asset(cutoff=False, inputs={"own": x, "alla": collect(a)}, partitions={"d": partitions(D)})
 def y(d: str, own: int, alla: list) -> str:
     _called("y", d)
     return f"{d} {own} {sorted(alla)}"
 
 
-@asset(partitions={"k": partitions(K)})
+@asset(cutoff=False, partitions={"k": partitions(K)})
 def p(k: str) -> str:
     _called("p", k)
     return k
 
 
-@asset(inputs={"own": p}, partitions={"k": partitions(K)})
+@asset(cutoff=False, inputs={"own": p}, partitions={"k": partitions(K)})
 def q(k: str, own: str) -> str:
     _called("q", k)
     return own + own

@@ -58,6 +58,7 @@ pub(crate) struct SinkPublisher {
     /// processes' staging never takes a sink that waits to be published.
     staging: PathBuf,
     running: Option<Running>,
+    local: Vec<JoinHandle<()>>,
     /// Every sink handed over, by request id.
     sent: Vec<(String, String)>,
     answers: Arc<Mutex<Vec<Answer>>>,
@@ -73,6 +74,46 @@ pub(crate) fn staging_dir(run_id: &str) -> std::io::Result<PathBuf> {
         .join(format!("sinks-{run_id}")))
 }
 
+pub(super) fn local_file(path: &str) -> bool {
+    !path.contains("://") && !path.ends_with('/')
+}
+
+/// Compare in bounded memory and replace atomically beside the destination.
+pub(super) fn publish_local(source: &Path, path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let dest = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let dir = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut src = std::fs::File::open(source)?;
+    if let Ok(mut old) = std::fs::File::open(&dest)
+        && old.metadata()?.len() == src.metadata()?.len()
+    {
+        let mut a = [0; 32768];
+        let mut b = [0; 32768];
+        loop {
+            let len = src.read(&mut a)?;
+            if len == 0 {
+                return Ok(());
+            }
+            old.read_exact(&mut b[..len])?;
+            if a[..len] != b[..len] {
+                break;
+            }
+        }
+    }
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::copy(source, tmp.path())?;
+    tmp.persist(dest)?;
+    Ok(())
+}
+
 impl SinkPublisher {
     pub(crate) fn new(
         python: &Path,
@@ -86,6 +127,7 @@ impl SinkPublisher {
             storage_options: storage_options.map(str::to_string),
             staging,
             running: None,
+            local: Vec::new(),
             sent: Vec::new(),
             answers: Arc::default(),
             start_error: None,
@@ -150,6 +192,39 @@ impl SinkPublisher {
         });
     }
 
+    /// A SQL file sink is already encoded. Keep the publication independent
+    /// of the worker and feed failures through the same owed-sink ledger.
+    pub(crate) fn submit_parquet(&mut self, node: &str, item: &serde_json::Value) {
+        let Some(path) = item["path"].as_str().filter(|p| local_file(p)) else {
+            return self.submit(node, item);
+        };
+        if self.sinks.is_some() || item["publish"]["staged"].as_str().is_none() {
+            return self.submit(node, item);
+        }
+        let staged = PathBuf::from(item["publish"]["staged"].as_str().unwrap());
+        let dest = PathBuf::from(path);
+        let id = self.sent.len();
+        self.sent.push((
+            node.to_owned(),
+            item["sink"].as_str().unwrap_or(path).to_owned(),
+        ));
+        let answers = self.answers.clone();
+        self.local.push(tokio::task::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            let error = publish_local(&staged, &dest).err().map(|e| e.to_string());
+            let _ = std::fs::remove_file(staged);
+            answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Answer {
+                    id,
+                    status: if error.is_some() { "error" } else { "ok" }.into(),
+                    error,
+                    seconds: start.elapsed().as_secs_f64(),
+                });
+        }));
+    }
+
     /// Hand over one sink a step prepared: the outcome object the worker reported for it.
     pub(crate) fn submit(&mut self, node_id: &str, prepared: &serde_json::Value) {
         let sink = prepared
@@ -196,6 +271,10 @@ impl SinkPublisher {
     /// Wait for every sink handed over. Dropping the future (a cancel) leaves the publisher
     /// to [`Self::stop`].
     pub(crate) async fn drain(&mut self) {
+        while let Some(job) = self.local.last_mut() {
+            let _ = job.await;
+            self.local.pop();
+        }
         let Some(running) = self.running.as_mut() else {
             return;
         };

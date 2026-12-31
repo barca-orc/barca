@@ -2048,8 +2048,9 @@ async fn ledger_lookup_and_post_match_contract() {
 
     let bytes = br#"{"n": 1}"#;
     let object = Path::new(&config.resolved.artifact_root).join("first/h1.json");
+    let (_, head) = request_json(&router, "POST", "/ledger/lookup", json!({"hashes":[]})).await;
     let post = json!({
-        "run": {"run_id": "c-1", "command": "get", "files": ["pipeline.py"], "target": "first",
+        "run": {"graph_digest":head["graph_digest"],"run_id": "c-1", "command": "get", "files": ["pipeline.py"], "target": "first",
                 "status": "success", "steps_total": 1, "steps_executed": 1, "steps_cached": 0,
                 "started_at": "2026-10-20 12:00:00", "finished_at": "2026-10-20 12:00:01",
                 "elapsed_seconds": 1.0, "host": "laptop"},
@@ -2126,7 +2127,7 @@ async fn ledger_lookup_and_post_match_contract() {
     assert_eq!(status, 200);
     validate(&response("/ledger/lookup", 200), &body);
     assert!(body["identities"].is_array());
-    let refresh = json!({"run_id": "refresh-client", "accepted_at": 2_000_000_000.0, "nodes": ["pipeline.py:first"]});
+    let refresh = json!({"graph_digest":head["graph_digest"],"run_id": "refresh-client", "accepted_at": 2_000_000_000.0, "nodes": ["pipeline.py:first"]});
     validate(
         &contract()["paths"]["/ledger/refresh"]["post"]["requestBody"]["content"]["application/json"]
             ["schema"],
@@ -2151,7 +2152,7 @@ async fn ledger_lookup_and_post_match_contract() {
         &router,
         "POST",
         "/ledger/refresh",
-        json!({"run_id": "", "accepted_at": 0, "nodes": []}),
+        json!({"graph_digest":head["graph_digest"],"run_id": "", "accepted_at": 0, "nodes": []}),
     )
     .await;
     assert_eq!(status, 400);

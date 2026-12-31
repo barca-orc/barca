@@ -321,17 +321,17 @@ def test_a_read_only_server_lists_the_recorded_queue_in_the_same_order(project, 
 # A schedule's tick runs s1 (held until released), then s2 and s3; a request runs r1..r3 and
 # another q1..q3. Every step appends its name to `order` as it ends.
 ADMISSION = """
-@asset()
+@asset(cutoff=False)
 def s1() -> int:
     hold("s1")
     return 1
 
-@asset(inputs={"s1": s1})
+@asset(cutoff=False, inputs={"s1": s1})
 def s2(s1: int) -> int:
     mark("s2")
     return s1 + 1
 
-@asset(inputs={"s2": s2})
+@asset(cutoff=False, inputs={"s2": s2})
 def s3(s2: int) -> int:
     mark("s3")
     return s2 + 1
@@ -344,32 +344,32 @@ def tick(s3: int) -> None:
 
 # Two requests' chains: r1..r3 and q1..q3.
 CHAINS = """
-@asset()
+@asset(cutoff=False)
 def r1() -> int:
     mark("r1")
     return 1
 
-@asset(inputs={"r1": r1})
+@asset(cutoff=False, inputs={"r1": r1})
 def r2(r1: int) -> int:
     mark("r2")
     return r1 + 1
 
-@asset(inputs={"r2": r2})
+@asset(cutoff=False, inputs={"r2": r2})
 def r3(r2: int) -> int:
     mark("r3")
     return r2 + 1
 
-@asset()
+@asset(cutoff=False)
 def q1() -> int:
     mark("q1")
     return 1
 
-@asset(inputs={"q1": q1})
+@asset(cutoff=False, inputs={"q1": q1})
 def q2(q1: int) -> int:
     mark("q2")
     return q1 + 1
 
-@asset(inputs={"q2": q2})
+@asset(cutoff=False, inputs={"q2": q2})
 def q3(q2: int) -> int:
     mark("q3")
     return q2 + 1
@@ -522,12 +522,21 @@ def test_the_flag_is_a_usage_error_where_the_command_runs_on_this_machine(projec
     # Beside the project's server, `--local` runs here.
     envelope = usage(barca(project, "run", "one", "pipeline.py", "--local", "--queue", "last"))
     assert wanted in envelope["error"], envelope
-    # A configured server without `--server` is this run's ledger: the run is still here.
+    # A configured server with `--ledger` is this run's ledger: the run is still here.
     other = tmp_path / "other"
     other.mkdir()
     write(other, TASKS)
     envelope = usage(
-        barca(other, "run", "one", "pipeline.py", "--queue", "last", BARCA_SERVER=server.url)
+        barca(
+            other,
+            "run",
+            "one",
+            "pipeline.py",
+            "--ledger",
+            "--queue",
+            "last",
+            BARCA_SERVER=server.url,
+        )
     )
     assert wanted in envelope["error"], envelope
     assert order(project) == [] and order(other) == [], "nothing ran"

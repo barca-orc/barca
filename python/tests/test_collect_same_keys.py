@@ -28,52 +28,52 @@ KEYS = ["a", "b", "c"]
 DAYS = ["x", "y"]
 
 
-@asset(partitions={"k": partitions(KEYS)})
+@asset(cutoff=False, partitions={"k": partitions(KEYS)})
 def raw(k: str) -> int:
     return ord(k)
 
 
-@asset(partitions={"k": partitions(KEYS), "d": partitions(DAYS)})
+@asset(cutoff=False, partitions={"k": partitions(KEYS), "d": partitions(DAYS)})
 def grid(k: str, d: str) -> str:
     return k + d
 
 
 # (a) the same dimension, the same keys
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
 def same_keys(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
 # (b) the same dimension, other keys: one that raw has and one that it lacks, then none it has
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "q"])})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "q"])})
 def other_keys(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions(["p", "q"])})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["p", "q"])})
 def no_shared_key(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
 # (c) another dimension
-@asset(inputs={"allraw": collect(raw)}, partitions={"d": partitions(DAYS)})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"d": partitions(DAYS)})
 def other_dimension(d: str, allraw: list) -> list:
     return [d, allraw]
 
 
 # (d) an unpartitioned reader
-@asset(inputs={"allraw": collect(raw)})
+@asset(cutoff=False, inputs={"allraw": collect(raw)})
 def unpartitioned(allraw: list) -> list:
     return allraw
 
 
 # (e) two dimensions collected by one, and one by two
-@asset(inputs={"allgrid": collect(grid)}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=False, inputs={"allgrid": collect(grid)}, partitions={"k": partitions(KEYS)})
 def two_by_one(k: str, allgrid: list) -> list:
     return [k, allgrid]
 
 
-@asset(
+@asset(cutoff=False,
     inputs={"allraw": collect(raw)},
     partitions={"k": partitions(KEYS), "d": partitions(DAYS)},
 )
@@ -82,23 +82,23 @@ def one_by_two(k: str, d: str, allraw: list) -> list:
 
 
 # (f) collect() beside a key-for-key input of the same upstream
-@asset(inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=False, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
 def both(k: str, own: int, allraw: list) -> list:
     return [k, own, allraw]
 
 
 # (g) under batch=: the list once per call, not a dict of the call's keys
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
 def batched(k: list, allraw: list) -> dict:
     return {key: [key, allraw] for key in k}
 
 
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch="all")
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch="all")
 def batched_all(k: list, allraw: list) -> dict:
     return {key: [key, allraw] for key in k}
 
 
-@asset(inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
+@asset(cutoff=False, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
 def batched_both(k: list, own: dict, allraw: list) -> dict:
     return {key: [key, own[key], allraw] for key in k}
 """
@@ -191,29 +191,29 @@ def versions() -> tuple[bool, dict]:
     return True, json.loads(VERSIONS.read_text())
 
 
-@asset(partitions={"k": partitions_from(versions)})
+@asset(cutoff=False, partitions={"k": partitions_from(versions)})
 def raw(k: str, versions: int) -> str:
     return f"{k}{versions}"
 
 
-@asset(inputs={"own": raw}, partitions={"k": partitions_from(versions)})
+@asset(cutoff=False, inputs={"own": raw}, partitions={"k": partitions_from(versions)})
 def each(k: str, own: str) -> str:
     return own
 
 
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
 def whole(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
-@asset(inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
+@asset(cutoff=False, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
 def both(k: str, own: str, allraw: list) -> list:
     return [own, allraw]
 
 
 # Its keys are those of what it collects: `partitions_from(raw)` passes the key's own value
 # as `raw`, and the collect() beside it is still the list.
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(raw)})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(raw)})
 def mirrored(k: str, raw: str, allraw: list) -> list:
     return [raw, allraw]
 """
@@ -338,17 +338,17 @@ ADDED = """
 from barca import asset, collect, partitions
 
 
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
 def raw(k: str) -> int:
     return ord(k)
 
 
-@asset(inputs={"own": raw}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, inputs={"own": raw}, partitions={"k": partitions(["a", "b", "c"])})
 def each(k: str, own: int) -> int:
     return own
 
 
-@asset(inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "b", "c"])})
 def whole(k: str, allraw: list) -> list:
     return [k, allraw]
 """

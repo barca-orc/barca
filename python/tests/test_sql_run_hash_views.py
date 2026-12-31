@@ -21,7 +21,7 @@ pytest.importorskip("duckdb")
 SOURCE = """from barca import asset, partitions
 
 
-@asset
+@asset(cutoff=False)
 def scale() -> dict:
     return {"by": BY}
 
@@ -141,7 +141,7 @@ def test_keys_with_no_result_for_the_current_code_fall_back_with_one_count(proj)
 DERIVED = """from barca import asset, partitions_from
 
 
-@asset
+@asset(cutoff=False)
 def scale() -> dict:
     return {"by": BY}
 
@@ -151,7 +151,7 @@ def names() -> list:
     return ["k1", "k2", "k3", "k4", "k5"]
 
 
-@asset(inputs={"scale": scale}, partitions={"k": partitions_from(names)})
+@asset(cutoff=False, inputs={"scale": scale}, partitions={"k": partitions_from(names)})
 def part(scale: dict, k: str) -> list[dict]:
     return [{"k": k, "x": scale["by"]}]
 

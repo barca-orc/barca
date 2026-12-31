@@ -500,6 +500,14 @@ only that directory; a column nobody filters on only adds directories.
   floats and timestamps make awkward, lossy names. A null becomes
   `__HIVE_DEFAULT_PARTITION__`.
 
+## Write-only destinations
+
+When a remote object cannot be read because access is denied or reads are
+unsupported, Barca can compare staged bytes with the digest of its last
+confirmed upload in `.barca/publications`. A failed upload supplies no receipt.
+Receipts are local to this project and cannot detect a change made by another
+writer. Give Barca read access for direct comparison.
+
 See also: [Output Formats and Types](/reference/types/), [Partitions](/reference/partitions/).
 
 ---

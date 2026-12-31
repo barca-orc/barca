@@ -235,16 +235,16 @@ def test_a_dry_run_is_decided_against_the_ledger(team):
     assert len(team.server.history()) == 1
 
 
-def test_b_edits_one_node_and_misses_exactly_one(team):
+def test_b_edits_one_node_and_cannot_post_a_mixed_graph(team):
     get(team.a, "report")
     pipeline = team.b / "pipeline.py"
     pipeline.write_text(pipeline.read_text().replace('middle["n"] * 10', 'middle["n"] * 11'))
-    result_b, _ = get(team.b, "report")
-    assert computed(result_b) == {"pipeline.py:report"}, result_b
-    assert result_b["final_output"] == {"n": 22}
-    runs = team.server.history()
-    assert len(runs) == 2, runs
-    assert {r["client_run_id"] for r in runs} >= {result_b["run_id"]}
+    mismatch = barca(team.b, "get", "report", "--json")
+    assert mismatch.returncode != 0
+    assert "ledger graph mismatch" in mismatch.stderr + mismatch.stdout
+    assert len(team.server.history()) == 1
+    independent = barca(team.b, "get", "report", "--local", "-o", "value", "--json")
+    assert json.loads(independent.stdout)["final_output"] == {"n": 22}
     # A's code still hits A's result.
     result_a, _ = get(team.a, "report")
     assert computed(result_a) == set()

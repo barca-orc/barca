@@ -26,6 +26,40 @@ pub struct SinkNode<'a> {
 }
 
 impl Dag {
+    /// Stable across machines, discovery order and publication redirection.
+    /// Bind ledger writes to the full deployed definition, including helpers.
+    pub fn ledger_digest(&self) -> String {
+        let nodes: std::collections::BTreeMap<_, _> = self
+            .graph
+            .node_weights()
+            .map(|node| {
+                let d = &node.decl;
+                (
+                    &node.id,
+                    serde_json::json!([
+                        node.invoke.runtime,
+                        node.fingerprint.definition_hash,
+                        d.kind,
+                        d.freshness,
+                        d.artifact_serializer,
+                        d.batch,
+                        d.inherited_partitions,
+                        d.drop_extra_keys,
+                        d.deterministic,
+                        d.partitions,
+                        d.hashed_sinks(),
+                        d.cutoff,
+                        d.sort_by,
+                        d.env,
+                        node.resolved_inputs,
+                        node.resolved_collected
+                    ]),
+                )
+            })
+            .collect();
+        crate::keyed::value_hash(&serde_json::json!(nodes))
+    }
+
     pub fn sink_nodes(&self) -> impl Iterator<Item = SinkNode<'_>> {
         self.graph.node_weights().flat_map(|n| {
             n.decl.sinks.iter().map(|destination| SinkNode {

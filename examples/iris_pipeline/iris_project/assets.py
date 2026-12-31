@@ -7,7 +7,7 @@ re-run, are never cached, and consume upstream outputs.
 
 - ``@sink`` on evaluation writes a JSON report to ``tmp/iris_eval.json``.
 - ``deploy_model`` is a ``@task`` consuming the ``evaluation`` *asset* (as ``eval_result``).
-- ``notify_team`` is a ``@task`` consuming the ``deploy_model`` *task* — a
+- ``notify_team`` runs after the ``deploy_model`` task as a
   nested task. Targeting it (``barca run notify_team ...``) scopes the run to
   exactly this subtree, pulling the assets + deploy behind it.
 
@@ -130,11 +130,7 @@ def deploy_model(eval_result: dict) -> dict:
     return {"deployment_id": deployment_id, "accuracy": eval_result["test_accuracy"]}
 
 
-@task(inputs={"deploy": deploy_model})
-def notify_team(deploy: dict) -> None:
-    """Notify the team (task → task = nested task).
-
-    Consumes the ``deploy_model`` *task*. ``barca run notify_team`` scopes the
-    run to this whole subtree (assets + deploy + notify).
-    """
-    print(f"[barca task] deployed {deploy['deployment_id']} — notifying team")
+@task(inputs={"_deploy": deploy_model, "result": evaluation})
+def notify_team(_deploy, result: dict) -> None:
+    """Notify the team after deployment, reading the cached evaluation."""
+    print(f"[barca task] deployed model with accuracy {result['test_accuracy']} — notifying team")

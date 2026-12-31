@@ -322,7 +322,18 @@ def test_an_edit_that_can_change_the_result_reruns_the_step_and_its_downstream(p
 
     write(project, chain(after))
     again = ran(get(project, "end"))
-    assert again.get("middle") is True and again.get("end") is True, again
+    if edit.startswith("sink_"):
+        assert again == {}  # Publication is independent of computation.
+        dest = "middle" if edit == "sink_added" else "other"
+        assert json.loads((project / "out" / f"{dest}.json").read_text()) == {"x": 1}
+    elif edit.startswith("other_decorator"):
+        assert again == {"middle": True}  # Same bytes stop propagation.
+    else:
+        assert again == (
+            {"b": True, "middle": True, "end": True}
+            if edit == "inputs_upstream"
+            else {"middle": True, "end": True}
+        )
     assert "a" not in again  # upstream of the edit: cached
     assert get(project, "end")["steps_executed"] == 0
 
@@ -368,10 +379,10 @@ def test_a_foreign_wrapper_counts_its_module_and_argument_dependencies(project):
     write(project, source(1, 0))
     get(project, "end")
     write(project, source(1, 5))  # foreign wrapper bindings conservatively count the module
-    assert ran(get(project, "end")) == {"middle": True, "end": True}
+    assert ran(get(project, "end")) == {"middle": True}
     assert ran(get(project, "end")) == {}
     write(project, source(2, 5))  # the constant the decorator's argument uses
-    assert ran(get(project, "end")) == {"middle": True, "end": True}
+    assert ran(get(project, "end")) == {"middle": True}
 
 
 def test_a_wrapper_defined_in_the_project_is_followed(project):

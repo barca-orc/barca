@@ -155,6 +155,14 @@ def test_versioned_server_owns_lock_refuses_legacy_writers_and_refreshes(project
         wait_until((root / "served.json").exists, "automatic publication", timeout=85, proc=proc)
         assert json.loads((root / "served.json").read_text()) == 6
         assert not (root / "task-ran").exists()
+        (repo / "helper.py").write_text("def value(): return 41\n")
+        candidate = deploy.build(repo, base, ["report"])
+        receipt = deploy.promote(store, candidate, "patch", "hotfix", restart=True)
+        wait_until(ready, proc=proc)
+        result = barca(repo, "get", "report", "--server", url, "-o", "value")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == 42
+        assert (store / receipt["directory"] / "served.json").read_text() == "42"
     finally:
         proc.terminate()
         proc.wait(timeout=30)

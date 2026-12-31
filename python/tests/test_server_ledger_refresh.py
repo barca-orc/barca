@@ -40,22 +40,23 @@ from pathlib import Path
 from barca import asset, collect, partitions
 
 
-@asset(partitions={{"k": partitions([str(i) for i in range({KEYS})])}})
+@asset(cutoff=False, partitions={{"k": partitions([str(i) for i in range({KEYS})])}})
 def noisy(k: str) -> str:
     return os.urandom(8).hex()
 
 
-@asset()
+@asset(cutoff=False)
 def slow() -> int:
-    Path("slow.started").write_text("")
-    deadline = time.time() + 120
-    while not Path("release").exists() and time.time() < deadline:
-        time.sleep(0.05)
     return 7
 
 
 @asset(inputs={{"slow": slow, "values": collect(noisy)}})
 def held(slow: int, values: list) -> int:
+    # Stop the server only after the last cache lookup.
+    Path("slow.started").write_text("")
+    deadline = time.time() + 120
+    while not Path("release").exists() and time.time() < deadline:
+        time.sleep(0.05)
     return slow + len(values)
 """
 

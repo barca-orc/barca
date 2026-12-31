@@ -113,6 +113,51 @@ pub(super) async fn republish_sinks<'p>(
     }
     session.state.read_paths.extend(paths);
 
+    let mut native = Vec::new();
+    if session.request.cfg.sinks.is_declared() {
+        for (id, sinks) in &mut stale {
+            let Some(node) = dag.get_node(recover::base_of(id)) else {
+                continue;
+            };
+            if node.invoke.runtime != barca_engine::runtime::duckdb::RUNTIME {
+                continue;
+            }
+            let Some(output) = session.state.results.outputs.get(id) else {
+                continue;
+            };
+            let mut answers = Vec::new();
+            for sink in sinks
+                .iter()
+                .filter(|s| super::publisher::local_file(&s.path))
+            {
+                let dest = barca_engine::runtime::duckdb::destination(&sink.path, id);
+                let src = output.path.clone();
+                let error = tokio::task::spawn_blocking(move || {
+                    super::publisher::publish_local(
+                        std::path::Path::new(&src),
+                        std::path::Path::new(&dest),
+                    )
+                })
+                .await
+                .map_err(|e| BarcaError::Other(e.to_string()))?
+                .err()
+                .map(|e| e.to_string());
+                answers.push(SinkAnswer {
+                    path: sink.path.clone(),
+                    error,
+                    warning: None,
+                });
+            }
+            sinks.retain(|s| !super::publisher::local_file(&s.path));
+            if !answers.is_empty() {
+                native.push(ItemAnswer {
+                    node_id: id.clone(),
+                    sinks: answers,
+                });
+            }
+        }
+        stale.retain(|(_, s)| !s.is_empty());
+    }
     let items: Vec<serde_json::Value> = stale
         .iter()
         .filter_map(|(id, sinks)| {
@@ -144,12 +189,16 @@ pub(super) async fn republish_sinks<'p>(
         None => cmd.env_remove(barca_model::sinks_mode::ENV_VAR),
     };
     cmd.arg("republish").kill_on_drop(true);
-    let answer = barca_proc::helper_proc::run_json::<Answer>(
-        cmd,
-        &serde_json::json!({ "items": items }),
-        None,
-    )
-    .await;
+    let answer = if items.is_empty() {
+        Ok(Answer { items: vec![] })
+    } else {
+        barca_proc::helper_proc::run_json::<Answer>(
+            cmd,
+            &serde_json::json!({ "items": items }),
+            None,
+        )
+        .await
+    };
     if session.started.cancel.is_cancelled() {
         return Ok(());
     }
@@ -186,7 +235,7 @@ pub(super) async fn republish_sinks<'p>(
 
     // (sink, node) -> how many of the node's steps it was republished for.
     let mut done: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for item in answers {
+    for item in answers.into_iter().chain(native) {
         let Some(run_hash) = session
             .state
             .decide_state

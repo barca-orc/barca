@@ -92,8 +92,8 @@ from barca import Skip, task
 @task
 def source():
     raise Skip("source unavailable")
-@task(inputs={"source": source})
-def consumer(source):
+@task(inputs={"_source": source})
+def consumer(_source):
     raise AssertionError("must not run")
 """,
         strip=True,
@@ -257,10 +257,11 @@ def source(key):
     if key == "a":
         raise Skip("locked a")
     return key
-@task(inputs={"source": source}, partitions={"key": partitions(["a", "b"])})
-def consumer(source, key):
+@task(inputs={"_source": source}, partitions={"key": partitions(["a", "b"])})
+def consumer(_source, key):
     assert key == "b"
-    return source
+    assert _source is None
+    return key
 """,
         strip=True,
     )

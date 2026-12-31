@@ -90,6 +90,7 @@ async fn open_state(
             super::workers::forget_refreshed(&db_path, &scope).await?;
             ledger
                 .invalidate_refresh(&barca_store::ledger::RefreshRequest {
+                    graph_digest: prepared.dag.ledger_digest(),
                     run_id: run_id.to_string(),
                     // Now, not `since` (when the command started): this command has sent
                     // its waiting posts since, and a server of 0.63.9 or earlier invalidates

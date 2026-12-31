@@ -22,9 +22,9 @@ server also keeps automatic assets and eligible sinks fresh between requests.
 - Distributing one run across machines. A remote store holds artifacts and a backup; the server holds the ledger.
 - Sharing state without a server. Two machines writing one bucket is not supported; a store without a server is one machine's backup and cache.
 - Running client code through a project HTTP request. A trusted host operator
-  can separately activate a reviewed snapshot while the server is stopped.
+  can separately activate a reviewed snapshot during a managed drain and restart.
   See [operator deployments](crates/barca-cli/docs/server-mode.md#trusted-operator-deployments). A submitted
-  graph is not that: it wires functions the project already offers (`[server] operations`) and
+  graph is not that: it wires functions and SQL files the project already offers (`[server] operations`) and
   carries no code. Nor is an evaluation (`POST /evaluate`, experimental): it carries values
   for nodes the server lists (`[server] given`), computed by the project's own assets in a
   run of its own, and is not a serving layer.

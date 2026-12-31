@@ -39,7 +39,7 @@ def versions() -> tuple[bool, dict]:
     return True, json.loads(VERSIONS.read_text())
 
 
-@asset(partitions={"retailer": partitions_from(versions)})
+@asset(cutoff=False, partitions={"retailer": partitions_from(versions)})
 def cleaned(retailer: str, versions: str) -> dict:
     _called(f"cleaned {retailer}")
     return {"retailer": retailer, "version": versions}
@@ -321,7 +321,7 @@ def versions() -> tuple[bool, dict]:
     return True, json.loads(VERSIONS.read_text())
 
 
-@asset(partitions={"retailer": partitions_from(versions)})
+@asset(cutoff=False, partitions={"retailer": partitions_from(versions)})
 def cleaned(retailer: str, versions: str) -> dict:
     _called(f"cleaned {retailer}")
     return {"retailer": retailer, "version": versions}

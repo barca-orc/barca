@@ -6,7 +6,7 @@ use crate::config::ResolvedConfig;
 use crate::planner::ResourceConfig;
 use crate::results::PlanResult;
 use crate::selection::PartitionSelection;
-use crate::submitted::python_content;
+use crate::submitted::{check_duckdb, python_content};
 use barca_engine::interrupt::Interrupt;
 use barca_model::dag::Dag;
 pub use barca_model::graph_document::parse_document;
@@ -29,42 +29,43 @@ impl GraphRequest {
         if targets.is_empty() {
             return Err(BarcaError::Usage("name at least one graph target".into()));
         }
-        let dag = barca_model::graph_document::parse_json(document)
+        let mut dag = barca_model::graph_document::parse_json(document)
             .map_err(|e| BarcaError::Usage(format!("graph document: {e}")))?;
         for node in dag.graph.node_weights() {
             python_content(node)?;
-            if node.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME {
-                use barca_model::model::{NodeKind, SerializerKind};
-                let parquet = Some(SerializerKind::Parquet);
-                let decl = &node.decl;
-                if node.invoke.content["sql"]
-                    .as_str()
-                    .is_none_or(|q| q.trim().is_empty())
-                    || node
-                        .invoke
-                        .content
-                        .as_object()
-                        .is_none_or(|obj| obj.len() != 1)
-                    || decl.kind != NodeKind::Asset
-                    || decl.artifact_serializer != parquet
-                    || !decl.partitions.is_empty()
-                    || !decl.inherited_partitions.is_empty()
-                    || decl.batch.is_some()
-                    || !decl.sinks.is_empty()
-                    || !decl.sort_by.is_empty()
-                    || !node.resolved_collected.is_empty()
-                    || node.resolved_inputs.values().any(|id| {
-                        dag.get_node(id)
-                            .is_none_or(|n| n.decl.artifact_serializer != parquet)
-                    })
-                {
-                    return Err(BarcaError::Usage(format!(
-                        "{}: DuckDB requires content.sql, an unpartitioned Parquet asset, direct Parquet inputs and no sinks or sort_by",
-                        node.id
-                    )));
-                }
-            }
+            check_duckdb(&dag, node)?;
         }
+        // Resolve a terminal publication to its input, preserving the producer's
+        // cache identity. Only the selected destination is eligible, even on
+        // upstream nodes. Run-wide redirection and suppression still apply.
+        let publication = targets
+            .iter()
+            .find_map(|target| target.strip_prefix("sink="));
+        let selected;
+        let targets = if let Some(path) = publication {
+            if targets.len() != 1 {
+                return Err(BarcaError::Usage(
+                    "request one sink target at a time".into(),
+                ));
+            }
+            let mut inputs = dag.sink_nodes().filter(|s| s.destination.path == path);
+            let sink = inputs
+                .next()
+                .ok_or_else(|| BarcaError::Usage(format!("no sink declares '{path}'")))?;
+            if inputs.next().is_some() {
+                return Err(BarcaError::Usage(format!(
+                    "ambiguous sink destination '{path}'"
+                )));
+            }
+            selected = [sink.input.to_owned()];
+            drop(inputs);
+            for node in dag.graph.node_weights_mut() {
+                node.decl.sinks.retain(|sink| sink.path == path);
+            }
+            &selected[..]
+        } else {
+            targets
+        };
         let targets = crate::targets::resolve_targets(&dag, targets, "").map_err(|error| {
             BarcaError::Usage(format!(
                 "graph target: {error}\nChoose a node ID from the graph document."
@@ -100,17 +101,6 @@ impl GraphRequest {
         python: &Path,
         interrupt: Interrupt,
     ) -> Result<RunResult, BarcaError> {
-        if cfg.remote_artifacts()
-            && self
-                .dag
-                .graph
-                .node_weights()
-                .any(|n| n.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME)
-        {
-            return Err(BarcaError::Usage(
-                "DuckDB graph assets require a local artifact store".into(),
-            ));
-        }
         let targets: Vec<String> = self.targets.into_iter().map(|(name, _)| name).collect();
         crate::pauses::check_request(&cfg.db_path, &targets).await?;
         let frontend = barca_run::execution::Frontend {

@@ -314,7 +314,7 @@ def test_keys_from_an_expression_reach_a_consumer_in_another_file(tmp_path):
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, partitions\n"
         "KEYS = [f'k{i}' for i in range(3)]\n"
-        "@asset(partitions={'key': partitions(KEYS)})\n"
+        "@asset(cutoff=False, partitions={'key': partitions(KEYS)})\n"
         "def src(key: str) -> str: return key\n"
     )
     (tmp_path / "b.py").write_text(

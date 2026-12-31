@@ -42,16 +42,16 @@ ISSUE = (
     HEAD
     + WHOLE
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
 def same(k: str, u):
     return whole(u)
-@asset(inputs={"s": same}, partitions={"k": partitions(["a", "d", "z"])})
+@asset(cutoff=False, inputs={"s": same}, partitions={"k": partitions(["a", "d", "z"])})
 def down(k: str, s):
     return s
-@asset(inputs={"values": collect(down)})
+@asset(cutoff=False, inputs={"values": collect(down)})
 def total(values: list) -> list:
     return values
 """
@@ -62,16 +62,16 @@ STATIC_UPSTREAM = (
     HEAD
     + WHOLE
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def mid(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"m": mid}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=False, inputs={"m": mid}, partitions={"k": partitions(["a", "b", "c"])})
 def up(k: str, m: int) -> int:
     return m + 1
-@asset(inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
 def same(k: str, u):
     return whole(u)
-@asset(inputs={"values": collect(same)})
+@asset(cutoff=False, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -85,13 +85,13 @@ DERIVED_READER = (
 @sensor
 def other() -> list:
     return json.loads(Path("other.json").read_text())
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"u": up}, partitions={"k": partitions_from(other)})
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions_from(other)})
 def same(k: str, u):
     return whole(u)
-@asset(inputs={"values": collect(same)})
+@asset(cutoff=False, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -101,13 +101,13 @@ TWO_DIMENSIONS = (
     HEAD
     + WHOLE
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"u": up}, partitions={"k": partitions(["a", "d"]), "m": partitions(["x", "y"])})
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"]), "m": partitions(["x", "y"])})
 def same(k: str, m: str, u):
     return [m, whole(u)]
-@asset(inputs={"values": collect(same)})
+@asset(cutoff=False, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -117,13 +117,13 @@ BATCHED = (
     HEAD
     + WHOLE
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"u": up}, partitions={"k": partitions(["a", "d", "e", "b"])}, batch=3)
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d", "e", "b"])}, batch=3)
 def same(k: list, u: dict) -> dict:
     return {key: whole(u[key]) for key in k}
-@asset(inputs={"values": collect(same)})
+@asset(cutoff=False, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -132,10 +132,10 @@ def total(values: list) -> list:
 COLLECT = (
     HEAD
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"values": collect(up)})
+@asset(cutoff=False, inputs={"values": collect(up)})
 def total(values: list) -> list:
     return values
 """
@@ -145,16 +145,16 @@ def total(values: list) -> list:
 ALIGNED = (
     HEAD
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(inputs={"u": up}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions_from(src)})
 def same(k: str, u: int) -> int:
     return u + 1
-@asset(inputs={"s": same}, partitions={"k": partitions_from(same)})
+@asset(cutoff=False, inputs={"s": same}, partitions={"k": partitions_from(same)})
 def down(k: str, s: int) -> int:
     return s + 1
-@asset(inputs={"values": collect(down)})
+@asset(cutoff=False, inputs={"values": collect(down)})
 def total(values: list) -> list:
     return values
 """
@@ -385,10 +385,10 @@ REFRESHED = (
     HEAD
     + WHOLE
     + """
-@asset(inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10 + int(Path("bump.txt").read_text())
-@asset(inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
+@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
 def same(k: str, u):
     return whole(u)
 """

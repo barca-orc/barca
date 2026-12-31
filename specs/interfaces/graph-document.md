@@ -124,12 +124,19 @@ remain open interface decisions.
 ## Local DuckDB runtime
 
 For local execution, `runtime` can be `duckdb`. The payload is an object with
-one nonempty string field `sql` containing a query. Use unpartitioned assets,
-a local artifact store, Parquet output and direct Parquet inputs. Each input
-parameter names a temporary view. Perform sorting in SQL. Sink declarations,
-batching and collection are unsupported. A separate DuckDB CLI process runs
-each uncached query under the caller’s account. Treat the document as trusted
-code. The dynamic submission endpoint continues to reject DuckDB nodes.
+one nonempty string field `sql` containing a query.
+
+Use one trusted query per asset. Each Parquet input becomes a temporary view.
+Partitioned steps read their key with `getvariable('barca_area')` for a dimension
+named `area`. Use `mode: "collect"` to read all selected input partitions together.
+`sort_by` orders the output. File sinks support Parquet, including a separate
+file per key. Batches and dataset sinks are unsupported. Remote artifact storage
+and redirected publication can require Python helpers.
+
+Local SQL runs with your account’s access to files and services. For submission,
+list a trusted query file such as `approved.sql` in `[server] operations` and use
+`"content":{"source_file":"approved.sql"}`. The server rejects inline SQL and
+reads the query from its own deployment. Submitted nodes cannot declare sinks.
 
 ## Deliveries example
 

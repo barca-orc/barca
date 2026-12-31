@@ -251,7 +251,7 @@ def test_debugging_failed_runs_from_a_server(team):
     laptop, serve, url = team
     runs = {}
     # The laptop computes `load` against the server's ledger and posts it (a client run).
-    out = barca(laptop, "get", "load", "--json")
+    out = barca(laptop, "get", "load", "--ledger", "--json")
     assert out.returncode == 0, out.stderr
     [posted] = history(laptop)["runs"]
     assert posted["triggered_by"] == "client"
@@ -282,7 +282,7 @@ def test_debugging_failed_runs_from_a_server(team):
 
     # A failed run on the laptop is not posted: the server does not have it, and the error
     # names the command that reads it here.
-    out = barca(laptop, "get", "clean", "--json")
+    out = barca(laptop, "get", "clean", "--ledger", "--json")
     assert out.returncode == 1, out.stderr
     here = run_id_of(out)
     assert here not in {r["run_id"] for r in history(laptop)["runs"]}

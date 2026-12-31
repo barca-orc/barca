@@ -45,27 +45,28 @@ from pathlib import Path
 from barca import asset, collect, partitions
 
 
-@asset(partitions={{"k": partitions([f"{{i:06d}}" for i in range({keys})])}}, batch=5000)
+@asset(cutoff=False, partitions={{"k": partitions([f"{{i:06d}}" for i in range({keys})])}}, batch=5000)
 def wide(k: list) -> dict:
     return {{key: int(key) for key in k}}
 
 
-@asset(inputs={{"values": collect(wide)}})
+@asset(cutoff=False, inputs={{"values": collect(wide)}})
 def total(values: list) -> int:
     return len(values)
 
 
-@asset()
+@asset(cutoff=False)
 def slow() -> int:
-    Path("slow.started").write_text("")
-    deadline = time.time() + 120
-    while not Path("release").exists() and time.time() < deadline:
-        time.sleep(0.05)
     return 7
 
 
 @asset(inputs={{"slow": slow, "total": total}})
 def held(slow: int, total: int) -> int:
+    # Stop the server only after the last cache lookup.
+    Path("slow.started").write_text("")
+    deadline = time.time() + 120
+    while not Path("release").exists() and time.time() < deadline:
+        time.sleep(0.05)
     return slow + total
 
 
@@ -443,7 +444,8 @@ def test_a_413_names_the_size_and_leaves_the_run_for_the_next_command(proxied):
     # The same answer to a lookup ends the command before it runs anything (exit 3): a run
     # decided without the ledger would stop agreeing with everyone else's.
     proxy.max_body, proxy.limited = 100_000, "/ledger/lookup"
-    (team.a / "pipeline.py").write_text(pipeline(6000).replace("int(key)", "int(key) + 1"))
+    for root in (team.a, team.server_root):
+        (root / "pipeline.py").write_text(pipeline(6000).replace("int(key)", "int(key) + 1"))
     out = barca(team.a, "get", "total", "--json", timeout=600)
     assert out.returncode == 3, out.stderr
     error = json.loads(out.stderr.strip().splitlines()[-1])

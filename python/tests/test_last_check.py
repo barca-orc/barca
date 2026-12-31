@@ -27,7 +27,7 @@ def clock() -> float:
     return time.time()
 
 
-@asset(inputs={"now": clock})
+@asset(cutoff=False, inputs={"now": clock})
 def baseline(now: float) -> dict:
     return {"day": 1}
 

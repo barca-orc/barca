@@ -1033,6 +1033,15 @@ queue entries, and each node's `running` badge. Cancel is reachable on these sur
 notice after starting a run, with the same confirmation dialog. While health or ownership is
 unknown, Cancel stays visible but disabled and explains what is being checked.
 
+## Ledger graph checks
+
+A client using `--ledger` compares its graph digest with the server before
+execution. An empty `POST /ledger/lookup` with `{"hashes":[]}` returns the
+current `graph_digest`. Upgrade clients and the server together. A client refuses to run if the server
+does not confirm the digest. Refresh requests and posted runs must carry their
+original digest. A missing or stale digest on write returns HTTP 409. Sync
+the sources and recompute, or use `--local` for independent work.
+
 ## Trusted operator deployments
 
 Use `python -m barca.deploy` for a single POSIX host with a private store per
@@ -1066,6 +1075,11 @@ python -m barca.deploy patch /srv/store patch.json --reason "incident 123"
 python -m barca.deploy current /srv/store
 python -m barca.deploy serve /srv/store --port 8274
 ```
+
+To automate the stop and start, add `--restart` to `patch` or `release` while
+the managed launcher is running. The launcher drains its child and starts the
+active generation when the operator releases the lock. Expect downtime during
+verification and startup. On rejection the previous generation remains active.
 
 Activation serializes version allocation, checks the complete parent receipt,
 replays submitted results with sinks disabled and rejects changed inputs or
@@ -1140,8 +1154,10 @@ barca.get("species", server="https://barca.example.com")
   shared: a document cannot use another's, or the name of a project node.
 - A document is accepted or refused as a whole (400, naming the node). Nothing changes on a
   refusal.
-- A document carries no code. It can call only the public (no leading `_`) top-level functions
-  of the files in `operations`, in the `python` runtime, with no sinks.
+- A document can call public top-level Python functions (no leading `_`) from listed files.
+  It can also name a listed `.sql` file with `runtime: "duckdb"` and
+  `"content":{"source_file":"approved.sql"}`. The server supplies the code in both cases.
+  Submissions cannot declare sinks.
 - Anyone who can submit can call any of them with arguments of their choosing: static partition
   keys are passed to the function as written in the document, and any node's output can be wired
   into any parameter. List only files written for that, and require a token.

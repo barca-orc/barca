@@ -26,10 +26,10 @@ def model(value):
 def gate():
     mark("gate")
 
-@task(inputs={"value": model, "gate": gate})
-def publish(value, gate):
+@task(inputs={"value": model, "_gate": gate})
+def publish(value, _gate):
     mark("publish")
-    print(value, gate)
+    print(value, _gate)
 """
 
 

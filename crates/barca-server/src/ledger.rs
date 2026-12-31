@@ -46,6 +46,16 @@ pub async fn lookup(State(reads): State<Reads>, body: Body) -> Response {
     }
 }
 
+async fn check_graph(reads: &Reads, expected: &str) -> Result<(), ApiError> {
+    let current = reads.sources.current_dag().await?.ledger_digest();
+    if expected != current {
+        return Err(ApiError::Conflict(format!(
+            "ledger graph mismatch (current {current}). Sync the deployed sources and recompute. Use --local for independent work."
+        )));
+    }
+    Ok(())
+}
+
 async fn lookup_inner(reads: Reads, body: &[u8]) -> Result<Response, ApiError> {
     let request: LookupRequest = serde_json::from_slice(body).map_err(|e| {
         ApiError::BadRequest(format!(
@@ -53,6 +63,18 @@ async fn lookup_inner(reads: Reads, body: &[u8]) -> Result<Response, ApiError> {
              {{\"hashes\": [{{\"node_id\": \"pipeline.py:report\", \"run_hash\": \"…\"}}]}}."
         ))
     })?;
+    if !request.graph_digest.is_empty() {
+        crate::guards::require_unmanaged()?;
+        check_graph(&reads, &request.graph_digest).await?;
+    }
+    if request.hashes.is_empty() && request.nodes.is_empty() {
+        let digest = if request.graph_digest.is_empty() {
+            reads.sources.current_dag().await?.ledger_digest()
+        } else {
+            request.graph_digest
+        };
+        return Ok(Json(serde_json::json!({"results":[],"graph_digest":digest})).into_response());
+    }
     let response = if reads.config.read_only {
         // A read-only server never opens the database itself.
         let snapshot = reads.snapshot_db().await?;
@@ -106,12 +128,19 @@ async fn post_inner(reads: Reads, lifecycle: Lifecycle, body: &[u8]) -> Result<R
              [...]}} as `barca get` does after a run against this server."
         ))
     })?;
+    check_graph(&reads, &post.run.graph_digest).await?;
     let cfg = &reads.config.resolved;
     let store = HelperStat {
         python: &reads.config.python,
         cfg,
     };
-    match ledger::accept(cfg, &store, &post).await {
+    let recheck = async {
+        if reads.sources.current_dag().await?.ledger_digest() != post.run.graph_digest {
+            return Err(Rejection::Conflict("ledger graph mismatch during verification. Sync the deployed sources and recompute.".into()));
+        }
+        Ok(())
+    };
+    match ledger::accept_checked(cfg, &store, &post, recheck).await {
         Ok(accepted) => Ok((StatusCode::CREATED, Json(accepted)).into_response()),
         Err(Rejection::Conflict(message)) => Err(ApiError::Conflict(message)),
         Err(Rejection::PartsMissing(message)) => Err(ApiError::ConflictBecause {
@@ -148,6 +177,7 @@ pub async fn refresh(
         }
         let request: ledger::RefreshRequest = serde_json::from_slice(&body)
             .map_err(|e| ApiError::BadRequest(format!("invalid ledger refresh: {e}")))?;
+        check_graph(&reads, &request.graph_digest).await?;
         let accepted = ledger::invalidate_refresh(&reads.config.resolved, &request).await?;
         Ok::<_, ApiError>(Json(accepted).into_response())
     }

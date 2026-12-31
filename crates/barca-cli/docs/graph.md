@@ -75,6 +75,14 @@ For example, add `"sinks":[{"asset":"summary","destination":{"path":"out.json"}}
 to the document for an asset named `summary`. Changing the destination leaves
 the computation cache intact. Submitted documents cannot introduce sinks.
 
+## Selecting a publication
+
+Run `barca graph pipeline.json sink=report.parquet` to publish just that
+destination. Use the exact declared path as the sole target. Barca resolves
+the producer, computes any stale inputs and publishes from cache when possible.
+Other destinations on the producer and its inputs stay untouched. The usual
+publication settings still apply.
+
 ## Local DuckDB assets
 
 With the DuckDB CLI on PATH, a local document can compute tables without starting a
@@ -96,10 +104,17 @@ and run `barca graph tables.json doubled`.
 }
 ```
 
-Use trusted documents only. Local SQL runs with your account’s access to files
-and services. The server refuses SQL submissions. Use one query per asset, direct
-Parquet inputs, unpartitioned Parquet output and a local artifact store. Put sorting
-in the query. DuckDB nodes do not support sink declarations.
+Use one trusted query per asset. Each Parquet input becomes a temporary view.
+Partitioned steps read their key with `getvariable('barca_area')` for a dimension
+named `area`. Use `mode: "collect"` to read all selected input partitions together.
+`sort_by` orders the output. File sinks support Parquet, including a separate
+file per key. Batches and dataset sinks are unsupported. Remote artifact storage
+and redirected publication can require Python helpers.
+
+Local SQL runs with your account’s access to files and services. For submission,
+list a trusted query file such as `approved.sql` in `[server] operations` and use
+`"content":{"source_file":"approved.sql"}`. The server rejects inline SQL and
+reads the query from its own deployment. Submitted nodes cannot declare sinks.
 
 ## Results and errors
 

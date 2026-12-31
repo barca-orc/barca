@@ -33,13 +33,13 @@ def _called(name, key):
         f.write(f"{{name}}[{{key}}]\\n")
 
 
-@asset(partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=False, partitions={{"k": partitions(KEYS)}})
 def base(k: str) -> int:
     _called("base", f"k={{k}}")
     return len(k)
 
 
-@asset(
+@asset(cutoff=False,
     inputs={{"b": base}},
     partitions={{"k": partitions(KEYS), "day": partitions(["d1", "d2"])}},
 )
@@ -61,25 +61,25 @@ def _called(name, key):
         f.write(f"{{name}}[{{key}}]\\n")
 
 
-@asset(partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=False, partitions={{"k": partitions(KEYS)}})
 def base(k: str) -> int:
     _called("base", f"k={{k}}")
     return int(k[1:])
 
 
-@asset(inputs={{"b": base}}, partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=False, inputs={{"b": base}}, partitions={{"k": partitions(KEYS)}})
 def mid(k: str, b: int) -> int:
     _called("mid", f"k={{k}}")
     return b + 1000
 
 
-@asset(inputs={{"values": collect(base)}})
+@asset(cutoff=False, inputs={{"values": collect(base)}})
 def total(values: list) -> int:
     _called("total", len(values))
     return sum(values)
 
 
-@asset(inputs={{"m": mid, "t": total}}, partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=False, inputs={{"m": mid, "t": total}}, partitions={{"k": partitions(KEYS)}})
 def join(k: str, m: int, t: int) -> str:
     _called("join", f"k={{k}}")
     return f"{{k}} {{m}} {{t}}"

@@ -347,7 +347,9 @@ def test_late_proof_cannot_revive_inspection_after_interrupted_refresh(tmp_path)
         db.commit()
     nodes, trace = status(tmp_path)
     assert "dry run: phase" in trace, trace
-    assert nodes["report"]["partitions"]["cached"] < 7, nodes["report"]
+    assert nodes["cleaned"]["partitions"]["cached"] < 7, nodes["cleaned"]
+    assert nodes["report"]["cache"]["state"] == "unknown"
+    assert nodes["report"]["cache"]["reason"] == "cutoff_pending"
     get(tmp_path)
     nodes, _ = status(tmp_path)
     assert nodes["report"]["partitions"]["cached"] == 7

@@ -9,16 +9,20 @@ pub const RUNTIME: &str = "duckdb";
 pub struct Pool {
     events: Events,
     root: PathBuf,
+    staging: PathBuf,
+    upload: Option<PathBuf>,
     next: usize,
     ready: Vec<WorkerId>,
     tasks: HashMap<usize, JoinHandle<()>>,
 }
 
 impl Pool {
-    pub fn new(events: Events, root: PathBuf) -> Self {
+    pub fn new(events: Events, root: PathBuf, staging: PathBuf, upload: Option<PathBuf>) -> Self {
         Self {
             events,
             root,
+            staging,
+            upload,
             next: 0,
             ready: vec![],
             tasks: HashMap::new(),
@@ -30,29 +34,75 @@ fn literal(path: &str) -> String {
     format!("'{}'", path.replace('\'', "''"))
 }
 
+/// Match the partition suffix used by the Python publisher.
+pub fn destination(path: &str, step: &str) -> String {
+    let Some(start) = step.find('[') else {
+        return path.into();
+    };
+    let part = barca_model::safe_node_id(&step[start..]);
+    let suffix = std::path::Path::new(path)
+        .extension()
+        .map_or(0, |s| s.len() + 1);
+    let (stem, ext) = path.split_at(path.len() - suffix);
+    format!("{stem}{part}{ext}")
+}
+
 struct Query {
     sql: String,
     path: PathBuf,
     timeout: u32,
+    sinks: Vec<barca_model::SinkDecl>,
+    step: String,
+    staging: PathBuf,
+    upload: Option<PathBuf>,
 }
 
 impl Query {
-    fn prepare(root: &std::path::Path, work: Work<'_>) -> Result<Self, String> {
+    fn prepare(pool: &Pool, work: Work<'_>) -> Result<Self, String> {
         let mut sql = String::new();
+        // Use SQL variables so keys are always values, never SQL fragments.
+        for (dim, value) in work.step.partition.iter() {
+            sql.push_str(&format!(
+                "SET VARIABLE \"barca_{}\" = {};\n",
+                dim.replace('"', "\"\""),
+                literal(value)
+            ));
+        }
         for (name, input) in work.inputs {
-            let Input::Artifact(path) = input else {
-                return Err("DuckDB needs ordinary Parquet inputs".into());
+            let paths = match input {
+                Input::Artifact(path) => literal(path),
+                Input::Collected(parts) if !parts.is_empty() => format!(
+                    "[{}]",
+                    parts
+                        .iter()
+                        .map(|p| literal(&p.path))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                Input::Collected(_) => {
+                    return Err("an empty Parquet collection has no schema".into());
+                }
+                Input::Keyed { .. } => return Err("DuckDB needs Parquet inputs".into()),
             };
             let view = name.replace('"', "\"\"");
-            sql.push_str(&format!("CREATE TEMP VIEW \"{view}\" AS SELECT * FROM read_parquet({}, hive_partitioning=false);\n", literal(path)));
+            sql.push_str(&format!("CREATE TEMP VIEW \"{view}\" AS SELECT * FROM read_parquet({paths}, hive_partitioning=false);\n"));
         }
         let query = work.invoke.content["sql"]
             .as_str()
             .ok_or("missing DuckDB sql")?;
-        sql.push_str(&format!(
-            "COPY (\n{}\n)",
-            query.trim().trim_end_matches(';')
-        ));
+        let query = query.trim().trim_end_matches(';');
+        if let Some(columns) = work.sort_by.filter(|cols| !cols.is_empty()) {
+            let order = columns
+                .iter()
+                .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(",");
+            sql.push_str(&format!(
+                "COPY (SELECT * FROM (\n{query}\n) ORDER BY {order})"
+            ));
+        } else {
+            sql.push_str(&format!("COPY (\n{query}\n)"));
+        }
         let relative = barca_model::artifact_rel_path(
             &work.step.base,
             work.run_hash.ok_or("missing run hash")?,
@@ -60,7 +110,11 @@ impl Query {
         );
         Ok(Self {
             sql,
-            path: root.join(relative),
+            path: pool.root.join(relative),
+            step: work.step.display(),
+            sinks: work.sinks.to_vec(),
+            staging: pool.staging.clone(),
+            upload: pool.upload.clone(),
             timeout: work.timeout_seconds,
         })
     }
@@ -117,10 +171,72 @@ impl Query {
         if size_bytes == 0 {
             return Err("DuckDB produced no Parquet artifact".into());
         }
+        tokio::task::spawn_blocking(move || self.finish(temp, size_bytes, start))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    fn finish(
+        self,
+        temp: tempfile::NamedTempFile,
+        size_bytes: u64,
+        start: Instant,
+    ) -> Result<ArtifactRef, String> {
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        use std::io::Read;
+        let mut file = std::fs::File::open(temp.path()).map_err(|e| e.to_string())?;
+        let mut buf = [0; 65536];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
+        }
+        let content_hash = Some(barca_model::hash::hex(&sha.finalize()));
+        let pin = |dir: &std::path::Path, prefix: &std::ffi::OsStr| -> std::io::Result<String> {
+            std::fs::create_dir_all(dir)?;
+            let file = tempfile::Builder::new().prefix(prefix).tempfile_in(dir)?;
+            std::fs::copy(temp.path(), file.path())?;
+            Ok(file.into_temp_path().keep()?.to_string_lossy().into_owned())
+        };
+        let upload_snapshot = self
+            .upload
+            .as_ref()
+            .map(|p| pin(p.parent().unwrap(), p.file_name().unwrap()))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let mut sinks = Vec::new();
+        for sink in self.sinks {
+            let staged = pin(&self.staging, "duckdb-".as_ref()).map_err(|e| e.to_string())?;
+            let path = destination(&sink.path, &self.step);
+            sinks.push(barca_proc::protocol::SinkOutcome {
+                path,
+                status: "prepared".into(),
+                sink: Some(sink.path),
+                publish: Some(serde_json::json!({"kind":"file","staged":staged})),
+                size_bytes: Some(size_bytes),
+                error: None,
+                files: None,
+                warning: None,
+                seconds: None,
+                redirected_from: sink.declared.map(String::from),
+            });
+        }
         temp.persist(&self.path).map_err(|e| e.to_string())?;
         Ok(ArtifactRef {
-            path: self.path.to_string_lossy().into_owned(),
+            // The transfer layout maps canonical mirror paths to store keys.
+            path: self
+                .path
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned(),
             format: "parquet".into(),
+            content_hash,
+            upload_snapshot,
+            sinks,
             size_bytes,
             elapsed_seconds: Some(start.elapsed().as_secs_f64()),
             ..Default::default()
@@ -148,7 +264,7 @@ impl Runtime for Pool {
         let jobs: Vec<_> = batch
             .work
             .into_iter()
-            .map(|work| (work.step.display(), Query::prepare(&self.root, work)))
+            .map(|work| (work.step.display(), Query::prepare(self, work)))
             .collect();
         let events = self.events.clone();
         self.tasks.insert(

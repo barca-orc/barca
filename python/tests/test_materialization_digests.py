@@ -176,7 +176,7 @@ def test_checkpoint_and_terminal_keep_one_byte_change(tmp_path):
 from pathlib import Path
 import time
 from barca import asset
-@asset()
+@asset(cutoff=False)
 def value(): return Path("external.txt").read_text()
 @asset(inputs={"value": value})
 def later(value):

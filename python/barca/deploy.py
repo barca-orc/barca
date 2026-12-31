@@ -1,4 +1,4 @@
-"""Trusted, offline deployments for a single host. See barca docs server-mode.
+"""Trusted deployments for a single host. See barca docs server-mode.
 
 Only an operator with filesystem access to the deployment store can activate code.
 A bundle is executable code. Review it before applying it, just like a checkout.
@@ -13,10 +13,12 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -221,14 +223,38 @@ def current(store: Path) -> dict:
         return _head(db)
 
 
-def _lock(store: Path):
-    lock = (store / "active.lock").open("a+b")
+def _lock(store: Path, name: str = "active.lock"):
+    lock = (store / name).open("a+b")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close()
         raise ValueError("deployment busy. Drain the active server before promoting") from None
     return lock
+
+
+@contextlib.contextmanager
+def _activation_lock(store: Path, restart: bool):
+    # A request lives only as long as this process holds the lock. No PID
+    # files, signals to unrelated processes, or network control endpoint.
+    if not restart:
+        with _lock(store):
+            yield
+        return
+    with _lock(store, "restart.lock"):
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                active = _lock(store)
+                break
+            except ValueError:
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        "managed server did not finish draining in 120 seconds"
+                    ) from None
+                time.sleep(0.1)
+        with active:
+            yield
 
 
 def _ids(graph: list[dict]) -> dict[str, str]:
@@ -260,7 +286,7 @@ def _verify_results(work: Path, bundle: dict) -> None:
                 )
 
 
-def promote(store: Path, bundle: dict, kind: str, reason: str) -> dict:
+def promote(store: Path, bundle: dict, kind: str, reason: str, *, restart: bool = False) -> dict:
     """Commit the generation and its result provenance under one compare-and-swap."""
     if kind not in {"release", "patch"} or not reason.strip():
         raise ValueError("expected a release or patch with a reason")
@@ -284,7 +310,7 @@ def promote(store: Path, bundle: dict, kind: str, reason: str) -> dict:
             raise ValueError("bad snapshot digest or size")
         if kind == "patch" and not head["number"]:
             raise ValueError("deploy a repository release first")
-        with _lock(store):
+        with _activation_lock(store, restart):
             work = Path(tempfile.mkdtemp(prefix="generation-", dir=store))
             try:
                 _write(work, manifest["files"])
@@ -366,8 +392,8 @@ def pull(store: Path, dest: Path) -> dict:
     return head
 
 
-def serve(store: Path, args: list[str]) -> None:
-    with _lock(store) as lock, _database(store) as db:
+def _launch(store: Path, args: list[str], fd: int) -> subprocess.Popen:
+    with _database(store) as db:
         head = _head(db)
         if not head["number"]:
             raise ValueError("no active deployment")
@@ -380,13 +406,50 @@ def serve(store: Path, args: list[str]) -> None:
         if _sources(work) != manifest["files"] or (work / "barca.toml").read_bytes():
             raise ValueError("deployment files differ from the activated snapshot")
         binary = _find_binary()
-        os.chdir(work)
-        os.set_inheritable(lock.fileno(), True)
-        os.execve(
-            binary,
+        return subprocess.Popen(
             [binary, "serve", *args],
-            dict(_environment(), BARCA_DEPLOYMENT=str(head["number"])),
+            cwd=work,
+            pass_fds=(fd,),
+            env=dict(_environment(), BARCA_DEPLOYMENT=str(head["number"])),
         )
+
+
+def _restart_requested(store: Path) -> bool:
+    try:
+        with _lock(store, "restart.lock"):
+            return False
+    except ValueError:
+        return True
+
+
+def serve(store: Path, args: list[str]) -> None:
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with _lock(store, "supervisor.lock"):
+        while not stopping:
+            if _restart_requested(store):
+                time.sleep(0.1)
+                continue
+            with _lock(store) as active:
+                child = _launch(store, args, active.fileno())
+                try:
+                    while not stopping and not _restart_requested(store):
+                        status = child.poll()
+                        if status is not None:
+                            raise SystemExit(status)
+                        time.sleep(0.1)
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                    status = child.wait()
+                    if status != 0 and not stopping:
+                        raise SystemExit(status)
 
 
 def main() -> None:
@@ -400,6 +463,9 @@ def main() -> None:
             cmd.add_argument("directory", type=Path)
         if name in {"release", "patch"}:
             cmd.add_argument("--reason", required=True)
+            cmd.add_argument(
+                "--restart", action="store_true", help="drain and restart a managed server"
+            )
         if name == "build":
             cmd.add_argument("--parent", required=True)
             cmd.add_argument("--target", action="append", default=[])
@@ -425,9 +491,15 @@ def main() -> None:
         elif a.action == "release":
             if a.store.resolve().is_relative_to(a.directory.resolve()):
                 raise ValueError("keep the deployment store outside the source directory")
-            result = promote(a.store, build(a.directory, current(a.store), []), "release", a.reason)
+            result = promote(
+                a.store,
+                build(a.directory, current(a.store), []),
+                "release",
+                a.reason,
+                restart=a.restart,
+            )
         elif a.action == "patch":
-            result = promote(a.store, _read(a.bundle), "patch", a.reason)
+            result = promote(a.store, _read(a.bundle), "patch", a.reason, restart=a.restart)
         elif a.action == "pull":
             result = pull(a.store, a.directory)
         elif a.action == "serve":

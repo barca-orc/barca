@@ -1426,6 +1426,33 @@ async fn send_json(
     app: &axum::Router,
     method: &str,
     uri: &str,
+    mut body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    if matches!(uri, "/ledger/runs" | "/ledger/refresh") {
+        let (_, head) = send_raw_json(
+            app,
+            "POST",
+            "/ledger/lookup",
+            serde_json::json!({"hashes":[]}),
+        )
+        .await;
+        let row = if uri == "/ledger/runs" {
+            &mut body["run"]
+        } else {
+            &mut body
+        };
+        if let Some(row) = row.as_object_mut() {
+            row.entry("graph_digest")
+                .or_insert_with(|| head["graph_digest"].clone());
+        }
+    }
+    send_raw_json(app, method, uri, body).await
+}
+
+async fn send_raw_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
     let resp = app
@@ -2124,6 +2151,24 @@ async fn lookup_one(app: &axum::Router, node: &str, run_hash: &str) -> serde_jso
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"].as_array().unwrap().len(), 1, "{body}");
     body["results"][0].clone()
+}
+
+#[tokio::test]
+async fn ledger_rejects_missing_or_stale_graph_before_verifying_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(ledger_config(dir.path()));
+    for digest in [None, Some("obsolete")] {
+        let mut post = ledger_post("old", "pipeline.py:first", "hash", "missing.json", b"1");
+        if let Some(digest) = digest {
+            post["run"]["graph_digest"] = digest.into();
+        }
+        let (status, error) = send_raw_json(&app, "POST", "/ledger/runs", post).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert!(
+            error.to_string().contains("ledger graph mismatch"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

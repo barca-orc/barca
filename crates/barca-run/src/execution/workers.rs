@@ -266,6 +266,8 @@ pub(super) async fn start_workers(
             Ok(barca_engine::runtime::duckdb::Pool::new(
                 events,
                 cfg.local_artifact_dir.clone().into(),
+                started.sink_staging.clone(),
+                started.upload_snapshots.as_ref().map(|s| s.prefix.clone()),
             ))
         })
         .map_err(BarcaError::Other)?;

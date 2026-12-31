@@ -16,8 +16,9 @@ owned by [graph documents](../interfaces/graph-document.md); the routes by the
 A server has one active graph: the nodes of its project files plus the nodes of one document per
 submitted `graph_id`. A server may start with no project nodes at all.
 
-An operation is a public (no leading `_`) function defined at the top level of a file listed in
-`[server] operations` in `barca.toml`. A submitted node names one; documents carry no code.
+An operation is a public top-level Python function (no leading `_`) or a DuckDB query.
+List the deployed source files in `[server] operations` in `barca.toml`. A submitted node
+names the operation. The server supplies the code.
 
 A revision is the SHA-256 of the submitted bytes. `.barca/dynamic/<revision>` holds each accepted
 document and `.barca/dynamic/active-<env>.json` says which revision of each `graph_id` is in force
@@ -32,8 +33,10 @@ and checked as a whole before anything changes. It is refused with 400, naming t
 - a node id equals the id or the short name of a project node, or an id another document owns;
 - it removes a node that something outside it reads;
 - the project lists no operations;
-- a node calls a function that is not an operation, names a runtime other than `python`,
-  or declares sinks.
+- a node declares sinks or requests anything other than a listed Python function
+  or a listed DuckDB query file. For `runtime: "duckdb"` the content must contain
+  only `source_file` naming a deployed `.sql` operation. The deployed query text
+  participates in cache identity. Inline queries are rejected.
 
 An accepted document replaces its own `graph_id`'s previous revision, and is on disk before the
 response: 201 when these bytes are new, 200 when they were submitted before. A document with an

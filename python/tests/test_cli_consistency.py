@@ -20,7 +20,7 @@ PIPELINE = """
 from barca import Manual, Schedule, asset, collect, partitions, sensor, task
 
 
-@asset()
+@asset(cutoff=False)
 def src() -> dict:
     return {"n": 1}
 

@@ -390,17 +390,17 @@ def done(name):
     with open("order", "a") as f:
         f.write(name + "\\n")
 
-@asset(weight=WEIGHT_S)
+@asset(cutoff=False, weight=WEIGHT_S)
 def s1() -> int:
     hold("s1")
     return 1
 
-@asset(inputs={"s1": s1})
+@asset(cutoff=False, inputs={"s1": s1})
 def s2(s1: int) -> int:
     done("s2")
     return s1 + 1
 
-@asset(inputs={"s2": s2})
+@asset(cutoff=False, inputs={"s2": s2})
 def s3(s2: int) -> int:
     done("s3")
     return s2 + 1
@@ -414,17 +414,17 @@ def s4(s3: int) -> int:
 def tick(s4: int) -> None:
     assert s4 == 4
 
-@asset(weight=WEIGHT_R)
+@asset(cutoff=False, weight=WEIGHT_R)
 def r1() -> int:
     done("r1")
     return 1
 
-@asset(weight=WEIGHT_R, inputs={"r1": r1})
+@asset(cutoff=False, weight=WEIGHT_R, inputs={"r1": r1})
 def r2(r1: int) -> int:
     done("r2")
     return r1 + 1
 
-@asset(weight=WEIGHT_R, inputs={"r2": r2})
+@asset(cutoff=False, weight=WEIGHT_R, inputs={"r2": r2})
 def r3(r2: int) -> int:
     done("r3")
     return r2 + 1
