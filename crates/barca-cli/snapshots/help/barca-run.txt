@@ -6,6 +6,8 @@ Arguments:
   <ARGS>...  Target(s), then optional files/directories; omit files to discover the project
 
 Options:
+      --ledger
+          Compute here using the configured server's shared ledger (experimental)
       --refresh <REFRESH>
           Recompute assets or selected keys and their dependents: --refresh a,b
       --no-cascade

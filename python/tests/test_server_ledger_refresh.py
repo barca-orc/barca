@@ -194,7 +194,17 @@ def test_a_refresh_post_that_arrives_after_another_machines_never_leaves_a_wrong
         # `a` refreshes; its post waits at the proxy.
         proxy.gate.clear()
         refresh = subprocess.Popen(
-            [_find_binary(), "get", "noisy", "--refresh", "noisy", "-o", "value", "--json"],
+            [
+                _find_binary(),
+                "get",
+                "--ledger",
+                "noisy",
+                "--refresh",
+                "noisy",
+                "-o",
+                "value",
+                "--json",
+            ],
             cwd=team.a,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

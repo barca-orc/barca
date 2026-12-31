@@ -112,6 +112,16 @@ to the definition fingerprint. Node IDs still address the existing DAG and
 its storage. Revision pinning, graph ID scoping, and submission ownership
 remain open interface decisions.
 
+## Local DuckDB runtime
+
+For local execution, `runtime` can be `duckdb`. The payload is an object with
+one nonempty string field `sql` containing a query. Use unpartitioned assets,
+a local artifact store, Parquet output and direct Parquet inputs. Each input
+parameter names a temporary view. Perform sorting in SQL. Sink declarations,
+batching and collection are unsupported. A separate DuckDB CLI process runs
+each uncached query under the caller’s account. Treat the document as trusted
+code. The dynamic submission endpoint continues to reject DuckDB nodes.
+
 ## Deliveries example
 
 The [five-node JSON fixture](../../crates/barca-model/src/graph_document/fixture.json)

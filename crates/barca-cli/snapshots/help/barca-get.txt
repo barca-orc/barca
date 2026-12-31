@@ -6,6 +6,8 @@ Arguments:
   [ARGS]...  Target(s), then optional files/directories; omit files to discover the project
 
 Options:
+      --ledger
+          Compute here using the configured server's shared ledger (experimental)
       --cached-only[=<CACHED_ONLY>]
           Read completed results without execution; local excludes every store call [possible values: store, local]
   -o, --output <OUTPUT>

@@ -41,7 +41,7 @@ pub enum DagError {
 
     #[error(
         "task '{task}' cannot be an input to {downstream_kind} '{downstream}' \
-         (tasks are never cached, so this would poison caching)"
+         (use an asset for data or an underscore input to order two tasks)"
     )]
     TaskAsInput {
         task: String,

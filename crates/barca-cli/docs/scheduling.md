@@ -4,9 +4,7 @@ Freshness says when each node is brought up to date, and `barca serve` is the pr
 acts on it: cron schedules, an HTTP API and the web UI, running the deployed code on one machine.
 From another machine, `barca get daily_report --server <url>` (and
 `run`, `status`, `list`, `history`, `stats`) runs a command there and prints it here as a local
-run would (`barca docs server-mode`); the HTTP API (`POST /runs`) is underneath. Without
-`--server`, `barca get` and `barca.get()` run locally, and with a server configured they read
-and post to its ledger (`--local` leaves it untouched).
+run would (`barca docs server-mode`); the HTTP API (`POST /runs`) is underneath. A configured server runs `barca get` and `barca.get()` by default. Use `--ledger` for shared local computation and `--local` for independent execution.
 Deployment instructions: https://barca.sh/deploying/.
 
 Freshness says when each node is updated. Under `barca serve` (RFC-0008):
@@ -646,8 +644,7 @@ barca serve pipeline.py                  # local ledger; artifact uploads and ba
 ```
 
 Other machines share the server's results by pointing `[server] url` (or `BARCA_SERVER`) at
-it: their local runs read cache hits from the server's ledger and post what they compute, and
-`--server` runs a command on the server instead (`barca docs server-mode`).
+it. With `--ledger` local runs read cache hits from the server and post their results. By default `get` and `run` execute on that server (`barca docs server-mode`).
 
 ## Operating the server
 

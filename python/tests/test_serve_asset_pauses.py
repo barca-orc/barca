@@ -229,3 +229,62 @@ def test_a_schedule_resumed_after_a_pause_brings_what_is_below_it_up_to_date(tmp
         serve.wait("the value held back", lambda: _delivered(tmp_path) == ["a", "b"])
         rows = serve.settle(2)
         assert rows.get("middle") == 2 and rows.get("below") == 2, rows
+
+
+def test_whole_graph_pause_holds_existing_results_across_deploys(tmp_path):
+    import json
+
+    source = tmp_path / "pipeline.py"
+    source.write_text(PIPELINE)
+    (tmp_path / "barca.toml").write_text("")
+    with served.Serve(tmp_path, "--no-schedule") as server:
+        assert _cli(tmp_path, "get", "source", "--server", server.url).returncode == 0
+        assert _cli(tmp_path, "pause", "*", "--server", server.url).returncode == 0
+    source.write_text(PIPELINE.replace('"n": 1', '"n": 2'))
+    with served.Serve(tmp_path, "--no-schedule") as server:
+
+        def read():
+            result = _cli(
+                tmp_path, "get", "source", "--refresh-all", "-o", "value", "--server", server.url
+            )
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        assert read() == {"n": 1}
+        assert _cli(tmp_path, "resume", "*", "--server", server.url).returncode == 0
+        assert read() == {"n": 2}
+
+
+def test_sink_hold_suppresses_one_destination_and_resume_catches_up(tmp_path):
+    import json
+
+    source = tmp_path / "pipeline.py"
+    source.write_text("""
+from barca import asset,sink
+@asset()
+@sink("held.json")
+@sink("live.json")
+def report():
+    return {"n":1}
+""")
+    (tmp_path / "barca.toml").write_text("")
+
+    def value(name):
+        return json.loads((tmp_path / name).read_text())["n"]
+
+    with served.Serve(tmp_path, "--no-schedule") as server:
+        assert _cli(tmp_path, "get", "report", "--server", server.url).returncode == 0
+        for flags in ([], ["--dry-run"]):
+            invalid = _cli(tmp_path, "pause", "sink=missing.json", *flags, "--server", server.url)
+            assert invalid.returncode == 2 and "no sink declares" in invalid.stderr
+        result = _cli(tmp_path, "pause", "sink=held.json", "--server", server.url)
+        assert result.returncode == 0, result.stderr
+    source.write_text(source.read_text().replace('"n":1', '"n":2'))
+    with served.Serve(tmp_path, "--no-schedule") as server:
+        for _ in range(2):
+            result = _cli(tmp_path, "get", "report", "--server", server.url)
+            assert result.returncode == 0, result.stderr
+            assert value("held.json") == 1 and value("live.json") == 2
+        assert _cli(tmp_path, "resume", "sink=held.json", "--server", server.url).returncode == 0
+        assert _cli(tmp_path, "get", "report", "--server", server.url).returncode == 0
+        assert value("held.json") == 2

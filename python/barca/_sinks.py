@@ -34,6 +34,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -592,6 +593,53 @@ def _same_layout(marker: dict, asset: str, layout: dict) -> bool:
     return marker.get("asset") == asset and all(marker.get(k) == v for k, v in layout.items())
 
 
+def _same_bytes(source: Path, dest: str | Path) -> bool:
+    """Compare the encoded sink bytes, including after a change in the run hash.
+
+    A write-only destination cannot prove equality. Preserve publication there.
+    """
+    try:
+        local = _storage.local_path_of(dest)
+        if local is not None:
+            if (
+                local.is_symlink()
+                or not local.is_file()
+                or local.stat().st_size != source.stat().st_size
+            ):
+                return False
+            reader = local.open("rb")
+        else:
+            reader = _storage.get_fs(str(dest)).open(str(dest), "rb")
+        with reader as previous, source.open("rb") as current:
+            while True:
+                block = current.read(_storage.MIB)
+                if previous.read(len(block) or 1) != block:
+                    return False
+                if not block:
+                    return True
+    except (OSError, NotImplementedError):
+        return False
+
+
+def _publish_file(source: str | Path, dest: str | Path) -> int:
+    if _same_bytes(Path(source), dest):
+        return Path(source).stat().st_size
+    return copy_file(source, dest)
+
+
+def _same_tree(stage: Path, dest: Path) -> bool:
+    if not dest.is_dir() or dest.is_symlink():
+        return False
+    files = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
+    existing = set()
+    for path in dest.rglob("*"):
+        if path.is_symlink():
+            return False
+        if path.is_file():
+            existing.add(path.relative_to(dest))
+    return files == existing and all(_same_bytes(stage / name, dest / name) for name in files)
+
+
 class _LocalTarget:
     def __init__(self, prefix: str):
         local = _storage.local_path_of(prefix)
@@ -693,6 +741,8 @@ class _LocalTarget:
             dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
             os.rename(stage, dest)
+            return
+        if _same_tree(stage, dest):
             return
         if _exchange(stage, dest):
             return  # `stage` now holds the old files; drop_stage removes them
@@ -878,12 +928,18 @@ class _RemoteTarget:
         for path in sorted(p for p in stage.rglob("*") if p.is_file()):
             local.append(str(path))
             remote.append(f"{base}/{path.relative_to(stage).as_posix()}")
-        if local:
+        new = {self._key(r) for r in remote}
+        changed = [
+            (src, dst)
+            for src, dst in zip(local, remote, strict=True)
+            if not _same_bytes(Path(src), dst)
+        ]
+        if changed:
+            local, remote = map(list, zip(*changed, strict=True))
             sizes = [os.path.getsize(p) for p in local]
             blocked = sum(n > _storage.AZURE_SINGLE_PUT_MAX for n in sizes)
             options = _storage.upload_options(self.root, max(sizes), blocked)
             self.fs.put(local, remote, **options)
-        new = {self._key(r) for r in remote}
         old = [o for o in self._objects(base) if self._key(o) not in new]
         old = [o for o in old if self._key(o) != self._key(f"{self.root}/{MARKER}")]
         if old:
@@ -1010,7 +1066,7 @@ def write_sink(
     final = _through_symlink(dest)
     _guard(final)
     if source is not None and fmt == primary_fmt:
-        size = copy_file(source, final)
+        size = _publish_file(source, final)
     else:
         if fmt == "parquet" and resolve_format(result, fmt, warn=False) != "parquet":
             # An artifact may fall back to pickle (barca picks its file name), but a sink's
@@ -1019,7 +1075,10 @@ def write_sink(
                 f"a {type(result).__name__} cannot be written as parquet; return a DataFrame, "
                 "Arrow table or DuckDB relation, or sink it as json or pickle"
             )
-        size = serialize(result, final, fmt)
+        with tempfile.TemporaryDirectory() as directory:
+            encoded = Path(directory) / ("value" + _storage.suffix(str(final)))
+            serialize(result, encoded, fmt)
+            size = _publish_file(encoded, final)
     return _note_redirect(
         {
             "path": str(dest),
@@ -1244,7 +1303,7 @@ def publish_one(item: dict) -> dict:
             try:
                 final = _through_symlink(item["path"])
                 _guard(final)
-                copy_file(item["staged"], final)
+                _publish_file(item["staged"], final)
             finally:
                 Path(item["staged"]).unlink(missing_ok=True)
         answer["status"] = "ok"

@@ -1,7 +1,6 @@
 <h1 align="center">barca</h1>
 
-<p align="center"><strong>Run Python tasks. Cache assets. Recompute only the partitions that changed.<br />
-Start locally; add one server to manage runs across machines.</strong></p>
+<p align="center"><strong>Write a Python function with @asset. Use barca get to compute it and reuse the result.</strong></p>
 
 <p align="center">
   <a href="https://barca.sh">Docs</a> ·
@@ -23,10 +22,12 @@ Start locally; add one server to manage runs across machines.</strong></p>
 > **Status: pre-1.0.** A breaking change to the CLI ships in a minor release with a "Breaking"
 > line in the [changelog](CHANGELOG.md).
 
-Barca runs Python functions and keeps their results and run history together. Use `@asset`
-for a cached result, `@task` for an action that runs every time, and partitions for work
-that should be cached separately by customer, date or another key. Declare dependencies
-with `inputs={"parameter": upstream_function}`.
+Decorate a pure Python function with `@asset()` and ask for it with `barca get`.
+Barca caches the result and rebuilds stale inputs on the way. You can still call the
+function directly in a test. In a notebook, `barca.get("summary")` returns the value.
+
+Use a sensor for data that changes outside Python, a sink for a tracked write, and a task
+for imperative work. Barca does not check your function body for I/O.
 
 | You want to | Start with |
 |---|---|
@@ -187,7 +188,7 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 | `barca get [<ARGS>...]` | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run <ARGS>...` | Run a task and its dependencies; the task runs every time |
 | `barca evaluate [<ARGS>...]` | Return what assets would be for values given in place of other assets (experimental) |
-| `barca graph <SOURCE> <TARGET>...` | Plan or run a local graph document (experimental) |
+| `barca graph <SOURCE> [<TARGET>...]` | Plan, run or submit a graph document (experimental) |
 | `barca plan [<FILES>...]` | Parse source files and emit the execution plan as JSON (experimental) |
 | `barca doctor [<FILES>...]` | Diagnose project prerequisites without running pipeline steps (experimental) |
 | `barca logs [<RUN_ID>]` | Read a run's recorded step output (stdout and stderr), without progress messages |

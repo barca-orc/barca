@@ -64,7 +64,8 @@ command is experimental with it):
 |---|---|
 | `barca history --keys` | new in 0.64.0 (#1387): the lines, their keys and what a run records of its cached keys may change after field use |
 | `barca history --node` | new in 0.64.0 (#1387): as `history --keys` |
-| `barca graph` | local graph document syntax and execution capabilities may evolve |
+| `barca graph` | graph document syntax and execution capabilities may evolve |
+| `barca graph --submit` | submit a document to POST /dynamic without running it |
 | `barca evaluate` | new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
@@ -124,6 +125,8 @@ command is experimental with it):
 | `barca status --overview` | new in 0.44.1 (#1036): a partitioned node's keys in one picture (counts, issues and the grid's rows); the JSON shape, the wording of an issue and the bound on the rows may change after field use |
 | `barca get --batch` | new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use |
 | `barca run --batch` | new in 0.32.0 (RFC-0013): batched partitions; the override's forms may change after field use |
+| `barca get --ledger` | Compute locally against a shared ledger and store |
+| `barca run --ledger` | Compute locally against a shared ledger and store |
 | `barca get --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
 | `barca get --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
 | `barca run --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
@@ -155,7 +158,7 @@ stability; the row adds the keys and routes that go with it.
 | `barca plan` and its JSON | prints the planner's internal phase/stream layout, which changes with scheduling work (`reason` is an object, `{"type": "initial"}` or `{"type": "fan_in", "node_id": ...}`) |
 | `barca serve` and all its flags | the HTTP API and scheduler are young: opt-in project tokens, routes may change. Its run outcomes (`GET /runs/{run_id}`, `run_finished`) and inspection routes (`/list`, `/nodes`, `/history`, `/stats/{name}`, `/assets`) are the CLI's `--json` bodies, built by the same functions, and its errors are this envelope. The older trigger routes (`POST /run`, `/run/{target}`, `/get/{target}`, `DELETE /run/{run_id}`, `GET /status/{run_id}`, `/events/{run_id}`) are deprecated aliases with no scheduled removal; a removal migrates the Python `Client` first and lands as a breaking change in a minor release |
 | `get -o url`, `get --expires`, and `url` / `url_expires_at` in a `_barca_artifact` pointer | new (RFC-0011): signed HTTPS links to results in a cloud store. The URL's form is the cloud's own (SigV4, GCS V4, Azure SAS); `url_expires_at` is RFC 3339 UTC. `get -o url` with no cloud store, or an `--expires` over `7d`, is exit 2; a result missing from the store or credentials that cannot sign is exit 3 |
-| `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `evaluate`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences [Server Mode: a Shared Ledger and --server](/reference/server-mode/) lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server is the ledger of a local `get`/`run` (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `evaluate` does not use it (it runs on this machine unless `--server` is given); `--local` ignores it. How the server is chosen and the client's own messages may change |
+| `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `evaluate`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences [Server Mode: a Shared Ledger and --server](/reference/server-mode/) lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server executes `get`/`run` by default, provides the ledger for explicit `--ledger` runs (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `evaluate` does not use it (it runs on this machine unless `--server` is given); `--local` ignores it. How the server is chosen and the client's own messages may change |
 | The project socket: a `barca serve` running in the project is used by the commands typed there (`.barca/serve.sock`, `POST /gc`, `barca gc --server` / `--local`) | new in 0.46.0 (#1056). With a server running in the project and neither `--local` nor `--server`: `get` and `run` join its queue, `status`, `history`, `stats`, `logs`, `queue`, `pause`, `resume`, `pin`, `unpin` and `cancel` are answered by it, `sql` resolves from it, `gc` is run by it, `evaluate` is sent to it (`POST /evaluate`), and stderr says once `[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)`. `--local` ignores it. No token is asked on the socket. `state restore` and `state reset` refuse while the server is up (exit 3). Which commands are routed, the socket's path, the announcement's wording, the 5-second answer limit and the `POST /gc` body may change after field use ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)) |
 | `barca sql` with a server (`GET /sql/views`, `GET /materializations`) and the `barca` schema (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`) | new in 0.29.3 (the last three in 0.44.1): the columns of barca's tables, the limit of rows read from a server and the wording of the notes may change after field use; the result JSON is `sql`'s |
 | `barca.resolutions` in `barca sql`, and `resolution_notes` in its JSON | new (#1387): the table's columns, how a query names the runs it reads (their ids as strings of the query), the keys of `resolution_notes`, the wording of the notes and of the usage errors, and that the table is read on this machine only may change after field use |
@@ -246,7 +249,7 @@ own row above.
 - `barca state reset`: graduates in 0.40.0. Shipped since 0.28.0; its JSON
   `{database, moved_to, moved, undo}` is unchanged since 0.28.0 and pinned by
   `python/tests/test_state_reset.py`. `POST /state/reset` stays with `serve`.
-- `barca graph`: experimental local JSON graph execution. `--plan` uses the plan schema,
+- `barca graph`: experimental JSON graph execution. `--submit[=URL]` sends the document to `POST /dynamic` and prints the JSON receipt (`graph_id` and `revision` strings, `nodes` count). `--plan` uses the plan schema,
   and execution uses the single- or multi-target run schema. See [barca graph](/reference/cli/graph/).
 - `barca evaluate`: experimental, new (#1434). Partitioned nodes, named evaluations, a token
   scope and binary values are undecided (`specs/behavior/evaluate.md`, "Open questions and
@@ -283,7 +286,7 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca get` | `[<ARGS>...]` | stable | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run` | `<ARGS>...` | stable | Run a task and its dependencies; the task runs every time |
 | `barca evaluate` | `[<ARGS>...]` | experimental: new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use | Return what assets would be for values given in place of other assets (experimental) |
-| `barca graph` | `<SOURCE> <TARGET>...` | experimental: local graph document syntax and execution capabilities may evolve | Plan or run a local graph document (experimental) |
+| `barca graph` | `<SOURCE> [<TARGET>...]` | experimental: graph document syntax and execution capabilities may evolve | Plan, run or submit a graph document (experimental) |
 | `barca plan` | `[<FILES>...]` | experimental: prints the planner's internal phase/stream layout, which changes with scheduling work | Parse source files and emit the execution plan as JSON |
 | `barca doctor` | `[<FILES>...]` | experimental: new prerequisite report; check names and provider-specific data may evolve | Diagnose project prerequisites without running pipeline steps |
 | `barca logs` | `[<RUN_ID>]` | stable | Read a run's recorded step output (stdout and stderr), without progress messages |
@@ -365,6 +368,7 @@ default, and any aliases.
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
+| `--ledger` | - | default `false` | experimental: Compute locally against a shared ledger and store | Compute here using the configured server's shared ledger (experimental) |
 | `--cached-only` | `store\|local` | - | experimental: new in 0.47: completed-result reads and per-key outcome shapes may evolve | Read completed results without execution; local excludes every store call |
 | `<ARGS>...` | - | - | stable | Target(s), then optional files/directories; omit files to discover the project |
 | `-o, --output` | `path\|value\|url\|json\|pretty` | - | stable | Choose the result output mode (see possible values) |
@@ -393,6 +397,7 @@ default, and any aliases.
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
+| `--ledger` | - | default `false` | experimental: Compute locally against a shared ledger and store | Compute here using the configured server's shared ledger (experimental) |
 | `<ARGS>...` | - | required | stable | Target(s), then optional files/directories; omit files to discover the project |
 | `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
 | `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
@@ -420,7 +425,7 @@ default, and any aliases.
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
 | `<ARGS>...` | - | - | experimental (with the command) | Target asset(s), then optional files/directories; omit files to discover the project |
-| `--given` | `NODE=VALUE` | required | experimental (with the command) | Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable |
+| `--given` | `NODE=VALUE` | required | experimental (with the command) | Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable |
 | `--json` | - | default `false` | experimental (with the command) | Accepted for symmetry with the other commands: the output is always JSON |
 | `--pretty` | - | default `false` | experimental (with the command) | Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form) |
 | `--env` | `ENV` | - | experimental (with the command) | Read the other inputs from this environment's results |
@@ -435,7 +440,8 @@ default, and any aliases.
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
 | `<SOURCE>` | - | required | experimental (with the command) | JSON graph file, or - to read stdin |
-| `<TARGET>...` | - | required | experimental (with the command) | Target node IDs or unambiguous names |
+| `<TARGET>...` | - | - | experimental (with the command) | Target node IDs or unambiguous names |
+| `--submit` | `URL` | - | experimental: submit a document to POST /dynamic without running it | Replace a submitted graph on a server (configured or named URL), without running it |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | experimental (with the command) | Select partition keys in the target cones |
 | `--plan` | - | default `false` | experimental (with the command) | Print the execution plan without running or recording anything |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
@@ -610,7 +616,7 @@ default, and any aliases.
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
-| `<TARGET>` | - | - | experimental (with the command) | Node or file.py to pause; omit to list paused nodes and schedules |
+| `<TARGET>` | - | - | experimental (with the command) | Node, file.py, sink=PATH or '*' for the whole graph; omit to list pauses |
 | `--downstream` | - | default `false` | experimental (with the command) | Also pause every node downstream of the target |
 | `--dry-run` | - | default `false` | experimental (with the command) | Pause nothing; print what the pause would cover |
 | `--schedule` | `NODE` | - | experimental (with the command) | Pause the schedule of this scheduled node instead of nodes |
@@ -5207,13 +5213,16 @@ stderr. These keys are experimental (0.29, #436).
 | `weights` | object | always |
 <!-- END GENERATED schema graph_plan -->
 
+A server accepts `sink=PATH` to hold writes to a declared sink and `*` as the target of `pause` and `resume` for a whole-graph pause.
+A paused graph serves existing asset values on `get`. Shell users should quote the wildcard.
+
 ### evaluate (experimental)
 
 `barca evaluate TARGET... --given NODE=VALUE` prints one JSON document on stdout, on this
 machine and from a server, always pretty-printed. `values` and `targets` are keyed by target as
 typed, in the order asked. `values` holds only the targets that succeeded; a target's value is
 what `get -o value` prints for it. `steps_executed` does not count a step served from the
-evaluation scratch. A refusal prints nothing on stdout and the `usage` envelope on stderr
+evaluation scratch. Supply every input outside the computed slice, even if already cached or pinned. A refusal prints nothing on stdout and the `usage` envelope on stderr
 (exit 2); the timeout is `infra` (exit 3). See [barca evaluate](/reference/cli/evaluate/).
 
 <!-- BEGIN GENERATED schema evaluate -->

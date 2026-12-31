@@ -8,7 +8,7 @@ Arguments:
 
 Options:
       --given <NODE=VALUE>
-          Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable
+          Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable
 
       --json
           Accepted for symmetry with the other commands: the output is always JSON
@@ -48,7 +48,7 @@ Examples:
   barca evaluate threshold_ok --given threshold=0.75             # an inline JSON value
   barca evaluate scored pipeline.py --given rows=@rows.parquet   # a table in the format the node writes; name files to skip discovery
   barca evaluate scored --given rows=@rows.json                  # or its rows as a JSON list of objects
-  barca evaluate validated --given raw_form=@form.json --env staging   # read the other inputs as that environment recorded them
+  barca evaluate validated --given raw_form=@form.json --env staging   # use that environment’s scratch space
   barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
   barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
   barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)

@@ -455,9 +455,11 @@ impl Prediction {
         !(self.explained.steps.is_empty()
             || self.explained.steps.iter().any(|step| {
                 step.action.as_deref() != Some(crate::step_status::StepStatus::Cached.as_str())
-                    || dag
-                        .get_node(&step.id)
-                        .is_none_or(|node| has_unknown_domain(&node.decl.partitions))
+                    || dag.get_node(&step.id).is_none_or(|node| {
+                        // A hit proves the asset is fresh, not that the destination
+                        // holds it. Admission must run the publication check.
+                        !node.decl.sinks.is_empty() || has_unknown_domain(&node.decl.partitions)
+                    })
             }))
     }
 

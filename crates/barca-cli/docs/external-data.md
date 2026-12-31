@@ -10,25 +10,21 @@ below it cached.
 A blob overwritten at the same path, a table updated in place, a file someone re-exports: the
 asset that reads it has the same code and the same inputs, so its run hash does not change and it
 is served from cache with the old data. Put a `@sensor` in front of it that returns something
-identifying the current version of the data (an etag, a last-modified time, a row count), and
-make the asset read the sensor:
+that contains the data itself. Let the asset transform that observation.
 
 ```python
-import hashlib
 from pathlib import Path
 from barca import asset, sensor
 
 
 @sensor()
-def orders_etag() -> str:
-    # Stands in for a blob's etag. With azure-storage-blob, for example:
-    #   BlobClient.from_blob_url(url, credential).get_blob_properties().etag
-    return hashlib.md5(Path("orders.csv").read_bytes()).hexdigest()
+def orders_csv() -> str:
+    return Path("orders.csv").read_text()
 
 
-@asset(inputs={"etag": orders_etag})
-def bronze(etag: str) -> list:
-    return Path("orders.csv").read_text().splitlines()
+@asset(inputs={"text": orders_csv})
+def bronze(text: str) -> list:
+    return text.splitlines()
 
 
 @asset(inputs={"rows": bronze})
@@ -38,8 +34,8 @@ def silver(rows: list) -> int:
 
 ```bash
 barca get silver pipeline.py     # the sensor runs; bronze and silver run
-barca get silver pipeline.py     # the sensor runs, returns the same etag: bronze and silver cached
-barca get silver pipeline.py     # after orders.csv changes: a new etag, bronze and silver run
+barca get silver pipeline.py     # the sensor runs, returns the same text: bronze and silver cached
+barca get silver pipeline.py     # after orders.csv changes: new text, bronze and silver run
 ```
 
 How it works:
@@ -74,19 +70,19 @@ includes the time it was fetched) makes every asset that reads it re-run every t
 
 ```python
 @sensor()
-def orders_etag() -> dict:
+def orders_csv() -> dict:
     props = get_blob_properties()
     return {"etag": props.etag, "checked_at": time.time()}   # re-runs bronze every time
 ```
 
-Return `props.etag` alone. That is the intended meaning: an asset that reads a sensor depends on
+Return only the observation the asset needs. That is the intended meaning: an asset that reads a sensor depends on
 what the sensor returns.
 
 `--dry-run` and `barca status` execute nothing, so they cannot know what a sensor will return.
 They predict with the sensor's **last recorded output**, and the step's `detail` says so:
-`assumes sensor 'orders_etag' returns the same value as its last run`. If the sensor has no
+`assumes sensor 'orders_csv' returns the same value as its last run`. If the sensor has no
 recorded output (it never ran), its consumers and everything downstream of them are `unknown`
-with `reason: "sensor_output_unknown"`. Running the sensor alone (`barca get orders_etag
+with `reason: "sensor_output_unknown"`. Running the sensor alone (`barca get orders_csv
 pipeline.py`, or a scheduled sensor under `barca serve`) records its output, so the next
 `--dry-run` or `barca status` shows its consumers as stale.
 
@@ -173,7 +169,7 @@ How it works:
 - **With a server** (`barca docs server-mode`) the ledger is asked for a consumer's run hash in
   the phase that decides it, once the cutoff asset ran or was found cached; the ledger rows
   carry the digest, so a laptop and the server compute the same consumer hashes.
-- **Sinks** are written when their step runs. A consumer kept cached by cutoff does not write
+- **Sinks** compare encoded bytes before replacing a readable destination. A consumer kept cached by cutoff does not write
   its sinks again; what they hold was written from the same input bytes.
 - **A nondeterministic asset** (a timestamp, a random sample, rows in no fixed order) writes
   new bytes on every rerun, so `cutoff=True` saves nothing on it, though it is legal. Barca does

@@ -4,6 +4,7 @@ These documents are non-normative. Approved behavior and interface owners live i
 [specs](../../specs/README.md); implementation plans, rationale and discussion state cannot
 change those contracts.
 
+- [Vocabulary audit](vocabulary-audit.md) compares v0.65.0 with the 31 December draft.
 - [Pre-merge specification audit](spec-audit.md): separate unconsidered boundaries, implementation disagreements and spec-quality blockers.
 - [Architecture map and cleanup sequence](architecture-cleanup.md): the October 2026 map and refactor sequence, closed out with what shipped where and what remains (scheduled in DIRECTION.md).
 - [Crate split](crate-split.md): the November 2026 split of `barca-core` into five crates (#905), its decisions, measurements and follow-ups.

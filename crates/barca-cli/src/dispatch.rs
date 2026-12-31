@@ -16,7 +16,7 @@
 //! 3. The project's own server, by its socket: one or two `stat` calls when there is none, and
 //!    not even those for a command its row says never goes there, for `--local`, and inside a
 //!    step (`BARCA_WORKER`).
-//! 4. A configured server, for what the row says: the ledger of a `get` or `run` that runs
+//! 4. A configured server, for what the row says: the ledger of a `get --ledger` or `run --ledger` that runs
 //!    here, the answer of an inspection command, the views of `sql`.
 //! 5. This machine.
 
@@ -60,8 +60,40 @@ pub(crate) fn place(
 
     // 1. `--server`. `doctor` has no flags here (`input::server_flags`): it reads its own
     // once its checks of this machine are set up ([`doctor`]).
+    let use_ledger = matches!(
+        &cli,
+        Cli::Get { ledger: true, .. } | Cli::Run { ledger: true, .. }
+    );
+    let compute = matches!(cli, Cli::Get { .. } | Cli::Run { .. });
+    // A graph changes server state only on an explicit submission, never by discovery.
+    if let Cli::Graph {
+        submit: Some(url), ..
+    } = &cli
+    {
+        let flags = crate::args::ServerFlags {
+            server: Some(url.clone()),
+            local: false,
+        };
+        let server = client::choose(&flags)?.expect("explicit submission selects a server");
+        return Ok(Placed {
+            cli,
+            target: Target::Server(Box::new(server)),
+        });
+    }
     let mut named = None;
     if let Some(flags) = input::server_flags(&cli) {
+        // Resolve before local discovery. A nested get must not queue behind its own worker.
+        if compute
+            && !use_ledger
+            && std::env::var_os("BARCA_WORKER").is_none()
+            && let Some(server) = client::configured(flags)?
+        {
+            server.announce();
+            return Ok(Placed {
+                cli,
+                target: Target::Server(Box::new(server)),
+            });
+        }
         match client::choose(flags)? {
             // `barca sql --server`: the server resolves the views and the query runs here,
             // in the project (below).
@@ -89,6 +121,7 @@ pub(crate) fn place(
     // on the lock the server's writes hold (#1054). `get` and `run` join its queue; `--local`
     // runs here. No server (no socket file) costs a `stat` or two and nothing else.
     if named.is_none()
+        && !use_ledger
         && route.project
         && let Some(server) = input::server_flags(&cli)
             .map(|flags| client::project_server(flags, input::env_of(&cli)))
@@ -115,15 +148,22 @@ pub(crate) fn place(
         }
     }
 
-    // 4. A configured server without `--server` (and without `--local`): `get` and `run` run
+    // 4. A configured server with `--ledger`: `get` and `run` run
     // here against its ledger; the inspection commands answer from it (RFC-0007 §4.1).
     let configured = match input::server_flags(&cli) {
+        Some(_) if compute && !use_ledger => None,
         Some(flags) => client::configured(flags)?,
         None => None,
     };
     let mut ledger = None;
     match (configured, route.configured) {
-        (Some(server), Configured::Ledger) => ledger = Some(server.into_ledger()),
+        (Some(server), _) if use_ledger => ledger = Some(server.into_ledger()),
+        (None, _) if use_ledger => {
+            return Err(CliError::from_prose(
+                crate::error::ErrorKind::Usage,
+                "--ledger requires BARCA_SERVER or [server] url and a shared artifact store",
+            ));
+        }
         (Some(server), Configured::Views) => {
             server.announce();
             named = Some(server);

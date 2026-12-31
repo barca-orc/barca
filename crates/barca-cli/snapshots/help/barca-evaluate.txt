@@ -6,7 +6,7 @@ Arguments:
   [ARGS]...  Target asset(s), then optional files/directories; omit files to discover the project
 
 Options:
-      --given <NODE=VALUE>  Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable
+      --given <NODE=VALUE>  Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable
       --json                Accepted for symmetry with the other commands: the output is always JSON
       --pretty              Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form)
       --env <ENV>           Read the other inputs from this environment's results

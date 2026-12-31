@@ -285,7 +285,6 @@ fn print_the_table() {
         };
         let configured = match route.configured {
             Configured::No => "not used",
-            Configured::Ledger => "the run's ledger",
             Configured::Answers => "answers",
             Configured::Views => "views from it, query here",
             Configured::Checks => "checked too",

@@ -105,9 +105,23 @@ pub(crate) async fn pin_manual_with_snapshot<'a>(
             .into_iter()
             .map(|p| p.id)
             .collect();
+        let whole_graph = planned.paused.contains("*");
+        if whole_graph {
+            planned
+                .paused
+                .extend(dag.topo_order().into_iter().map(str::to_owned));
+        }
         let paused = &planned.paused;
         targets.retain(|(name, id)| {
-            if paused.contains(id) && !rules.allow_paused_targets {
+            if whole_graph
+                && rules.tick.is_none()
+                && dag
+                    .get_node(id)
+                    .is_some_and(|node| node.kind() == barca_model::NodeKind::Asset)
+            {
+                return true;
+            }
+            if whole_graph || (paused.contains(id) && !rules.allow_paused_targets) {
                 planned.blocked.push((
                     name.clone(),
                     paused_outcome(id, barca_store::pauses::detail(id)),

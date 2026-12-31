@@ -981,12 +981,12 @@ def test_tasks_topic_several_targets_example(binary, topics, tmp_path):
 
 
 def test_cache_topic_external_data_sensor_example(binary, topics, tmp_path):
-    """The etag sensor re-runs its consumers when the data changes in place, and only then; a
+    """The CSV sensor re-runs its consumers when the data changes in place, and only then; a
     dry run predicts from the sensor's last output, and is `unknown` before it ever ran (#183)."""
     (code,) = (
         b
         for b in blocks(topics["external-data"], "python")
-        if "def orders_etag" in b and "@asset" in b
+        if "def orders_csv" in b and "@asset" in b
     )
     (tmp_path / "pipeline.py").write_text(code)
     (tmp_path / "orders.csv").write_text("id,total\n1,10\n")
@@ -1006,14 +1006,14 @@ def test_cache_topic_external_data_sensor_example(binary, topics, tmp_path):
     assert first["steps_executed"] == 3 and first["final_output"] == 2
 
     second = get()
-    assert second["steps_executed"] == 1, "only the sensor runs when the etag is unchanged"
+    assert second["steps_executed"] == 1, "only the sensor runs when the text is unchanged"
     assert by_name(second)["bronze"]["status"] == "cached"
 
     (tmp_path / "orders.csv").write_text("id,total\n1,10\n2,20\n")
     dry = by_name(get("--dry-run"))
     assert dry["bronze"]["action"] == "cached"
     assert (
-        "assumes sensor 'orders_etag' returns the same value as its last run"
+        "assumes sensor 'orders_csv' returns the same value as its last run"
         in dry["bronze"]["detail"]
     )
     third = get()
@@ -1416,12 +1416,14 @@ def test_evaluate_topic_example(binary, topics, tmp_path):
     # Before the pipeline ran: an input outside the slice has no recorded result.
     refused = barca(binary, tmp_path, *evaluate, "raw_form=@form.json")
     assert refused.returncode == 2 and refused.stdout == "", refused
-    assert "Compute it first: barca get blocked_domains" in refused.stderr
+    assert "barca get blocked_domains" in refused.stderr
     assert not (tmp_path / ".barca" / "evaluate").exists()
 
     first = result(barca(binary, tmp_path, "get", "risk_score", "pipeline.py", "--json"))
     assert first["steps_executed"] == 4
 
+    assert barca(binary, tmp_path, *evaluate, "raw_form=@form.json").returncode == 2
+    evaluate = (*evaluate, 'blocked_domains=["spam.example"]', "--given")
     answer = result(barca(binary, tmp_path, *evaluate, "raw_form=@form.json"))
     kept = ("status", "steps_executed", "values", "targets", "warnings")
     assert {k: answer[k] for k in kept} == {k: shown[k] for k in kept}
@@ -1448,7 +1450,7 @@ def test_evaluate_topic_example(binary, topics, tmp_path):
     # "In Python".
     code = blocks(topic, "python")[1] + (
         '\nimport json\nprint(json.dumps([barca.evaluate("validated", "pipeline.py", '
-        'given={"raw_form": form}), out]))\n'
+        "given=given), out]))\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True
@@ -1466,11 +1468,14 @@ def test_evaluate_topic_example(binary, topics, tmp_path):
         assert status == 200 and body["status"] == "success", body
         assert body["values"] == shown["values"] and list(body) == list(shown)
         # Not listed under `[server] given`.
-        unlisted = {"targets": ["validated"], "given": {"blocked_domains": []}}
+        unlisted = {"targets": ["validated"], "given": {"validated": []}}
         status, body = server.request("POST", "/evaluate", unlisted)
         assert status == 403 and "[server] given" in body["error"], body
         # A failed step is still 200.
-        failing = {"targets": ["validated", "risk_score"], "given": {"raw_form": [1]}}
+        failing = {
+            "targets": ["validated", "risk_score"],
+            "given": {"raw_form": [1], "blocked_domains": []},
+        }
         status, body = server.request("POST", "/evaluate", failing)
         assert status == 200 and body["status"] == "failed" and body["values"] == {}, body
         assert {t["failed_node"] for t in body["targets"].values()} == {"pipeline.py:validated"}

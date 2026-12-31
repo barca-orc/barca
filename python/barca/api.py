@@ -205,11 +205,7 @@ def _server_args(server: "bool | str") -> list[str]:
     return []
 
 
-def _server_url(server: "bool | str") -> str:
-    """The server URL as the CLI resolves it: the one given, else ``BARCA_SERVER``, else
-    ``[server] url`` in the nearest barca.toml at or above the cwd."""
-    if isinstance(server, str) and server:
-        return server.rstrip("/")
+def _configured_url() -> str:
     url = os.environ.get("BARCA_SERVER", "")
     if not url:
         cwd = Path.cwd()
@@ -219,6 +215,15 @@ def _server_url(server: "bool | str") -> str:
                 with toml.open("rb") as f:
                     url = tomllib.load(f).get("server", {}).get("url", "") or ""
                 break
+    return url.rstrip("/")
+
+
+def _server_url(server: "bool | str") -> str:
+    """The server URL as the CLI resolves it: the one given, else ``BARCA_SERVER``, else
+    ``[server] url`` in the nearest barca.toml at or above the cwd."""
+    if isinstance(server, str) and server:
+        return server.rstrip("/")
+    url = _configured_url()
     if not url:
         raise BarcaError("server=True but no server is configured (BARCA_SERVER or [server] url)")
     return url.rstrip("/")
@@ -278,7 +283,8 @@ def get(
     refresh_all: bool = False,
     cascade: bool = True,
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
-    server: bool | str = False,
+    server: bool | str | None = None,
+    sinks: str | None = None,
     batch: "str | int | dict[str, str | int] | None" = None,
     with_upstream: bool = False,
 ) -> Any:
@@ -327,6 +333,9 @@ def get(
     With ``server=``, the values are read on the server and come back as JSON (a table as a
     list of row objects).
 
+    By default a configured server runs the command. Pass ``server=False`` for local execution.
+    ``sinks="off"`` disables publication for this run.
+
     ``server=True`` runs it on the configured barca server (``BARCA_SERVER`` or
     ``[server] url``), ``server="https://..."`` on that one (``barca get --server``); files
     are then optional. The value is the same as a local run's.
@@ -337,6 +346,8 @@ def get(
 
     Returns the deserialized value of the target asset directly.
     """
+    if server is None:
+        server = False if "BARCA_WORKER" in os.environ else (True if _configured_url() else None)
     args: list[str] = ["get", target_or_file, *extra_files, "--json"]
     if cached_only is not False:
         if cached_only is not True and cached_only != "local":
@@ -353,13 +364,17 @@ def get(
         if server and not cached_only:
             # A server returns the selected keys' values read on it (``-o value``), as JSON.
             args += ["-o", "value"]
-    args += _server_args(server)
+    if sinks is not None:
+        args += ["--sinks", sinks]
+    if server is False:
+        args.append("--local")
+    args += _server_args(server or False)
     result = _exec(args)
     output = result.get("final_output")
     if cached_only and not server:
         return _read_cached_output(output)
     if output is not None:
-        return _read_final_output(output, server, result.get("run_id"))
+        return _read_final_output(output, server or False, result.get("run_id"))
     return output
 
 
@@ -375,8 +390,8 @@ def evaluate(
 
     ``given={"raw_form": {...}}`` replaces the output of each named node for this call
     only (``barca evaluate TARGET --given NODE=VALUE``). The assets that read a given value
-    on the way to a target are computed; every other input is read as the project last
-    recorded it and never computed. Nothing is recorded in the project: ``get`` returns
+    on the way to a target are computed. Supply every other input explicitly.
+    Nothing is recorded in the project: ``get`` returns
     what it returned before. A value is anything ``json.dumps`` writes (NaN and infinity
     are refused with :class:`ValueError`); a table is given as a list of row dicts.
 
@@ -385,8 +400,7 @@ def evaluate(
 
     A step that fails raises :class:`BarcaError` (``kind == "step_failed"``), and so does
     a request that cannot be evaluated (``kind == "usage"``): a given node that is not an
-    unpartitioned asset, a target that reads no given node, an input with no recorded
-    result.
+    unpartitioned asset, a target that reads no given node, a missing input.
 
     ``timeout=`` is how long it may take, in seconds (default 60, ``--timeout``): past it
     the evaluation is cancelled and :class:`BarcaError` is raised (``kind == "infra"``).
@@ -451,12 +465,14 @@ def run(
     refresh_all: bool = False,
     cascade: bool = True,
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
-    server: bool | str = False,
+    server: bool | str | None = None,
+    sinks: str | None = None,
     batch: "str | int | dict[str, str | int] | None" = None,
     with_upstream: bool = False,
 ) -> Any:
     """Run a task (and its cone). The task always re-runs.
 
+    Use ``server=False`` to ignore a configured server and ``sinks="off"`` to skip publication.
     Upstream assets are served from cache when fresh (same as ``get``). Pass
     ``refresh=["source[account=A]", "source[account=C]"]`` refreshes a set of keys
     while keeping the full target domain, cached siblings and complete fan-ins.
@@ -473,6 +489,8 @@ def run(
     as ``get`` does. A large partition summary requires selecting keys with ``partition=``.
     Returns the value of the target task, or its keyed values when partitioned.
     """
+    if server is None:
+        server = False if "BARCA_WORKER" in os.environ else (True if _configured_url() else None)
     args: list[str] = ["run", target, *files, "--json"]
     args += _refresh_args(refresh, refresh_all, cascade)
     args += _batch_args(batch)
@@ -480,11 +498,15 @@ def run(
         args += ["--with-upstream"]
     if partition is not None:
         args += ["--partition", partition if isinstance(partition, str) else json.dumps(partition)]
-    args += _server_args(server)
+    if sinks is not None:
+        args += ["--sinks", sinks]
+    if server is False:
+        args.append("--local")
+    args += _server_args(server or False)
     result = _exec(args)
     output = result.get("final_output")
     if output is not None:
-        return _read_final_output(output, server, result.get("run_id"))
+        return _read_final_output(output, server or False, result.get("run_id"))
     return output
 
 

@@ -48,8 +48,8 @@ the test fails when this copy is out of date.
 
 | Command | `--server` | This project's `barca serve` | A configured server | This machine |
 |---|---|---|---|---|
-| `get` | runs there | runs there | the run's ledger | runs here |
-| `run` | runs there | runs there | the run's ledger | runs here |
+| `get` | runs there | runs there | answers | runs here |
+| `run` | runs there | runs there | answers | runs here |
 | `status` | runs there | runs there | answers | runs here |
 | `list` | runs there | not used | not used | runs here |
 | `history` | runs there | runs there | answers | runs here |

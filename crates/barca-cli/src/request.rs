@@ -276,6 +276,33 @@ pub(crate) struct GraphRequest {
     pub(crate) plan: bool,
 }
 
+impl GraphRequest {
+    // Preserve exact bytes. A submitted revision identifies the UTF-8 document.
+    pub(crate) fn read(&self) -> Result<String, barca_service::BarcaError> {
+        use barca_service::BarcaError;
+        use std::io::Read;
+        let (text, source) = if self.source == std::path::Path::new("-") {
+            let mut text = String::new();
+            (
+                std::io::stdin()
+                    .lock()
+                    .read_to_string(&mut text)
+                    .map(|_| text),
+                "stdin".into(),
+            )
+        } else {
+            (
+                std::fs::read_to_string(&self.source),
+                self.source.display().to_string(),
+            )
+        };
+        let text = text.map_err(|e| {
+            BarcaError::Usage(format!("cannot read graph document from {source}: {e}"))
+        })?;
+        Ok(text)
+    }
+}
+
 /// `barca evaluate`.
 pub(crate) struct EvaluateRequest {
     pub(crate) targets: Vec<String>,
@@ -543,6 +570,7 @@ impl Request {
                 targets,
                 partition,
                 plan,
+                ..
             } => Request::Graph(GraphRequest {
                 source,
                 targets,

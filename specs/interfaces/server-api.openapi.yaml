@@ -121,7 +121,7 @@ paths:
       description: 'Experimental. Computes targets with the nodes named in given taking the values of the
         request, and returns the values of the targets. Only the steps between the given nodes and the
         targets run; what is above a given node is not read, and an upstream outside that slice that
-        is not given is read from its latest recorded result (400 when it has none). Nothing is
+        is not given causes a 400 response even if recorded. Nothing is
         recorded as a result of the project: values and intermediate results stay in a scratch
         area of the server (.barca/evaluate/) that is bounded and discarded, the same given values
         are not computed twice while that scratch lives, and barca get, the ledger and the
@@ -176,7 +176,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/RunAccepted'}
         '400':
-          description: Malformed body, unknown field, no target, nothing given, a node given twice, a given value with an integer outside 64 bits, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or an upstream outside the slice with no recorded result
+          description: Malformed body, unknown field, no target, nothing given, a node given twice, a given value with an integer outside 64 bits, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or a missing input outside the slice
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -2859,7 +2859,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '200':
-          description: The ids this request paused (added) and every paused node
+          description: The ids this request paused (added) and every paused node. A wildcard holds the graph at existing results and sink=PATH holds writes to one destination.
           content:
             application/json:
               schema:
@@ -5525,7 +5525,7 @@ components:
       properties:
         target:
           type: string
-          description: A node, named as a run target is, or a source file (pipeline.py)
+          description: A node, a source file (pipeline.py), "*" for the graph or sink=PATH for a declared destination. A graph hold serves existing asset results. A destination hold leaves its asset computing.
         downstream:
           type: boolean
           description: Every node downstream of the target too

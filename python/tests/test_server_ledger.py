@@ -92,6 +92,8 @@ def _pool_env() -> dict[str, str]:
 
 
 def barca(cwd: Path, *args: str, timeout: float = RUN) -> subprocess.CompletedProcess:
+    if args[0] in ("get", "run") and "--local" not in args:
+        args = (*args, "--ledger")
     return helpers.barca(cwd, *args, env=_pool_env(), timeout=timeout)
 
 
@@ -288,7 +290,7 @@ def test_tasks_and_sensors_run_here_and_only_assets_are_recorded(team):
 def _kill_server_mid_run(team: Team, root: Path) -> subprocess.CompletedProcess:
     """Run `get slow` on `root` and stop the server while its step runs."""
     proc = subprocess.Popen(
-        [_find_binary(), "get", "slow", "--json"],
+        [_find_binary(), "get", "--ledger", "slow", "--json"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -591,3 +593,17 @@ def test_status_with_the_server_down_is_exit_3_naming_local(team):
     envelope = json.loads(out.stderr.strip().splitlines()[-1])
     assert team.url in envelope["error"]
     assert "--local" in envelope["error"] + (envelope.get("remediation") or "")
+
+
+def test_configured_execution_uses_server_code_by_default(team, monkeypatch):
+    import barca as api
+
+    (team.a / "pipeline.py").write_text(
+        "from barca import asset\n@asset()\ndef base(): return -999\n"
+    )
+    remote = helpers.barca(team.a, "get", "base", "-o", "value", env=_pool_env())
+    assert remote.returncode == 0, remote.stderr
+    assert json.loads(remote.stdout) != -999
+    monkeypatch.chdir(team.a)
+    assert api.get("base") == json.loads(remote.stdout)
+    assert api.get("base", server=False, sinks="off") == -999

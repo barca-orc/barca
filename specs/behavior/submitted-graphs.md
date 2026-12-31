@@ -2,7 +2,10 @@
 
 ## Scope and status
 
-Specification version: 1. Status: implemented, experimental.
+`barca graph SOURCE --submit[=URL]` submits the exact bytes of a file or stdin to
+`POST /dynamic` and prints its receipt. This operation requires explicit submission.
+
+Specification version: 2. Status: implemented, experimental.
 Scope: what `POST /dynamic` does on a `barca serve`: which nodes a submitted graph adds, what
 code it may call, which graph a run uses and what survives a restart. The document's grammar is
 owned by [graph documents](../interfaces/graph-document.md); the routes by the

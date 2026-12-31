@@ -4,27 +4,10 @@ use crate::args::OutputMode;
 use crate::request::GraphRequest;
 use barca_service::BarcaError;
 use barca_service::commands::RunResult;
-use std::io::Read;
 use std::path::Path;
 
 pub(crate) async fn perform(request: GraphRequest, python: &Path) -> Result<(), BarcaError> {
-    let (text, source) = if request.source == Path::new("-") {
-        let mut text = String::new();
-        (
-            std::io::stdin()
-                .lock()
-                .read_to_string(&mut text)
-                .map(|_| text),
-            "stdin".into(),
-        )
-    } else {
-        (
-            std::fs::read_to_string(&request.source),
-            request.source.display().to_string(),
-        )
-    };
-    let text = text
-        .map_err(|e| BarcaError::Usage(format!("cannot read graph document from {source}: {e}")))?;
+    let text = request.read()?;
     let graph = barca_service::graph_document::GraphRequest::parse(
         &text,
         &request.targets,

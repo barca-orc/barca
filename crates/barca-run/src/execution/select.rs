@@ -517,11 +517,18 @@ pub(super) async fn expand_and_decide<'p>(
         )?;
     }
     let phase_ref = expanded_phase.as_ref().unwrap_or(phase);
-    // The whole key set of each asset with a dataset sink, before the cache drops the keys
-    // that do not run.
+    // Only a complete static declaration authorizes pruning. An upstream omission
+    // (including a temporarily empty key set) must leave published data intact.
+    let static_keys = |node: &barca_model::ir::DagNode| {
+        node.decl
+            .partitions
+            .values()
+            .all(|p| matches!(p, barca_model::PartitionSpec::Static { .. }))
+    };
     if let Some(incremental) = &session.state.incremental {
         for base in incremental.cached.keys() {
             if let Some(node) = session.prepared.dag.get_node(base)
+                && static_keys(node)
                 && node.decl.sinks.iter().any(|s| s.is_dataset())
                 && incremental.membership_changed(&session.prepared.dag, base)
                 && let Some(keys) = incremental.target_keys(&session.prepared.dag, base)
@@ -536,11 +543,12 @@ pub(super) async fn expand_and_decide<'p>(
         }
     }
     barca_engine::dataset_sinks::collect(&mut session.state.dataset_keys, phase_ref, |base| {
-        session
-            .state
-            .incremental
-            .as_ref()
-            .is_some_and(|i| i.cached.contains_key(base))
+        !session.prepared.dag.get_node(base).is_some_and(static_keys)
+            || session
+                .state
+                .incremental
+                .as_ref()
+                .is_some_and(|i| i.cached.contains_key(base))
             || session
                 .state
                 .narrowing

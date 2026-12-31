@@ -19,9 +19,21 @@ barca graph pipeline.json summary publish
 A UTF-8 file and stdin use the same parser and planner. Relative Python content references
 resolve from the project root for both. Barca finds the project root from the working
 directory and opens the graph file relative to the directory where you invoked the command.
-Environment, artifacts and history use the local project's configuration. The command has
-no server route, including when a server is configured. It starts no schedule loop. To run a
-document on a server, submit it: see "Submitted graphs" in [Server Mode: a Shared Ledger and --server](/reference/server-mode/).
+Environment, artifacts and history use the local project's configuration. Local execution starts no schedule loop.
+
+## Submit a graph
+
+```sh
+barca graph flowers.json --submit
+barca graph - --submit=https://barca.example.com < flowers.json
+```
+
+Submission sends the exact UTF-8 document to `POST /dynamic`. Bare `--submit` uses
+the configured server. It replaces the document for its `graph_id` and prints
+`graph_id`, `revision` and `nodes` as JSON. An empty node list removes the graph.
+Supply no targets, `--partition` or `--plan`. Use `get` or `run` separately.
+Only deployed operations can be referenced. See "Submitted graphs" in
+[Server Mode: a Shared Ledger and --server](/reference/server-mode/) for the server configuration and `flowers.json`.
 
 ## A minimal document
 
@@ -64,13 +76,39 @@ barca graph pipeline.json result
 Use a new `code_digest` when you change the Python function or result-affecting code it
 uses. The producer is responsible for this digest.
 
+## Local DuckDB assets
+
+With the DuckDB CLI on PATH, a local document can compute tables without starting a
+Python worker. Each query runs in its own DuckDB process. Inputs become temporary
+views named after the input parameters. For example, save this as `tables.json`
+and run `barca graph tables.json doubled`.
+
+```json
+{
+  "schema_version": 1,
+  "graph_id": "tables",
+  "nodes": [
+    {"id":"numbers","kind":"asset","runtime":"duckdb","output_format":"parquet",
+     "content":{"sql":"SELECT 21 AS n"}},
+    {"id":"doubled","kind":"asset","runtime":"duckdb","output_format":"parquet",
+     "inputs":{"numbers":{"node":"numbers","format":"parquet"}},
+     "content":{"sql":"SELECT n * 2 AS answer FROM numbers"}}
+  ]
+}
+```
+
+Use trusted documents only. Local SQL runs with your account’s access to files
+and services. The server refuses SQL submissions. Use one query per asset, direct
+Parquet inputs, unpartitioned Parquet output and a local artifact store. Put sorting
+in the query. DuckDB nodes do not support sink declarations.
+
 ## Results and errors
 
 `--plan` prints the same JSON layout as `barca plan`, for the requested targets and keys.
 It starts no steps and writes no run record. Execution prints JSON with the run and its
 step outcomes. Several targets share one execution of their common dependencies.
 
-The current build runs Python functions. A planned step that names an unregistered runtime
+A planned step that names an unregistered runtime
 produces a usage error identifying the step and the available runtimes. Diagnostics are
 written to stderr. Invalid documents, unknown targets and invalid selections exit with
 code 2.

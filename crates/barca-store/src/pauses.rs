@@ -15,6 +15,20 @@ use std::collections::{HashSet, VecDeque};
 /// run target is named), or every node of the source file `target` names when it ends in
 /// `.py`; with `downstream`, everything below them too.
 pub fn scope(dag: &Dag, target: &str, downstream: bool) -> Result<Vec<String>, BarcaError> {
+    if let Some(path) = target.strip_prefix("sink=")
+        && !dag.graph.node_weights().any(|n| {
+            n.decl
+                .sinks
+                .iter()
+                .any(|s| s.declared.as_deref().unwrap_or(&s.path) == path)
+        })
+    {
+        return Err(BarcaError::Usage(format!("no sink declares '{path}'")));
+    }
+    // Persist a single wildcard so a deploy cannot bring new nodes out of the pause.
+    if target == "*" || target.starts_with("sink=") {
+        return Ok(vec![target.to_owned()]);
+    }
     let roots: Vec<String> = if target.ends_with(".py") {
         let file = target.trim_start_matches("./");
         let ids: Vec<String> = dag
@@ -194,7 +208,7 @@ pub async fn pause(
     now: i64,
 ) -> Result<Vec<String>, BarcaError> {
     let named = scope(dag, target, false)?;
-    let ids = if downstream {
+    let ids = if downstream && target != "*" && !target.starts_with("sink=") {
         below(dag, &named)
     } else {
         named.clone()
@@ -227,8 +241,13 @@ pub async fn resume_target(
     target: &str,
     downstream: bool,
 ) -> Result<Vec<String>, BarcaError> {
-    let named = scope(dag, target, false)?;
-    let reach = if downstream {
+    // A deployment may have removed a destination while its hold was in force.
+    let named = if target.starts_with("sink=") {
+        vec![target.to_owned()]
+    } else {
+        scope(dag, target, false)?
+    };
+    let reach = if downstream && target != "*" && !target.starts_with("sink=") {
         below(dag, &named)
     } else {
         named.clone()

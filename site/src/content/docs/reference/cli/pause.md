@@ -6,6 +6,13 @@ editUrl: https://github.com/barca-orc/barca/edit/main/crates/barca-cli/docs/inci
 
 <!-- Generated from crates/barca-cli/docs/incidents.md (barca docs incidents). Edit that file, then regenerate: BARCA_UPDATE_SNAPSHOTS=1 cargo test -p barca site_pages_tests:: (or scripts/update-cli-snapshots.sh). -->
 
+To hold the entire graph, run `barca pause '*' --server`. Quote the star so the shell
+passes it literally. A server `get` reads the existing asset even after a code change or
+a refresh request. A missing value cannot be computed while paused. Scheduled work
+skips its targets. `barca resume '*' --server` lifts the graph pause and preserves
+individual pauses. The wildcard survives restarts and covers new definitions too.
+
+
 When an asset is failing or producing bad data, an operator holds it back on the server so that
 scheduled runs stop computing it (and what reads it) until it is fixed. A pause names a node, a
 node and everything below it, or every node of a file. Pauses are experimental (new in 0.41).

@@ -1,12 +1,14 @@
-Plan or run a local graph document (experimental)
+Plan, run or submit a graph document (experimental)
 
-Usage: barca graph [OPTIONS] <SOURCE> <TARGET>...
+Usage: barca graph [OPTIONS] <SOURCE> [TARGET]...
 
 Arguments:
   <SOURCE>     JSON graph file, or - to read stdin
-  <TARGET>...  Target node IDs or unambiguous names
+  [TARGET]...  Target node IDs or unambiguous names
 
 Options:
+      --submit[=<URL>]
+          Replace a submitted graph on a server (configured or named URL), without running it
       --partition <KEY=VALUE[,VALUE]|JSON>
           Select partition keys in the target cones
       --plan

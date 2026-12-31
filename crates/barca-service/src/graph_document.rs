@@ -33,6 +33,37 @@ impl GraphRequest {
             .map_err(|e| BarcaError::Usage(format!("graph document: {e}")))?;
         for node in dag.graph.node_weights() {
             python_content(node)?;
+            if node.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME {
+                use barca_model::model::{NodeKind, SerializerKind};
+                let parquet = Some(SerializerKind::Parquet);
+                let decl = &node.decl;
+                if node.invoke.content["sql"]
+                    .as_str()
+                    .is_none_or(|q| q.trim().is_empty())
+                    || node
+                        .invoke
+                        .content
+                        .as_object()
+                        .is_none_or(|obj| obj.len() != 1)
+                    || decl.kind != NodeKind::Asset
+                    || decl.artifact_serializer != parquet
+                    || !decl.partitions.is_empty()
+                    || !decl.inherited_partitions.is_empty()
+                    || decl.batch.is_some()
+                    || !decl.sinks.is_empty()
+                    || !decl.sort_by.is_empty()
+                    || !node.resolved_collected.is_empty()
+                    || node.resolved_inputs.values().any(|id| {
+                        dag.get_node(id)
+                            .is_none_or(|n| n.decl.artifact_serializer != parquet)
+                    })
+                {
+                    return Err(BarcaError::Usage(format!(
+                        "{}: DuckDB requires content.sql, an unpartitioned Parquet asset, direct Parquet inputs and no sinks or sort_by",
+                        node.id
+                    )));
+                }
+            }
         }
         let targets = crate::targets::resolve_targets(&dag, targets, "").map_err(|error| {
             BarcaError::Usage(format!(
@@ -69,6 +100,17 @@ impl GraphRequest {
         python: &Path,
         interrupt: Interrupt,
     ) -> Result<RunResult, BarcaError> {
+        if cfg.remote_artifacts()
+            && self
+                .dag
+                .graph
+                .node_weights()
+                .any(|n| n.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME)
+        {
+            return Err(BarcaError::Usage(
+                "DuckDB graph assets require a local artifact store".into(),
+            ));
+        }
         let targets: Vec<String> = self.targets.into_iter().map(|(name, _)| name).collect();
         crate::pauses::check_request(&cfg.db_path, &targets).await?;
         let frontend = barca_run::execution::Frontend {

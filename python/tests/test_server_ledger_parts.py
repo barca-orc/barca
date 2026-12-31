@@ -141,7 +141,7 @@ def run_until_the_server_is_gone(team: Team, root: Path) -> str:
     """`get held` on `root` with the server stopped while the run works: the run succeeds and
     its post stays on this machine (`unsynced`). The run id."""
     proc = subprocess.Popen(
-        [_find_binary(), "get", "held", "--json"],
+        [_find_binary(), "get", "--ledger", "held", "--json"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

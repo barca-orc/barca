@@ -12,6 +12,9 @@ Wire fields remain owned by [OpenAPI](../interfaces/server-api.openapi.yaml),
 [worker protocol](../interfaces/worker-protocol.md), and the [CLI
 contract](../../crates/barca-cli/docs/contract.md).
 
+Tasks are leaves for data. An underscore input can order two tasks without passing
+the first result. Reading or collecting task output as data is a graph error.
+
 ## Entities and state
 
 A run owns a request, progress and outcome. Logical steps identify canonical node/partition

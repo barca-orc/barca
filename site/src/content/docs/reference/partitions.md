@@ -6,6 +6,10 @@ editUrl: https://github.com/barca-orc/barca/edit/main/crates/barca-cli/docs/part
 
 <!-- Generated from crates/barca-cli/docs/partitions.md (barca docs partitions). Edit that file, then regenerate: BARCA_UPDATE_SNAPSHOTS=1 cargo test -p barca site_pages_tests:: (or scripts/update-cli-snapshots.sh). -->
 
+If an upstream list stops returning a key, `get` omits it. Its cached result remains
+subject to normal cache retention and its published dataset files stay in place.
+
+
 Partitions split one asset into independent steps, one per key; the keys run in parallel.
 Each key is cached on its own: it has its own run hash, so a re-run serves unchanged keys from
 cache and executes only keys with no successful materialization (a new key, or a key whose

@@ -45,6 +45,7 @@ use tokio::sync::mpsc;
 
 use barca_model::ir::Invocation;
 
+pub mod duckdb;
 pub mod python;
 
 /// A finished unit's artifact and measurements, as its runtime reports them and the

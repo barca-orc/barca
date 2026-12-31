@@ -45,7 +45,7 @@ from approved decisions.
 | [Inspection](behavior/inspection.md) | Validity, execution, availability and current counts | Implemented behavior; explicit checking and independent status tracking are approved design only |
 | [Performance](behavior/performance.md) | Workload-specific resource budgets and measurement scope | Measured warm and scoped inspection budgets; supported predictions, including literal and source-only compound domains, different input domains, server ledgers, partition selections, user pins, Manual and cutoff output evidence, repeated and opaque keys, refreshes, partitioned sensors and polled sources, use decision windows and file-backed source, hash, token and membership indexes (#656); pin policy uses a shared disk snapshot and point reads; cold ordinary preparation uses bounded fragments and finished exact cost estimates go to the recorder (#655); full cold execution and whole-project inspection bounds remain targets |
 | [Submitted graphs](behavior/submitted-graphs.md) | What `POST /dynamic` adds to a server's graph, which functions it may call, atomic acceptance, the revisions a run keeps | Implemented, experimental; [server tests](../python/tests/test_submitted_graphs.py) and [equivalence with decorated Python](../python/tests/test_submitted_graph_deliveries.py) |
-| [Evaluations](behavior/evaluate.md) | What `barca evaluate`, `barca.evaluate` and `POST /evaluate` compute for given values and read as recorded, what they refuse, the scratch state, `[server] given`, what a server records | Implemented, experimental; [command tests](../python/tests/test_evaluate.py) and [server tests](../python/tests/test_evaluate_server.py) |
+| [Evaluations](behavior/evaluate.md) | What `barca evaluate`, `barca.evaluate` and `POST /evaluate` compute from complete supplied inputs, what they refuse, the scratch state, `[server] given`, what a server records | Implemented, experimental; [command tests](../python/tests/test_evaluate.py) and [server tests](../python/tests/test_evaluate_server.py) |
 | [Python runtime](behavior/python-runtime.md) | Cached modules, process-local DuckDB state and temporary input views | Implemented; real worker connection controls |
 | [Server event replay](behavior/server-event-replay.md) | Attempt-scoped cursors and bounded serialized retention | Implemented in 0.36.0: server, CLI and browser resume; cost probes are local loopback measurements, real proxy/cloud latency not established |
 | [Server authentication](behavior/server-authentication.md) | Project token storage, local bootstrap, loopback Host validation and request protection; the project socket's access rule (file permission, no token) | Implemented in 0.36.0, including browser access; the socket rule with [project socket tests](../python/tests/test_project_socket.py); cloud deployment cost not established; replay has a separate owner |
@@ -152,6 +152,9 @@ manual's health queries run by `python/tests/test_docs_examples.py`). No other f
 implements it issue by issue, and each PR moves its wire shapes into the OpenAPI and CLI contract
 owners. Until then the current HTTP/CLI contracts and [inspection](behavior/inspection.md) are
 authoritative for the rest.
+
+[Trusted client deployment](proposals/trusted-deployment.md) proposes a separate authority
+for code-bearing releases and emergency patches.
 
 [API ideas](proposals/api-ideas.md) are unscheduled, unapproved alternatives. Keep them separate
 from both implemented contracts and accepted design.

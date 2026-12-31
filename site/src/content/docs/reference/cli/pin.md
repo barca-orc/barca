@@ -148,6 +148,16 @@ configured server) act on the server's database.
 - An uploaded file is written to the local artifact directory of the machine that pins (the
   server's, for `--server` and the UI); with a remote store it is not copied to the store.
 
+## Pin a destination
+
+`barca pause sink=out.json --server` keeps the destination at its existing contents.
+Use the exact declared path, including a dataset’s trailing slash. The asset and its
+other sinks continue to update. The hold applies to subsequently planned server
+runs and survives deploys. List it with `barca pause --server`. After
+`barca resume sink=out.json --server`, get the asset to publish its current result.
+The hold controls Barca writes on that server. A local process or an outside writer
+can still change the destination.
+
 See also: [The Cache](/reference/cache/) (run hashes and artifacts), [Disk Use](/reference/disk/) (what eviction keeps),
 [Server Mode: a Shared Ledger and --server](/reference/server-mode/).
 

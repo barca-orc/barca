@@ -1,5 +1,15 @@
 # Sinks
 
+When a step recomputes, Barca compares encoded bytes before replacing a readable
+destination. Equal file contents or an identical dataset key leave the existing files
+in place, with or without `cutoff=True`. Remote comparisons can require reading the
+objects. A destination that cannot be compared may still need a write.
+
+In Python, `barca.get("report", server=False, sinks="off")` disables publication for
+one local call. The same `sinks=` choices work on `barca.run`. A server checks the
+requested mode against its own configuration.
+
+
 `@sink` writes an asset's output to an extra location whenever the asset materializes, for
 example to export a file for another system. It is stacked on top of `@asset`.
 
@@ -421,8 +431,9 @@ the same layout and file names:
   object store, which has no renames, the new files are uploaded first (each object is
   replaced whole) and the key's old files that the new write does not have are deleted after:
   a reader listing the key during the upload can see some new files and some old ones.
-- *The dataset mirrors the asset.* When a key disappears from the asset (a value removed from
-  `partitions([...])`, or a `partitions_from` source that no longer lists it), the run deletes
+- *Upstream omissions keep published keys.* A `partitions_from` key that disappears leaves
+  its cached result and dataset directory in place. Remove the files explicitly if you
+  no longer want them. Removing a key from a fully static list in source still deletes
   its directory after the steps have run: `[barca] dataset sink exports/scored/: deleted 1 key
   its asset no longer has`. An unpartitioned asset's dataset is replaced whole, so a
   `partition_by` value that is gone disappears with the write. A run narrowed with

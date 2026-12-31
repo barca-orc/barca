@@ -46,7 +46,7 @@ a server that is recording runs that wait can end after 60 seconds in
 `timed out ... waiting for .barca/metadata.db.lock` (the error names the process holding the
 lock: its pid and command line, on Linux).
 
-With a server running here, and neither `--local` nor `--server` on the command line:
+These routes apply when the project server is running and no server URL or routing flag is set.
 
 | Command | What happens |
 |---|---|
@@ -85,8 +85,7 @@ What that means for `get` and `run`:
 
 `--local` runs any of these in the command's own process, as before the socket existed. It
 still shares the database lock with the server, so behind a busy server it can wait.
-`--server URL` names a server explicitly and is unchanged. The socket takes precedence over a
-configured server (`BARCA_SERVER`, `[server] url`).
+`--server URL` names a server explicitly and is unchanged. For `get` and `run`, a configured server (`BARCA_SERVER`, then `[server] url`) takes precedence over the socket. Other socket-aware commands check the socket first.
 
 **No token.** The socket is owner-only (mode `0600`). A command sent over it needs no `BARCA_SERVER_TOKEN`, even when the server has project
 tokens on, because a user who can open the socket can already write the database beside it.
@@ -117,6 +116,11 @@ request; the server takes its own ([Metadata Backups](/reference/backup/)).
 
 ## Local computation with shared results
 
+Use `barca get daily_report --ledger` or `barca run deploy --ledger` to opt in.
+Without this flag a configured server runs its deployed code. Python `barca.get` and
+`barca.run` follow that default. Pass `server=False` for `--local`. An unreachable
+configured server fails the command. Local edits are never uploaded automatically.
+
 Sharing results between machines means one `barca serve` that everyone points at. **The server
 is the ledger**: it holds the one record of which results exist (run hashes, artifact paths, run
 history) and it is the only process that writes it. The artifact bytes stay in the store
@@ -138,18 +142,19 @@ ledger records and answers with the store's one object per result, and a machine
 hit fetches that object as a file. An environment configured with a server URL and no artifact store is not packed;
 its ledger can name files on the server’s own disk.
 
-With a server configured, a command does one of three things:
+With a server configured, a command does one of the following:
 
 | You type | `get` / `run` | `status` / `history` / `stats` | `sql` |
 |---|---|---|---|
-| nothing extra | run on this machine, against the server's ledger | answered by the server | views from the server's ledger, query run here |
+| nothing extra | run deployed code on the server | answered by the server | views from the server's ledger, query run here |
 | `--server [<url>]` | run on the server, printed here | answered by the server | views from that server, query run here |
+| `--ledger` | compute here with the server’s ledger and shared store | unavailable | unavailable |
 | `--local` | run on this machine against its own ledger; nothing is read from or sent to the server | answered from this machine's records | this machine's results |
 
 ```bash
-barca get daily_report                        # here; cache hits come from the server's ledger
-barca get daily_report --dry-run              # what would run, decided against the ledger
-barca run deploy                              # a task, run here, recorded on the server
+barca get daily_report --ledger               # here; cache hits come from the server's ledger
+barca get daily_report --ledger --dry-run     # what would run, decided against the ledger
+barca run deploy --ledger                     # a task, run here, recorded on the server
 barca get daily_report --server               # run it on the configured server
 barca get daily_report --server https://barca.internal.example.com
 barca run deploy --server --agent             # a task on the server, with the agent lines
@@ -204,7 +209,7 @@ The server is an ordinary `barca serve` of the project with the same `[remote]` 
   `doctor` runs its checks here and, with a server (configured, or `--server`), checks the
   server too; `--local` leaves it out ([barca doctor: Checking a server](/reference/cli/doctor/#checking-a-server)).
 
-A local refresh first invalidates the results in its planned scope on the server
+A refresh with `--ledger` first invalidates the results in its planned scope on the server
 (`POST /ledger/refresh`). The client obtains historical partition identities through
 `POST /ledger/lookup` when needed, and waits for the server's acknowledgement before running
 workers. An unavailable, read-only or older server cannot silently fall back to local
@@ -275,8 +280,8 @@ invalidated, so the next run that needs those results computes them.
 
 ## A local run against the server's ledger
 
-Without `--server` or `--local`, `barca get` and `barca run` run on this machine with this
-machine's code. In order:
+With `--ledger`, `barca get` and `barca run` use this machine’s code and the configured
+server’s record of results. The command follows these steps.
 
 1. The command prints `[barca] server <url> (<source>)` and asks `GET /health`. The server must
    speak this barca's API version and write to the same store as this project's `[remote]`.
@@ -721,9 +726,9 @@ barca.get("daily_report", server="https://barca.example.com")
 barca.run("deploy", server=True)
 ```
 
-`barca.api` runs the binary, so it follows the same configuration: without `server=` a
-configured server is the ledger of the local run. `barca.Client` is deprecated in favour of it:
-constructing one warns. There is no scheduled removal; a removal lands as a breaking change
+`barca.api` runs the binary. A configured server executes the request by default.
+Use `server=False` for independent local execution. `barca.Client` is deprecated in favour of it.
+Constructing one warns. There is no scheduled removal; a removal lands as a breaking change
 in a minor release.
 
 ## Deploying and the HTTP routes
@@ -1068,6 +1073,8 @@ Start the server (`barca serve ops.py --auth token`) and send it a graph documen
 ```
 
 ```sh
+barca graph flowers.json --submit=https://barca.example.com
+# Or with curl
 curl -H "Authorization: Bearer $BARCA_SERVER_TOKEN" -H 'Content-Type: application/json' \
   --data-binary @flowers.json https://barca.example.com/dynamic
 ```

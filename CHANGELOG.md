@@ -8,6 +8,25 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- Task results cannot feed other tasks. Use an asset for data or an underscore input for ordering.
+
+- `evaluate` now requires every input outside the computed slice, including cached and pinned inputs. Supply each with `--given` or Python's `given=`. A missing input exits 2 or returns HTTP 400.
+- With `BARCA_SERVER` or `[server] url`, `get` and `run` now use deployed code by default. Use `--ledger` for local computation with shared storage, or `--local` for independent execution (`server=False` in Python).
+
+### Features
+
+- Local graph documents can run DuckDB SQL assets directly against Parquet inputs.
+
+- `barca graph SOURCE --submit[=URL]` submits a JSON graph using deployed operations and prints its revision.
+
+- `barca pause '*'` holds the graph across restarts. Server reads return existing values until `barca resume '*'`. `barca pause sink=PATH` holds one destination while its asset keeps updating. Python `get` and `run` accept `sinks=`.
+
+### Bug Fixes
+
+- Recomputation preserves equal sink bytes. Dataset sinks retain files when upstream keys disappear.
+
 ## 0.65.0 (2026-12-29)
 
 ### Features

@@ -1,6 +1,10 @@
 # Assets, inputs and freshness
 
-An asset is a function whose output barca caches and tracks.
+An asset is a pure Python function. The decorator returns the function unchanged, so you
+can call it directly in a test. `barca get` caches its output. Declare changing external
+data with `@sensor` and publish through a sink. Use `@task` for arbitrary effects.
+Barca does not inspect asset bodies for I/O. A file read inside an asset can therefore
+leave an apparently fresh result stale.
 
 ```python
 from barca import asset, Always, Manual, Schedule
@@ -902,7 +906,7 @@ literal (`partitions(["us", OTHER_REGION])`). The other decorator arguments must
 the forms of "Values barca reads" above; any other value is an error. Dynamic decorator construction
 (building `inputs` in a loop, calling a decorator through a variable) is not visible to the
 planner. An argument barca does not define, and `**options` in a decorator call, are errors
-("Accepted arguments" above). Mark code barca cannot reason about with `@unsafe` (silences purity warnings only).
+("Accepted arguments" above). `@unsafe` is a marker with no runtime effect.
 
 ## Unused inputs
 

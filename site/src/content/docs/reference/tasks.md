@@ -35,7 +35,7 @@ def notify(_migrate) -> None:
 
 ## Rules
 
-- A task may depend on assets, sensors or other tasks, and may sit anywhere in the graph.
+- A task is a leaf for data. It can read assets and sensors. To order two effects, use an underscore input as in `notify` above. No task result can feed another step.
 - A task must **not** be an input to an asset or sensor (its output is never cached, so a
   cacheable node downstream of it would be permanently stale).
 - An `inputs` key starting with `_` means "run after, but do not load the data": the

@@ -1,6 +1,6 @@
 # Artifact formats
 
-Status: implemented. Specification version: 8 (packed local copies with an artifact store, #1218;
+Status: implemented. Specification version: 9 (equal sink bytes and retention of upstream keys; version 8: packed local copies with an artifact store, #1218;
 version 7: sinks are prepared in their step and published by the run, and a sink
 that is not published is owed instead of failing its step, #1006 and #1158; version 6: input readers retain their annotated type through optional wrappers
 and remote-only batched reads, #1103 and #814; version 5: a file sink in its artifact's format holds the
@@ -300,8 +300,8 @@ A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned 
   the marker and dot-files, without a marker, or with a marker naming another asset, is refused.
 - A key is staged and swapped in for its directory: an atomic directory exchange on Linux, two
   renames elsewhere, per-object replacement then deletion of the key's old objects on an object
-  store. After a run that knew the asset's whole key set (not narrowed by `--partition`), the
-  directories of other keys are deleted (`python -m barca._sinks prune`).
+  store. Equal encoded bytes leave readable sink files in place. Only after a complete run over a fully static key set, the
+  directories of other keys are deleted (`python -m barca._sinks prune`). Upstream omissions preserve published data.
 - Version 7. A key is staged by its step and swapped in by the run's publisher ("Computed and
   published"), beside other keys. A staged key directory beside a local prefix is named for the
   coordinator's process, so no other writer removes it as a dead writer's leftover.

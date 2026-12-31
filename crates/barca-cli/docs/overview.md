@@ -3,7 +3,7 @@
 Barca is an embedded asset orchestrator. You write plain Python functions, decorate them,
 and run `barca` anywhere in the project: it finds every file that imports barca
 (`barca docs discovery`). A Rust binary parses the source statically, builds a DAG,
-runs only what is stale, and caches every output. `partitions(<expression>)` evaluates
+computes stale assets and caches their results. `partitions(<expression>)` evaluates
 Python to resolve its keys and can import the pipeline module during loading.
 
 Discover commands with `barca --help`; use `barca <command> --help` for concise usage,
@@ -14,7 +14,8 @@ topic index (`--json` for machine-readable discovery). Load only the topic you n
 
 - `@asset` — a cached function. Same code + same inputs → served from cache.
 - `@task` — a step that always runs (deploy, notify, migrate). Never cached.
-- `@sensor` — observes external state and returns `(changed: bool, value)`.
+- `@sensor` — a root that observes external state and returns data or a change signal.
+- `@sink` — publishes an asset to a tracked destination.
 - Dependencies are declared with `inputs={"param": upstream_fn}`. The parameter receives
   the upstream function's output.
 - Every step's output is fully materialized to a file under `.barca/artifacts/` (json,
@@ -55,8 +56,8 @@ barca get total pipeline.py      # second time: everything is a cache hit
 | `barca sql "<query>" [files...]` | Query cached results with DuckDB; each asset is a view (`barca docs sql`). Experimental. |
 | `barca pin [target] [--previous \| --run-hash H \| --versions]` / `barca unpin target` | Hold an asset at an earlier materialization: every run reads it and none recomputes it until unpinned (`barca docs pins`). |
 | `barca doctor [files...]` | Check project, Python, cache, metadata and stores without running steps (`barca docs doctor`). |
-| `barca graph SOURCE TARGET...` | Plan or run a local JSON graph document (experimental). See `barca docs graph`. |
-| `barca evaluate target... --given NODE=VALUE` | What the targets would be if NODE had VALUE: the assets that read it are computed, every other input is read as recorded, and nothing is recorded in the project (experimental). See `barca docs evaluate`. |
+| `barca graph SOURCE TARGET...` | Plan, run or explicitly submit a JSON graph document (experimental). See `barca docs graph`. |
+| `barca evaluate target... --given NODE=VALUE` | What the targets would be if NODE had VALUE: the assets that read it are computed, you supply every other input, and nothing is recorded in the project (experimental). See `barca docs evaluate`. |
 | `barca plan [files...]` | Emit the tiered execution plan as JSON. |
 | `barca gc [--dry-run] [--max-size SIZE]` | Evict cached results to keep `.barca/` under `[cache] max_size` (default 10% of the filesystem; barca also does this after every `get` and `run`) (`barca docs disk`). |
 | `barca state backups` / `barca state restore` | List the metadata backups, or put one back in place of the local database (`barca docs backup`). |
@@ -107,7 +108,7 @@ Getting work done:
 - `barca docs scheduling` — freshness, cron schedules, `barca serve`, its run queue and restarting it without losing work, HTTP/Python client setup
 - `barca docs serve-ops` — operating `barca serve`: the run queue, stopping and restarting without losing work, the stop grace, a shared capacity, the run timeout
 - `barca docs incidents` — containing an incident: `barca pause` / `barca resume`, what scheduled runs and requests do with a paused asset
-- `barca docs server-mode` — one `barca serve` as the team's ledger: local runs read cache hits from it and post what they compute; `--server` runs `get`, `run`, `status`, `list`, `history`, `stats` there; `--local` leaves it out
+- `barca docs server-mode` — one `barca serve` as the team's ledger: `--ledger` runs read cache hits from it and post what they compute; `--server` runs `get`, `run`, `status`, `list`, `history`, `stats` there; `--local` leaves it out
 - `barca docs remote` — this machine's backup and read-through cache (S3, GCS, Azure), set with a few environment variables; sharing means a server (`barca docs server-mode`)
 - `barca docs backup` — metadata backups in the store, `barca state backups` / `barca state restore`, a server's backups
 - `barca docs telemetry` — report runs and steps to Datadog (`BARCA_TELEMETRY=datadog`), and

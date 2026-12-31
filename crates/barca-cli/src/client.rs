@@ -5,8 +5,8 @@
 //! same stdout, the same stderr lines and the same exit code, rendered by the same
 //! `barca_service::report` functions. `--local` ignores a configured server.
 //!
-//! Without `--server`, a configured server (`BARCA_SERVER`, else `[server] url`) is still the
-//! ledger: `get` and `run` run here and read and post through it ([`Server`] implements
+//! Without `--server`, a configured server (`BARCA_SERVER`, else `[server] url`) executes `get` and `run`.
+//! With `--ledger` they run here and read and post through it ([`Server`] implements
 //! `barca_service::ledger::LedgerTransport`), and `status`, `history` and `stats` answer from it.
 //! `--local` leaves the configured server untouched.
 //!
@@ -166,7 +166,7 @@ pub(crate) fn choose(flags: &ServerFlags) -> Result<Option<Server>, CliError> {
 }
 
 /// The configured server a command uses without `--server`: `None` with `--local` or when
-/// none is configured. `get` and `run` use it as their ledger; `status`, `history` and `stats`
+/// none is configured. `get --ledger` and `run --ledger` use it as their ledger; `status`, `history` and `stats`
 /// answer from it. Nothing is printed or sent here.
 pub(crate) fn configured(flags: &ServerFlags) -> Result<Option<Server>, CliError> {
     if flags.local || flags.server.is_some() {

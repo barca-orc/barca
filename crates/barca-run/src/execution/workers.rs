@@ -6,7 +6,10 @@ use super::*;
 /// The runtimes a run has, by the name a step's `invoke.runtime` gives: what
 /// [`start_workers`] registers under the loop. A plan that names any other is refused when
 /// the run is prepared ([`refuse_other_runtimes`]), before anything of the run exists.
-pub(super) const RUNTIMES: [&str; 1] = [barca_engine::runtime::python::RUNTIME];
+pub(super) const RUNTIMES: [&str; 2] = [
+    barca_engine::runtime::python::RUNTIME,
+    barca_engine::runtime::duckdb::RUNTIME,
+];
 
 /// Refuse a plan with a step of a runtime the run will not have: a usage error (exit 2),
 /// since running the same graph again cannot succeed with this barca.
@@ -256,6 +259,14 @@ pub(super) async fn start_workers(
     runtimes
         .add(barca_engine::runtime::python::RUNTIME, |events| {
             barca_engine::runtime::python::PythonPool::start(python_config, events)
+        })
+        .map_err(BarcaError::Other)?;
+    runtimes
+        .add(barca_engine::runtime::duckdb::RUNTIME, |events| {
+            Ok(barca_engine::runtime::duckdb::Pool::new(
+                events,
+                cfg.local_artifact_dir.clone().into(),
+            ))
         })
         .map_err(BarcaError::Other)?;
     debug_assert!(runtimes.names().eq(RUNTIMES));
@@ -1988,21 +1999,23 @@ mod runtime_tests {
         };
         let sql = serde_json::json!({"runtime": "duckdb", "content": {"sql": "select 1"}});
 
-        assert_eq!(RUNTIMES, ["python"]);
+        assert_eq!(RUNTIMES, ["python", "duckdb"]);
         refuse_other_runtimes(&plan_of([python("a"), python("b")])).expect("python runs");
 
-        let refused = refuse_other_runtimes(&plan_of([python("a"), sql.clone()])).unwrap_err();
+        refuse_other_runtimes(&plan_of([python("a"), sql])).expect("DuckDB runs");
+        let unknown = serde_json::json!({"runtime":"unsupported","content":{}});
+        let refused = refuse_other_runtimes(&plan_of([python("a"), unknown.clone()])).unwrap_err();
         assert!(matches!(refused, BarcaError::Usage(_)), "{refused:?}");
         assert_eq!(
             refused.to_string(),
-            "b is a step of the runtime 'duckdb', which this barca does not have \
-             (runtimes: python)"
+            "b is a step of the runtime 'unsupported', which this barca does not have \
+             (runtimes: python, duckdb)"
         );
-        let both = refuse_other_runtimes(&plan_of([sql.clone(), sql])).unwrap_err();
+        let both = refuse_other_runtimes(&plan_of([unknown.clone(), unknown])).unwrap_err();
         assert_eq!(
             both.to_string(),
-            "a is a step of the runtime 'duckdb', which this barca does not have \
-             (runtimes: python) (1 more step too)"
+            "a is a step of the runtime 'unsupported', which this barca does not have \
+             (runtimes: python, duckdb) (1 more step too)"
         );
     }
 }

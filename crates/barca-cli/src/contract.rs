@@ -51,7 +51,11 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "graph",
-        "local graph document syntax and execution capabilities may evolve",
+        "graph document syntax and execution capabilities may evolve",
+    ),
+    (
+        "graph --submit",
+        "submit a document to POST /dynamic without running it",
     ),
     (
         "evaluate",
@@ -276,6 +280,14 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     (
         "run --batch",
         "new in 0.32.0 (RFC-0013): batched partitions; the override's forms may change after field use",
+    ),
+    (
+        "get --ledger",
+        "Compute locally against a shared ledger and store",
+    ),
+    (
+        "run --ledger",
+        "Compute locally against a shared ledger and store",
     ),
     (
         "get --server",

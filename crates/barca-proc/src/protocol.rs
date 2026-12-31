@@ -136,7 +136,7 @@ pub struct SubmitItem {
 }
 
 /// Reference to a materialized artifact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ArtifactRef {
     /// Run-owned bytes pinned before the reusable artifact path is published.
     /// Internal transfer source; never an artifact identity or persisted path.

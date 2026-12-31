@@ -113,7 +113,7 @@ an internal load balancer), or through a proxy that admits the client's network.
 The [server-ledger design (RFC-0007)](/rfcs/0007-server-mode/) is accepted and implemented:
 the run contract over HTTP (#393), the CLI's `--server` (#394) and the ledger (#402). A laptop
 with `[server] url` (or `BARCA_SERVER`) pointing at this server and `[remote]` pointing at its
-store runs `barca get` locally, reads cache hits from the server's ledger and posts what it
+store can run `barca get --ledger` locally, read cache hits from the server’s ledger and post what it
 computes ([Server Mode](/reference/server-mode/)); `barca status`,
 `history` and `stats` answer from the server. `--local` runs against the laptop's own ledger
 and sends nothing. With a remote store the server backs its history up there, as described below.

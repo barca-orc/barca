@@ -30,9 +30,7 @@ pub enum NodeKind {
     Asset,
     /// `@sensor` — observes external state, returns `(updated: bool, output)`.
     Sensor,
-    /// `@task` — never cached, always re-runs; may appear anywhere in the DAG.
-    /// May depend on assets/sensors/tasks, but must not be upstream of an
-    /// asset or sensor (that would poison caching).
+    /// `@task` — never cached. Only ordering edges may leave a task.
     Task,
 }
 

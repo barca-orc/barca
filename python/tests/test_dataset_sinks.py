@@ -839,3 +839,45 @@ def test_dataset_sinks_on_object_stores(tmp_path, store):
     assert "holds files barca did not write" in report["error"]
     assert report["owed"] == 2, report
     assert objects(fs, f"{uri}/theirs") == ["data.csv"]
+
+
+@pytest.mark.parametrize("cutoff", [False, True])
+def test_recomputed_equal_bytes_leave_file_and_dataset_in_place(tmp_path, cutoff):
+    source = tmp_path / "pipeline.py"
+    for expr in ("1", "2 - 1", "2"):
+        source.write_text(f"""
+from barca import asset, sink
+
+@asset(cutoff={cutoff})
+@sink("out.json")
+@sink("published/", serializer="json")
+def report() -> dict:
+    return {{"n": {expr}}}
+""")
+        get(tmp_path, "report")
+        files = [tmp_path / "out.json", tmp_path / "published" / "part-0.jsonl"]
+        observed = [p.stat().st_mtime_ns for p in files]
+        if expr == "1":
+            before = observed
+        elif expr == "2 - 1":
+            assert observed == before
+        else:
+            assert all(json.loads(p.read_text()) == {"n": 2} for p in files)
+
+
+def test_disappearing_upstream_key_keeps_its_dataset(tmp_path):
+    source = tmp_path / "pipeline.py"
+    for keys in (["one", "two"], ["one"]):
+        source.write_text(f"""
+from barca import asset, partitions_from, sink
+@asset()
+def keys():
+    return {keys!r}
+
+@asset(partitions={{"k": partitions_from(keys)}})
+@sink("published/", serializer="json")
+def report(k):
+    return {{"key":k}}
+""")
+        get(tmp_path, "report")
+        assert json.loads((tmp_path / "published/k=two/part-0.jsonl").read_text()) == {"key": "two"}

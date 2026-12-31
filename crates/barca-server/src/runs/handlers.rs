@@ -116,7 +116,9 @@ async fn create_run(
     // A request naming a paused node says it means it (`--allow-paused`).
     if !request.allow_paused {
         let paused = barca_service::pauses::list(&state.config.resolved.db_path).await?;
-        if let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id)) {
+        if !paused.iter().any(|p| p.id == "*")
+            && let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id))
+        {
             return Err(ApiError::run(
                 barca_service::pauses::refused(id),
                 Context {
@@ -265,7 +267,9 @@ pub async fn replay_run(
     }
     if scope.tick.is_none() && !scope.allow_paused_targets {
         let paused = barca_service::pauses::list(&state.config.resolved.db_path).await?;
-        if let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id)) {
+        if !paused.iter().any(|p| p.id == "*")
+            && let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id))
+        {
             return Err(ApiError::run(
                 barca_service::pauses::refused(id),
                 context(command, &files),

@@ -63,7 +63,7 @@ class Started:
         self.err_path = team.a.parent / f"{name}.err"
         with self.err_path.open("w") as err:
             self.proc = subprocess.Popen(
-                [_find_binary(), *args],
+                [_find_binary(), *args, "--ledger"],
                 cwd=team.a,
                 env=env,
                 stdin=subprocess.DEVNULL,

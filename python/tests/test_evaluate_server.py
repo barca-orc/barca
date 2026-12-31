@@ -171,12 +171,12 @@ def test_an_evaluation_answers_with_the_targets_for_the_given_values(serve):
     assert server.get("/health")["capabilities"]["evaluate"] is True
     real_get(server)
 
-    status, answer = evaluate(server, ["validated"], {"raw_form": FORM})
+    status, answer = evaluate(server, ["validated"], {"threshold": 18, "raw_form": FORM})
     assert status == 200, answer
     assert answer["status"] == "success"
     assert answer["values"] == {"validated": REFUSED}
     assert answer["targets"] == {"validated": {"status": "success"}}
-    assert answer["steps_executed"] == 2  # normalised, validated; threshold is read
+    assert answer["steps_executed"] == 2  # normalised, validated; threshold is supplied
     assert answer["warnings"] == []
     assert answer["run_id"] and answer["elapsed_seconds"] >= 0
 
@@ -190,7 +190,7 @@ def test_an_evaluation_answers_with_the_targets_for_the_given_values(serve):
     assert answer["values"]["normalised"] == {"email": "ada@example.com", "age": 10}
 
     # The same values again: nothing is computed twice.
-    status, again = evaluate(server, ["validated"], {"raw_form": FORM})
+    status, again = evaluate(server, ["validated"], {"threshold": 18, "raw_form": FORM})
     assert status == 200 and again["steps_executed"] == 0, again
     assert again["values"] == {"validated": REFUSED}
 
@@ -249,7 +249,7 @@ def test_what_cannot_be_evaluated_is_refused(serve):
 
     # One value over 16 MiB.
     big = {"email": "x" * (17 * 1024 * 1024), "age": 1}
-    code, refused = evaluate(server, ["validated"], {"raw_form": big})
+    code, refused = evaluate(server, ["validated"], {"threshold": 18, "raw_form": big})
     assert code == 413 and refused["kind"] == "usage", refused
 
 
@@ -269,7 +269,7 @@ def test_a_node_given_twice_or_an_integer_that_would_be_rounded_is_refused(serve
     # Nothing ran for either.
     assert server.get("/history?triggered_by=evaluation")["runs"] == []
     # The largest integer that is kept exactly is taken as it is.
-    exact = b'{"targets": ["validated"], "given": {"threshold": 18446744073709551615}}'
+    exact = b'{"targets": ["validated"], "given": {"raw_form":{"email":"a@b","age":10},"threshold": 18446744073709551615}}'
     code, answer = post_raw(server, exact)
     assert code == 200 and answer["status"] == "success", answer
 
@@ -315,7 +315,9 @@ def test_a_name_that_matches_several_nodes_is_a_conflict(project, serve):
     # Its full id names one.
     real_get(server, "pipeline.py:validated")
     code, answer = server.request(
-        "POST", "/evaluate", {"targets": ["pipeline.py:validated"], "given": {"raw_form": FORM}}
+        "POST",
+        "/evaluate",
+        {"targets": ["pipeline.py:validated"], "given": {"threshold": 18, "raw_form": FORM}},
     )
     assert code == 200 and answer["values"] == {"pipeline.py:validated": REFUSED}, answer
 
@@ -342,8 +344,12 @@ def test_a_body_over_the_limit_of_the_route_is_refused_whole(serve):
         except OSError:
             pass
         answer = b""
-        while block := conn.recv(1 << 16):
-            answer += block
+        try:
+            while block := conn.recv(1 << 16):
+                answer += block
+        except ConnectionResetError:
+            # macOS may reset after the early 413. Still require the complete JSON below.
+            pass
     head, _, body = answer.partition(b"\r\n\r\n")
     assert head.startswith(b"HTTP/1.1 413"), head
     refused = json.loads(body)
@@ -506,7 +512,7 @@ def test_an_evaluation_leaves_the_projects_records_as_they_were(project, serve):
     before = _materializations(project)
 
     given = {"email": "markergiven-7f3a@example.com", "age": 10}
-    status, answer = evaluate(server, ["validated", "echoed"], {"raw_form": given})
+    status, answer = evaluate(server, ["validated", "echoed"], {"threshold": 18, "raw_form": given})
     assert status == 200, answer
     assert answer["values"]["echoed"] == {"marker": "returnedmark-7f3a"}
     evaluation = answer["run_id"]
@@ -669,7 +675,15 @@ def test_the_command_evaluates_on_a_server_and_prints_as_it_does_here(project, s
     elsewhere.mkdir()
     for cwd, where in [(elsewhere, ["--server", server.url]), (project, [])]:
         done = barca(
-            cwd, "evaluate", "validated", "normalised", "--given", f"raw_form=@{form}", *where
+            cwd,
+            "evaluate",
+            "validated",
+            "normalised",
+            "--given",
+            "threshold=18",
+            "--given",
+            f"raw_form=@{form}",
+            *where,
         )
         assert done.returncode == 0, done.stderr
         answer = json.loads(done.stdout)
@@ -719,7 +733,15 @@ def test_local_beside_a_running_server_evaluates_on_this_machine(project, serve,
     is not one of its runs, and `[server] given` (a server's rule) does not apply."""
     server = serve("--no-schedule")
     real_get(server)
-    done = barca(project, "evaluate", "validated", "--given", "raw_form=" + json.dumps(FORM))
+    done = barca(
+        project,
+        "evaluate",
+        "validated",
+        "--given",
+        "threshold=18",
+        "--given",
+        "raw_form=" + json.dumps(FORM),
+    )
     assert done.returncode == 0, done.stderr
     assert "serve.sock" in done.stderr, done.stderr
     assert len(server.get("/history?triggered_by=evaluation")["runs"]) == 1
@@ -729,6 +751,8 @@ def test_local_beside_a_running_server_evaluates_on_this_machine(project, serve,
         "evaluate",
         "validated",
         "--local",
+        "--given",
+        "threshold=18",
         "--given",
         'normalised={"email": "a@b", "age": 3}',
     )
@@ -843,7 +867,7 @@ def api(project, monkeypatch):
 
 def test_the_python_function_evaluates_here(project, api):
     assert barca(project, "get", "validated", "pipeline.py").returncode == 0
-    given = {"raw_form": FORM}
+    given = {"threshold": 18, "raw_form": FORM}
     assert api.evaluate("validated", "pipeline.py", given=given) == REFUSED
     assert api.evaluate(["validated"], "pipeline.py", given=given) == {"validated": REFUSED}
     several = api.evaluate(["normalised", "validated"], "pipeline.py", given=given)
@@ -868,7 +892,7 @@ def test_the_python_function_evaluates_here(project, api):
 def test_the_python_function_evaluates_on_a_server(project, serve, api, tmp_path):
     server = serve("--no-schedule")
     real_get(server)
-    given = {"raw_form": FORM}
+    given = {"threshold": 18, "raw_form": FORM}
     assert api.evaluate("validated", given=given, server=server.url) == REFUSED
     assert api.evaluate(["validated"], given=given, server=server.url) == {"validated": REFUSED}
     assert api.evaluate("validated", given={**given, "threshold": 5}, server=server.url) == REAL

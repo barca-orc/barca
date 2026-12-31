@@ -4,7 +4,7 @@ Usage: barca pause [OPTIONS] [TARGET]
 
 Arguments:
   [TARGET]
-          Node or file.py to pause; omit to list paused nodes and schedules
+          Node, file.py, sink=PATH or '*' for the whole graph; omit to list pauses
 
 Options:
       --downstream
@@ -41,6 +41,8 @@ Options:
           Show all command examples without running anything
 
 Examples:
+  barca pause sink=out.json --server      # pin this destination while its asset keeps computing
+  barca pause '*' --server                 # hold the whole graph; get returns existing assets
   barca pause clean --server               # scheduled runs skip clean until it is resumed
   barca pause clean --downstream --server  # clean and everything below it
   barca pause pipeline.py --server         # every node of the file

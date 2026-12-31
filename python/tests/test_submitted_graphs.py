@@ -324,3 +324,23 @@ def test_a_removed_operation_drops_its_graph_and_nothing_else(tmp_path):
         errors = server.get("/health")["load_errors"]
         assert [e["file"] for e in errors] == ["graph:g"], errors
         assert len(get(server, "flowers")) == 150
+
+
+def test_cli_submits_exact_document_without_running_it(tmp_path):
+    from .helpers import barca as cli, clean_env
+
+    root = make_project(tmp_path / "p", ops=IRIS_OPS)
+    path = Path.cwd() / "flowers.json"
+    path.write_text(json.dumps(iris_graph(), indent=2) + "\n")
+    with server_on(root) as server:
+        for flag in ("--submit", f"--submit={server.url}"):
+            done = cli(
+                path.parent, "graph", path.name, flag, env=clean_env(BARCA_SERVER=server.url)
+            )
+            assert done.returncode == 0, done.stderr
+            receipt = json.loads(done.stdout)
+            assert receipt["graph_id"] == "flowers" and receipt["nodes"] == 2
+            with urllib.request.urlopen(server.url + "/dynamic/" + receipt["revision"]) as response:
+                assert response.read() == path.read_bytes()
+        assert not server.get("/runs")["runs"]
+        assert get(server, "species") == EACH_50

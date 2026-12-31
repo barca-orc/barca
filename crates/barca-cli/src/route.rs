@@ -37,8 +37,6 @@ pub(crate) enum Named {
 pub(crate) enum Configured {
     /// Nothing: the command runs here against this machine's own records.
     No,
-    /// `get`, `run`: the command runs here, with the server as its ledger.
-    Ledger,
     /// The server answers the command.
     Answers,
     /// `sql`: as [`Named::Views`].
@@ -90,8 +88,8 @@ const fn local(name: &'static str) -> Route {
 /// Every command. The commands that take `--server` come first, in the order the usage error
 /// for the others names them.
 pub(crate) static ROUTES: &[Route] = &[
-    route("get", Named::Runs, true, Configured::Ledger, true),
-    route("run", Named::Runs, true, Configured::Ledger, true),
+    route("get", Named::Runs, true, Configured::Answers, true),
+    route("run", Named::Runs, true, Configured::Answers, true),
     route("status", Named::Runs, true, Configured::Answers, true),
     // It reads source only, never the database: nothing to wait for beside a server.
     route("list", Named::Runs, false, Configured::No, true),

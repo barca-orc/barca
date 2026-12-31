@@ -12,6 +12,12 @@ digests](../interfaces/materialization-digests.md).
 Approved changes to revision ordering and shared execution are separate in
 [approved ownership](current-state-and-execution.md).
 
+Server pauses can also name `*` or `sink=PATH`. The first holds every server asset
+at its existing result and skips ticks. The second holds writes to that declared
+destination while allowing its producer to refresh. Both use persistent pause rows
+and apply to subsequent plans until resumed. See
+[server pause tests](../../python/tests/test_serve_asset_pauses.py).
+
 ## Entities and state
 
 Entities are sensor observations, partition domains, computation identities and current

@@ -569,9 +569,13 @@ def test_a_configured_server_is_announced_once_and_bare_server_uses_it(tmp_path,
     assert out.stderr.count("[barca] server ") == 1
     # `--server` before the target is still bare, not a URL named `total`.
     assert _run(here, ["get", "--server", "total", "--json"]).returncode == 0
-    # Without --server the command runs here, against the configured server's ledger, which
-    # needs the server's store: this project has none, a usage error that names --local.
-    ledger = _run(here, ["get", "total", "--json"])
+    default = _run(here, ["get", "total", "-o", "value", "--json"])
+    assert default.returncode == 0, default.stderr
+    assert json.loads(default.stdout)["final_output"] == {"total": 6}
+    assert default.stderr.count("[barca] server ") == 1
+    assert not (here / ".barca").exists()
+    # Local computation against the server's ledger still requires a shared store.
+    ledger = _run(here, ["get", "total", "--ledger", "--json"])
     assert ledger.returncode == 2, ledger.stderr
     assert "--local" in ledger.stderr and "[remote]" in ledger.stderr
     # --local runs here and touches nothing on the server.

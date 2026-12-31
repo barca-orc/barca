@@ -304,12 +304,28 @@ pub(crate) async fn perform(
             )
             .await
         }
+        Request::Graph(graph) => {
+            let text = graph.read().map_err(|e| CliError::from_barca(e, ctx))?;
+            server.health(None).await?;
+            let request = server
+                .http
+                .request(reqwest::Method::POST, "/dynamic")?
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(text);
+            let (_, bytes) = server.send(request, "POST /dynamic").await?;
+            let receipt: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| server.unexpected("POST /dynamic", "expected a JSON receipt"))?;
+            if !receipt["graph_id"].is_string()
+                || !receipt["revision"].is_string()
+                || !receipt["nodes"].is_u64()
+            {
+                return Err(server.unexpected("POST /dynamic", "invalid graph receipt"));
+            }
+            barca_service::outln!("{receipt}");
+            Ok(())
+        }
         Request::Evaluate(request) => super::evaluate(server, request, ctx).await,
-        Request::Doctor(_)
-        | Request::Plan(_)
-        | Request::Graph(_)
-        | Request::State(_)
-        | Request::Serve(_) => {
+        Request::Doctor(_) | Request::Plan(_) | Request::State(_) | Request::Serve(_) => {
             unreachable!("only the commands a server has a route for reach here")
         }
     }
