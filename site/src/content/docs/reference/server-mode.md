@@ -639,7 +639,10 @@ with the usage error a local command prints. `--overview` reads
 page, as text and as JSON, both ways ([Partitions: Listing keys](/reference/partitions/#listing-keys-barca-status-node---keys---overview---grid---key)).
 
 `run -o value` on a parquet or pickle result prints the pointer, as locally. `barca.get(...,
-server=True)` reads the value from `GET /runs/{run_id}/output` (an unpartitioned target only).
+server=True)` streams the artifact from `GET /runs/{run_id}/output`. For a
+partitioned result it requests each listed key with `?partition=region%3Demea`
+and returns a mapping of keys to decoded values. Keyed reads require the run
+to remain in server memory. For large domains select a subset.
 With `partition=` it asks for the values instead (`-o value`): the selected keys' values read on
 the server, as JSON (a table as a list of row objects).
 

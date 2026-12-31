@@ -4265,6 +4265,11 @@ paths:
               schema: *id005
       description: Only a successful run of one target has a final output. Pickle is application/octet-stream.
       parameters: &id032
+      - name: partition
+        in: query
+        description: Exact key of a listed partition in a recent run. A successful keyed response includes X-Barca-Partitioned set to 1.
+        schema:
+          type: string
       - name: run_id
         in: path
         required: true

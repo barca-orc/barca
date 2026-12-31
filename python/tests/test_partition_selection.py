@@ -312,7 +312,7 @@ def test_dry_run_and_plan_report_the_same_selection(project, monkeypatch):
     )
 
 
-def test_server_runs_carry_the_selection(project):
+def test_server_runs_carry_the_selection(project, monkeypatch):
     server = Server(project, "--no-schedule")
     url = f"http://127.0.0.1:{server.port}"
     try:
@@ -352,6 +352,11 @@ def test_server_runs_carry_the_selection(project):
         assert counts(d)["notify"] == (1, 4)
         err = cli(project, "get", "total", "--partition", "retailer=r1", "--server", url, code=2)
         assert "'total' reads every key of 'margin'" in err.stderr
+        monkeypatch.setenv("BARCA_SERVER", url)
+        for _ in range(2):
+            margins = barca.get("margin")
+            assert set(margins) == {f"retailer=r{i}" for i in range(1, 6)}
+            assert all(value["retailer"] == key.split("=")[1] for key, value in margins.items())
         assert barca.get("margin", partition="retailer=r1", server=url) == {
             "retailer=r1": {"retailer": "r1", "margin": 60}
         }

@@ -11,6 +11,8 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Run partitioned DuckDB graphs with Parquet collection and file sinks, and
   submit references to approved SQL files. Reject stale ledger writes, remember
   confirmed uploads to write-only sinks and support managed deployment restarts.
+- Stream server artifacts to Python and return all listed partition keys from
+  a single remote run, including cache hits. Use `partition=` for larger domains.
 
 ### Breaking
 

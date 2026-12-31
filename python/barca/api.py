@@ -188,10 +188,13 @@ def _read_final_output(output: Any, server: "bool | str" = False, run_id: str | 
         and all(isinstance(v, dict) and "_barca_artifact" in v for v in output.values())
     ):
         if server:
-            raise BarcaError(
-                "a partitioned target's values cannot be read from a server yet; "
-                "get it on this machine (server=False)"
-            )
+            if not run_id:
+                raise BarcaError("the server returned no run ID for the partitioned result")
+            url = _server_url(server)
+            return {
+                key: _server_output(url, run_id, ref["_barca_artifact"]["format"], key)
+                for key, ref in output.items()
+            }
         return {key: _read_output(ref) for key, ref in output.items()}
     return _read_output(output, server, run_id)
 
@@ -229,24 +232,29 @@ def _server_url(server: "bool | str") -> str:
     return url.rstrip("/")
 
 
-def _server_output(url: str, run_id: str, fmt: str) -> Any:
+def _server_output(url: str, run_id: str, fmt: str, partition: str | None = None) -> Any:
     """A served run's final artifact, read from ``GET /runs/{run_id}/output``."""
     import tempfile
 
     from barca.client import _Connection  # barca.client imports BarcaError from here
 
     server = _Connection(url, timeout=300)
-    try:
-        body = server._send("GET", f"/runs/{run_id}/output")
-    except (BarcaError, OSError) as e:
-        raise BarcaError(
-            f"cannot read the output of run {run_id} from {server.base_url}: "
-            f"{server._redact(str(e))}"
-        ) from None
+    endpoint = f"/runs/{run_id}/output"
+    if partition is not None:
+        from urllib.parse import urlencode
+
+        endpoint += "?" + urlencode({"partition": partition})
     suffix = _FORMAT_EXTENSIONS.get(fmt, "")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"output{suffix}"
-        path.write_bytes(body)
+        try:
+            with path.open("wb") as dest:
+                server._send("GET", endpoint, dest=dest, partitioned=partition is not None)
+        except (BarcaError, OSError) as e:
+            raise BarcaError(
+                f"cannot read the output of run {run_id} from {server.base_url}: "
+                f"{server._redact(str(e))}"
+            ) from None
         return deserialize(str(path), fmt)
 
 

@@ -743,26 +743,42 @@ pub async fn events(
 pub async fn output(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let view = view(&state, &run_id).await?;
-    if matches!(view.run.status.as_str(), "pending" | "running") {
-        return Err(ApiError::Conflict(format!(
-            "run '{run_id}' has not finished\nWait for its `run_finished` event, then ask again."
-        )));
-    }
     let no_output = || {
         ApiError::NotFound(format!(
             "run '{run_id}' has no final output: only a successful run of one target has one"
         ))
     };
-    let live = state
-        .runs
-        .registry
-        .get(&run_id)
-        .and_then(|r| r.result.as_ref().and_then(|r| r.final_output.clone()));
+    let partition = query.get("partition");
+    let live = state.runs.registry.get(&run_id).and_then(|r| {
+        if r.status != RunStatus::Success {
+            return None;
+        }
+        let result = r.result.as_ref()?;
+        if let Some(key) = partition {
+            let keys = result.partitions.as_ref()?;
+            keys.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, output)| output.clone())
+        } else {
+            result.final_output.clone()
+        }
+    });
     let (path, format) = match live {
         Some(oref) => (oref.path, oref.format),
         None => {
+            let view = view(&state, &run_id).await?;
+            if matches!(view.run.status.as_str(), "pending" | "running") {
+                return Err(ApiError::Conflict(format!(
+                    "run '{run_id}' has not finished\nWait for its `run_finished` event, then ask again."
+                )));
+            }
+            if partition.is_some() {
+                return Err(ApiError::NotFound(format!(
+                    "run '{run_id}' has no listed output for this partition"
+                )));
+            }
             if view.run.outcome.as_ref().map(Outcome::status) != Some(OutcomeStatus::Success) {
                 return Err(no_output());
             }
@@ -796,7 +812,7 @@ pub async fn output(
         }
     };
     let read = path.clone();
-    let bytes = tokio::task::spawn_blocking(move || barca_service::packs::read(&read))
+    let reader = tokio::task::spawn_blocking(move || barca_service::packs::open(&read))
         .await
         .map_err(|e| ApiError::Barca(BarcaError::Other(e.to_string())))?
         .map_err(|e| {
@@ -805,7 +821,19 @@ pub async fn output(
             ))
         })?;
     let content_type = barca_service::artifact_format::content_type(&format);
-    Ok(([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response())
+    use tokio::io::AsyncReadExt;
+    let limit = reader.limit();
+    let file = tokio::fs::File::from_std(reader.into_inner()).take(limit);
+    let body =
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 65536));
+    let mut response = ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response();
+    if partition.is_some() {
+        response.headers_mut().insert(
+            "x-barca-partitioned",
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    Ok(response)
 }
 
 /// `GET /runs` — durable run history joined with this server's live runs: the runs in
