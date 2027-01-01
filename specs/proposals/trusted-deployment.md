@@ -1,7 +1,7 @@
 # Trusted client code deployment
 
 Status: unapproved remote service. The [operator workflow](../../crates/barca-cli/docs/server-mode.md#trusted-operator-deployments)
-implements single-host activation with optional managed drain and restart using trusted OS access, Python source
+implements single-host activation with optional managed drain and restart using local or SSH operator access, Python source
 snapshots and JSON result replay. It grants no HTTP deployment authority and
 provides no sandbox. The isolated remote service below remains unimplemented. This proposes an explicit exception to
 [DIRECTION.md](../../DIRECTION.md). Existing `POST /dynamic` accepts wiring for

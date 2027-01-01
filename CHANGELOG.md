@@ -8,6 +8,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Pull snapshots, check receipts and apply reviewed patches over SSH with
+  `python -m barca.deploy`. Reject managed graph loads, pulls and promotions after source drift.
+
 - Run partitioned DuckDB graphs with Parquet collection and file sinks, and
   submit references to approved SQL files. Reject stale ledger writes, remember
   confirmed uploads to write-only sinks and support managed deployment restarts.

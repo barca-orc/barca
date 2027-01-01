@@ -162,7 +162,16 @@ def test_versioned_server_owns_lock_refuses_legacy_writers_and_refreshes(project
         result = barca(repo, "get", "report", "--server", url, "-o", "value")
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == 42
-        assert (store / receipt["directory"] / "served.json").read_text() == "42"
+        active = store / receipt["directory"]
+        assert (active / "served.json").read_text() == "42"
+        (active / "helper.py").write_text("def value(): return 99\n")
+        drift = barca(repo, "get", "report", "--server", url, "-o", "value")
+        assert drift.returncode != 0
+        assert "activated snapshot" in drift.stderr + drift.stdout
+        (active / "helper.py").write_bytes((repo / "helper.py").read_bytes())
+        restored = barca(repo, "get", "report", "--server", url, "-o", "value")
+        assert restored.returncode == 0, restored.stderr
+        assert json.loads(restored.stdout) == 42
     finally:
         proc.terminate()
         proc.wait(timeout=30)
@@ -202,3 +211,91 @@ def test_remote_parent_local_step_and_verified_publication(project, tmp_path):
         assert report.returncode == 0, report.stderr
         assert json.loads(report.stdout)["steps_executed"] == 0
         assert (root / "served.json").read_text() == "6"
+
+
+def test_remote_pull_patch_retry_and_conflict(project, tmp_path, monkeypatch):
+    """Exercise both CLIs and the remote shell, substituting only SSH transport."""
+    import os
+
+    _, store, base = project
+    remote = tmp_path / "remote store"
+    store.rename(remote)
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'test "$1 $2 $3 $4 $5" = "-T -o BatchMode=yes -- operator"\n'
+        'test "$#" = 6\n'
+        'exec /bin/sh -c "$6"\n'
+    )
+    ssh.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+
+    def call(action, *args, success=True):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "barca.deploy",
+                action,
+                str(remote),
+                "--host",
+                "operator",
+                "--host-python",
+                sys.executable,
+                *args,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if success:
+            assert proc.returncode == 0, proc.stderr
+            return json.loads(proc.stdout)
+        assert proc.returncode != 0
+        return proc.stderr
+
+    checkout = tmp_path / "checkout"
+    assert call("pull", str(checkout)) == base
+    (checkout / "helper.py").write_text("def value(): return 12\n")
+    first = deploy.build(checkout, base, ["report"])
+    other = deploy.build(checkout, base, ["report"])
+    bundle = tmp_path / "candidate.json"
+    bundle.write_text(json.dumps(first))
+    reason = "operator's fix $(echo example)"
+    receipt = call("patch", str(bundle), "--reason", reason)
+    assert receipt["reason"] == reason and receipt["number"] == base["number"] + 1
+    assert receipt["results"]["report"] == deploy._digest(13)
+    assert call("patch", str(bundle), "--reason", reason) == receipt
+    bundle.write_text(json.dumps(other))
+    assert "stale parent" in call("patch", str(bundle), "--reason", reason, success=False)
+    assert call("current") == receipt
+    assert call("pull", "updated") == receipt
+    assert (tmp_path / "updated/helper.py").read_text() == "def value(): return 12\n"
+
+
+def test_active_source_drift_blocks_pull_and_promotion(project, tmp_path):
+    repo, store, head = project
+    candidate = deploy.build(repo, head, ["report"])
+    (store / head["directory"] / "helper.py").write_text("def value(): return 99\n")
+    with pytest.raises(ValueError, match="differ from the activated snapshot"):
+        deploy.pull(store, tmp_path / "checkout")
+    with pytest.raises(ValueError, match="differ from the activated snapshot"):
+        deploy.promote(store, candidate, "patch", "drift")
+    assert deploy.current(store) == head
+    assert not (tmp_path / "checkout").exists()
+
+
+def test_candidate_cannot_change_configuration_during_replay(project, monkeypatch):
+    repo, store, head = project
+    candidate = deploy.build(repo, head, ["report"])
+    verify = deploy._verify_results
+
+    def change_config(work, bundle):
+        verify(work, bundle)
+        (work / "barca.toml").write_text("# edited during replay\n")
+
+    monkeypatch.setattr(deploy, "_verify_results", change_config)
+    with pytest.raises(ValueError, match="source or configuration"):
+        deploy.promote(store, candidate, "patch", "drift")
+    assert deploy.current(store) == head

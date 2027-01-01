@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -286,6 +287,19 @@ def _verify_results(work: Path, bundle: dict) -> None:
                 )
 
 
+def _active_manifest(db: sqlite3.Connection, store: Path, head: dict) -> dict:
+    row = db.execute("SELECT bundle FROM activations WHERE number=?", (head["number"],)).fetchone()
+    manifest = json.loads(row[0])["manifest"]
+    work = store / head["directory"]
+    if (
+        _digest(manifest) != head["digest"]
+        or _sources(work) != manifest["files"]
+        or (work / "barca.toml").read_bytes()
+    ):
+        raise ValueError("deployment files differ from the activated snapshot")
+    return manifest
+
+
 def promote(store: Path, bundle: dict, kind: str, reason: str, *, restart: bool = False) -> dict:
     """Commit the generation and its result provenance under one compare-and-swap."""
     if kind not in {"release", "patch"} or not reason.strip():
@@ -320,11 +334,7 @@ def promote(store: Path, bundle: dict, kind: str, reason: str, *, restart: bool 
                     raise ValueError("graph does not match source snapshot")
                 if head["number"]:
                     old = store / head["directory"]
-                    old_graph = json.loads(
-                        db.execute(
-                            "SELECT bundle FROM activations WHERE number=?", (head["number"],)
-                        ).fetchone()[0]
-                    )["manifest"]["graph"]
+                    old_graph = _active_manifest(db, store, head)["graph"]
                     if kind == "patch" and _ids(graph) != _ids(old_graph):
                         raise ValueError("a patch must preserve the deployed node IDs and kinds")
                     # A publication row can refer to a relative path in the project.
@@ -347,8 +357,8 @@ def promote(store: Path, bundle: dict, kind: str, reason: str, *, restart: bool 
                             if _ids(graph).get(pin["node_id"].split("[", 1)[0]) != "asset":
                                 raise ValueError("release would remove a pinned asset")
                 _verify_results(work, bundle)
-                if _sources(work) != manifest["files"]:
-                    raise ValueError("candidate changed its own source")
+                if _sources(work) != manifest["files"] or (work / "barca.toml").read_bytes():
+                    raise ValueError("candidate changed its own source or configuration")
                 cursor = db.execute(
                     "INSERT INTO activations(request,payload,receipt,bundle) VALUES(?,?,?,?)",
                     (bundle["request"], payload, "{}", _encode(bundle)),
@@ -376,20 +386,58 @@ def promote(store: Path, bundle: dict, kind: str, reason: str, *, restart: bool 
                 raise
 
 
-def pull(store: Path, dest: Path) -> dict:
+def snapshot(store: Path) -> dict:
     with _database(store) as db, db:
         db.execute("BEGIN")
         head = _head(db)
         if not head["number"]:
             raise ValueError("no active deployment")
-        bundle = json.loads(
-            db.execute(
-                "SELECT bundle FROM activations WHERE number=?", (head["number"],)
-            ).fetchone()[0]
-        )
+        return {"head": head, "manifest": _active_manifest(db, store, head)}
+
+
+def _checkout(snapshot_data: dict, dest: Path) -> dict:
+    head = snapshot_data["head"]
+    manifest = snapshot_data["manifest"]
+    if _digest(manifest) != head["digest"]:
+        raise ValueError("snapshot does not match the deployment receipt")
     dest.mkdir()
-    _write(dest, bundle["manifest"]["files"])
+    try:
+        _write(dest, manifest["files"])
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     return head
+
+
+def pull(store: Path, dest: Path) -> dict:
+    return _checkout(snapshot(store), dest)
+
+
+def _remote(args: argparse.Namespace) -> dict:
+    """Use the operator's SSH session. The host runs the same activation checks."""
+    if not args.store.is_absolute() or not args.host.strip() or args.host.startswith("-"):
+        raise ValueError("expected an SSH host and an absolute remote store path")
+    action = "snapshot" if args.action == "pull" else args.action
+    command = [args.host_python, "-I", "-m", "barca.deploy", action, str(args.store)]
+    data = b""
+    if action == "patch":
+        data = _encode(_read(args.bundle))
+        command.extend(["-", f"--reason={args.reason}"])
+        if args.restart:
+            command.append("--restart")
+    # SSH runs its command through a remote shell. Quote every argument and
+    # keep the candidate (including source and values) on standard input.
+    response = subprocess.run(
+        ["ssh", "-T", "-o", "BatchMode=yes", "--", args.host, shlex.join(command)],
+        input=data,
+        stdout=subprocess.PIPE,
+    )
+    if response.returncode:
+        raise ValueError("remote deployment command failed. Check current before retrying.")
+    result = json.loads(response.stdout)
+    if not isinstance(result, dict):
+        raise ValueError("invalid response from deployment host")
+    return _checkout(result, args.directory) if action == "snapshot" else result
 
 
 def _launch(store: Path, args: list[str], fd: int) -> subprocess.Popen:
@@ -398,19 +446,18 @@ def _launch(store: Path, args: list[str], fd: int) -> subprocess.Popen:
         if not head["number"]:
             raise ValueError("no active deployment")
         work = store / head["directory"]
-        manifest = json.loads(
-            db.execute(
-                "SELECT bundle FROM activations WHERE number=?", (head["number"],)
-            ).fetchone()[0]
-        )["manifest"]
-        if _sources(work) != manifest["files"] or (work / "barca.toml").read_bytes():
-            raise ValueError("deployment files differ from the activated snapshot")
+        manifest = _active_manifest(db, store, head)
+        # Match the compact UTF-8 serialization of a Rust BTreeMap in Sources.
+        sources = json.dumps(
+            manifest["files"], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+        identity = f"{head['number']}:{hashlib.sha256(sources).hexdigest()}"
         binary = _find_binary()
         return subprocess.Popen(
             [binary, "serve", *args],
             cwd=work,
             pass_fds=(fd,),
-            env=dict(_environment(), BARCA_DEPLOYMENT=str(head["number"])),
+            env=dict(_environment(), BARCA_DEPLOYMENT=identity),
         )
 
 
@@ -455,8 +502,11 @@ def serve(store: Path, args: list[str]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ["current", "release", "build", "patch", "pull", "serve"]:
+    for name in ["current", "release", "build", "patch", "pull", "snapshot", "serve"]:
         cmd = commands.add_parser(name)
+        if name in {"current", "pull", "patch"}:
+            cmd.add_argument("--host", help="trusted deployment host or SSH alias")
+            cmd.add_argument("--host-python", help="remote Python with Barca installed")
         if name != "build":
             cmd.add_argument("store", type=Path)
         if name in {"release", "build", "pull"}:
@@ -479,7 +529,14 @@ def main() -> None:
             cmd.add_argument("--no-schedule", action="store_true")
     a = parser.parse_args()
     try:
-        if a.action == "build":
+        if getattr(a, "host_python", None) and not a.host:
+            raise ValueError("--host-python requires --host")
+        if getattr(a, "host", None) is not None:
+            a.host_python = a.host_python or "python3"
+            result = _remote(a)
+        elif a.action == "snapshot":
+            result = snapshot(a.store)
+        elif a.action == "build":
             result = build(
                 a.directory,
                 _read(a.parent),

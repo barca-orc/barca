@@ -1059,8 +1059,32 @@ python -m barca.deploy release /srv/store ./repo --reason "reviewed release"
 python -m barca.deploy serve /srv/store --port 8274
 ```
 
-On the host, export the active source and receipt. Transfer both to the client
-through your existing trusted channel. Edit the checkout and build a candidate.
+From an operator machine, use an SSH alias with noninteractive access to the
+host. Install Barca in the host interpreter. Use an absolute remote store path
+and pass `--host-python /srv/venv/bin/python` if `python3` on that host does
+not have Barca installed. The remote command uses isolated Python mode.
+Project HTTP tokens grant no SSH access.
+
+Pull the current sources and receipt together. Edit the checkout, build locally,
+review the candidate and submit it for host verification.
+
+```sh
+python -m barca.deploy pull /srv/store checkout --host production > parent.json
+# Edit checkout, then build and review patch.json before applying it.
+python -m barca.deploy build checkout --parent parent.json --target report > patch.json
+python -m barca.deploy patch /srv/store patch.json --host production --restart --reason "incident 123"
+python -m barca.deploy current /srv/store --host production
+```
+
+The bundle travels on SSH standard input. The host verifies the original
+parent, replays results and allocates the deployment number. If the connection
+drops, check the current receipt and retry the identical patch file and reason.
+A source edit inside the active generation blocks graph loads, pull and activation until the
+operator restores the recorded files. `python -m barca.deploy snapshot /srv/store`
+exports the receipt and recorded manifest from a consistent deployment.
+
+For manual transfer, export the active source and receipt on the host, then
+transfer both to the client through a trusted channel. Edit and build there.
 
 ```sh
 python -m barca.deploy pull /srv/store checkout > parent.json
