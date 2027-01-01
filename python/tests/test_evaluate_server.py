@@ -211,9 +211,28 @@ def test_a_failed_step_is_an_answer_with_status_failed(serve):
 def test_evaluation_never_publishes_computed_assets(project, serve):
     pipeline = project / "pipeline.py"
     pipeline.write_text(
-        PIPELINE + "\nfrom barca import sink\n"
-        'sink("intermediate.json", asset=normalised)\n'
-        'sink("published.json", asset=validated, server_only=True)\n'
+        """
+from barca import asset, sink
+
+@asset()
+def raw_form():
+    return {"age": 40}
+
+@asset()
+def threshold():
+    return 18
+
+@asset(inputs={"raw_form": raw_form})
+def normalised(raw_form):
+    return raw_form["age"]
+
+@asset(inputs={"age": normalised, "threshold": threshold})
+def validated(age, threshold):
+    return {"ok": age >= threshold, "errors": [] if age >= threshold else ["age"]}
+
+sink("intermediate.json", asset=normalised)
+sink("published.json", asset=validated, server_only=True)
+"""
     )
     server = serve("--no-schedule")
     for expected_steps in (2, 0):
@@ -922,7 +941,7 @@ def test_configured_evaluation_and_local_override(tmp_path, serve, api, monkeypa
         "@asset\ndef raw_form(): return {}\n"
         "@asset\ndef threshold(): return 0\n"
         "@asset(inputs={'raw_form': raw_form, 'threshold': threshold})\n"
-        "def validated(raw_form, threshold): return 'local'\n"
+        "def validated(raw_form, threshold): return 'local' if raw_form['age'] < threshold else 'ok'\n"
     )
     assert api.evaluate("validated", given=given, server=False) == "local"
     for flags, deployed in [((), True), (("--local",), False)]:

@@ -33,7 +33,7 @@ const DELIBERATE: &[(&str, &str, &str)] = &[
     (
         "site/src/content/docs/recipes/ordering-only-deps.md",
         "seed_data",
-        "migrate",
+        "rows",
     ),
     // The CLI contract fixture: one unused input, so the schemas show a filled `warnings`.
     ("python/tests/test_cli_contract.py", "report", "rows"),
