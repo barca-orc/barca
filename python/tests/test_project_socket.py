@@ -12,6 +12,7 @@ import stat
 import time
 import urllib.error
 import urllib.request
+from contextlib import chdir
 from pathlib import Path
 
 import pytest
@@ -81,7 +82,9 @@ def test_serve_opens_an_owner_only_socket_and_removes_it_when_it_stops(project, 
 
     # The same API answers on it, with no TCP involved.
     with socket.socket(socket.AF_UNIX) as client:
-        client.connect(str(path))
+        # An xdist temp directory can exceed macOS's Unix socket path limit.
+        with chdir(path.parent):
+            client.connect(path.name)
         client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         answer = b""
         while chunk := client.recv(65536):
@@ -302,7 +305,8 @@ def test_a_socket_that_accepts_and_never_answers_is_ignored_with_a_warning(proje
     assert barca(project, "get", "total", "--local").returncode == 0
     path = sock(project)
     with socket.socket(socket.AF_UNIX) as silent:
-        silent.bind(str(path))
+        with chdir(path.parent):
+            silent.bind(path.name)
         silent.listen(4)
         began = time.monotonic()
         done = barca(project, "status", "--json")

@@ -212,7 +212,9 @@ def same(windowed: dict, whole: dict, beside: bool = False) -> None:
     # window. Prove that preparation really split, rather than relying on a later split.
     assert max(windowed["preparations"]) <= windowed["window_limit"]
     assert max(whole["preparations"]) > max(windowed["preparations"])
-    assert len(windowed["preparations"]) > len(whole["preparations"])
+    # Downstream keys become ready in timing-dependent groups. Compare work covered,
+    # since the total fragment count can coincide even when the first load split.
+    assert sum(windowed["preparations"]) == sum(whole["preparations"])
     for part in ("code", "progress", "calls", "batches", "rows", "artifacts"):
         assert windowed[part] == whole[part], part
     documents = [dict(ran["document"]) for ran in (windowed, whole)]

@@ -194,7 +194,26 @@ linux_only = pytest.mark.skipif(
 def test_a_backlog_of_small_uploads_goes_through_several_processes_and_all_are_confirmed(
     project, stub
 ):
-    doc = _result(project.get())
+    # Keep requests pending until another process is serving them too. A fixed
+    # response delay alone can drain the queue before the helper sees a backlog.
+    stub.call("/_hold?key=/artifacts/pipeline.py--part/")
+    run = project.start()
+    try:
+        try:
+            wait_until(
+                lambda: stub.stats()["held"] > 64,
+                "more uploads than one helper can serve at once",
+                timeout=SERVE,
+                proc=run,
+            )
+        finally:
+            stub.call("/_release")
+        out, err = run.communicate(timeout=SERVE)
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.wait(timeout=30)
+    doc = _result(subprocess.CompletedProcess(run.args, run.returncode, out, err))
     assert doc.get("uploads") is None, doc.get("uploads")
     assert _stored_parts(stub) == KEYS
     assert (project.recorded(), project.pending()) == (KEYS, 0)
