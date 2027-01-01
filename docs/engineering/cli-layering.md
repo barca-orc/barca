@@ -51,7 +51,7 @@ the test fails when this copy is out of date.
 | `get` | runs there | runs there | answers | runs here |
 | `run` | runs there | runs there | answers | runs here |
 | `status` | runs there | runs there | answers | runs here |
-| `list` | runs there | not used | not used | runs here |
+| `list` | runs there | not used | answers | runs here |
 | `history` | runs there | runs there | answers | runs here |
 | `stats` | runs there | runs there | answers | runs here |
 | `logs` | runs there | runs there | answers | runs here |
@@ -63,7 +63,7 @@ the test fails when this copy is out of date.
 | `pin` | runs there | runs there | answers | runs here |
 | `unpin` | runs there | runs there | answers | runs here |
 | `gc` | runs there | runs there | not used | runs here |
-| `evaluate` | runs there | runs there | not used | runs here |
+| `evaluate` | runs there | runs there | answers | runs here |
 | `doctor` | checked too | not used | checked too | runs here |
 | `history --reconcile` | usage error (records a run here) | not used | not used | runs here |
 | `history --keys` | usage error (reads this machine's database) | not used | not used | runs here |

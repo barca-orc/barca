@@ -43,7 +43,7 @@ Reject missing inputs before admitting a run, naming the missing node and its re
 **Refusing.** A request is refused as a usage error, naming the node and the rule, before
 anything runs, when:
 
-- a slice node is not an asset, is partitioned, reads a `collect()`, is batched, has a sink,
+- a slice node is not an asset, is partitioned, reads a `collect()`, is batched,
   is `deterministic=False`, is `freshness=Manual`, or is pinned;
 - a given node is not an unpartitioned asset, or writes pickle (declared, or by its latest
   recorded result), text or yaml; or the value's format is not the node's (JSON rows for a
@@ -69,9 +69,9 @@ ledger, no store and no backup, so nothing of an evaluation is uploaded or poste
 project's metadata database and artifact directory are read and not written. On this machine
 that is everything; `barca history` does not list an evaluation.
 
-**No effect outside the scratch.** The run writes no sink: its sinks mode is off whatever the
-project's is, so the sink of a held node (which a cache hit would otherwise publish again,
-the scratch having no record that it was published) is left as the project's runs left it.
+**No effect outside the scratch.** Sinks are terminal publications outside the
+evaluation slice. Assets with sinks can be evaluated. Every evaluation disables
+publication from given inputs, computed assets and cache hits, on a server or locally.
 It reports to no telemetry integration, whatever the environment and `barca.toml` switch on:
 no Slack post, no Datadog trace of the run or of a step, no notification state. On a server
 too.
@@ -180,6 +180,7 @@ evaluation.
 
 [The command](../../python/tests/test_evaluate.py):
 `test_a_sink_of_a_given_input_is_never_written`,
+`test_evaluation_never_publishes_computed_assets`,
 `test_an_evaluation_reports_to_no_telemetry_integration`,
 `test_an_explicit_input_is_independent_of_refresh`,
 `test_an_inline_value_is_split_at_the_first_equals_sign_only`,

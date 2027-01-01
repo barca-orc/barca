@@ -17,7 +17,7 @@ Options:
           Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form)
 
       --env <ENV>
-          Read the other inputs from this environment's results
+          Use this environment's evaluation scratch space
 
       --timeout <SECONDS>
           Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)
@@ -51,7 +51,7 @@ Examples:
   barca evaluate validated --given raw_form=@form.json --env staging   # use that environment’s scratch space
   barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
   barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
-  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)
+  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code; values are sent as JSON (experimental)
   barca evaluate validated --given raw_form=@form.json --server --queue first   # ahead of every run waiting in the server's queue ([server] queue_first)
   barca evaluate validated --given raw_form=@form.json --local   # on this machine, though a `barca serve` is running in this project
 

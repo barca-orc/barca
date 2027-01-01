@@ -338,8 +338,9 @@ def get(
     target: with a file only it raises :class:`BarcaError` (``kind == "usage"``).
     Without ``partition``, a target of more than 1000 keys raises :class:`BarcaError`: a
     run lists only the keys it computed then, so select the keys to read.
-    With ``server=``, the values are read on the server and come back as JSON (a table as a
-    list of row objects).
+    With an explicit ``partition=`` selection, remote values come back as JSON rows for
+    tables. Otherwise Python streams each listed artifact from the server and decodes it
+    locally.
 
     By default a configured server runs the command. Pass ``server=False`` for local execution.
     ``sinks="off"`` disables publication for this run.
@@ -390,7 +391,7 @@ def evaluate(
     targets: "str | list[str]",
     *files: str,
     given: "dict[str, Any]",
-    server: bool | str = False,
+    server: bool | str | None = None,
     queue: str | None = None,
     timeout: "int | float | None" = None,
 ) -> Any:
@@ -413,10 +414,11 @@ def evaluate(
     ``timeout=`` is how long it may take, in seconds (default 60, ``--timeout``): past it
     the evaluation is cancelled and :class:`BarcaError` is raised (``kind == "infra"``).
 
-    ``server=True`` evaluates on the configured barca server (``BARCA_SERVER`` or
-    ``[server] url``), ``server="https://..."`` on that one, against its deployed code and
-    results; files are then optional. The server must list each given node under
-    ``[server] given`` in its barca.toml, or it refuses (``kind == "usage"``). There the
+    By default a configured server receives the given values and evaluates its deployed
+    code. Files are optional there. Use ``server=False`` to stay local, ``server=True`` to
+    require a configured server or ``server="https://..."`` to choose one.
+    The server must list each given node under ``[server] given`` in its barca.toml,
+    or it refuses (``kind == "usage"``). There the
     evaluation is a run in the server's queue: ``queue="first"`` puts it ahead of every
     waiting run where the server allows it (``--queue``).
     """
@@ -439,7 +441,11 @@ def evaluate(
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(value, handle, allow_nan=False)
             args += ["--given", f"{node}=@{path}"]
-        result = _exec(args + _server_args(server))
+        if server is False or (server is None and "BARCA_WORKER" in os.environ):
+            args.append("--local")
+        elif server is not None:
+            args += _server_args(server)
+        result = _exec(args)
     values = result.get("values", {})
     return values if several else values.get(names[0])
 
@@ -493,7 +499,7 @@ def run(
     ``with_upstream=True`` lets it compute a fan-in the selected keys read. ``server=`` runs it
     on a barca server, and ``batch=`` overrides ``batch=``, as for :func:`get`.
 
-    A partitioned task returns a dict of partition key to value (tables as JSON rows),
+    A partitioned task returns a dict of partition key to decoded value,
     as ``get`` does. A large partition summary requires selecting keys with ``partition=``.
     Returns the value of the target task, or its keyed values when partitioned.
     """

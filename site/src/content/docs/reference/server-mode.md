@@ -85,7 +85,7 @@ What that means for `get` and `run`:
 
 `--local` runs any of these in the command's own process, as before the socket existed. It
 still shares the database lock with the server, so behind a busy server it can wait.
-`--server URL` names a server explicitly and is unchanged. For `get` and `run`, a configured server (`BARCA_SERVER`, then `[server] url`) takes precedence over the socket. Other socket-aware commands check the socket first.
+`--server URL` names a server explicitly and is unchanged. For `get`, `run` and `evaluate`, a configured server (`BARCA_SERVER`, then `[server] url`) takes precedence over the socket. Other socket-aware commands check the socket first.
 
 **No token.** The socket is owner-only (mode `0600`). A command sent over it needs no `BARCA_SERVER_TOKEN`, even when the server has project
 tokens on, because a user who can open the socket can already write the database beside it.
@@ -202,8 +202,8 @@ The server is an ordinary `barca serve` of the project with the same `[remote]` 
 - `--server` and `--local` apply to `get`, `run`, `status`, `list`, `history`, `stats`, `logs`,
   `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `evaluate` and `doctor`. `plan`, `graph`,
   `state`, `serve`, `tokens`, `docs` and `version` always run on this machine;
-  `--server` or `--local` on them is a usage error. `barca list` without `--server` reads this
-  machine's files. `barca sql` runs a query over results on this machine: a server only says
+  `--server` or `--local` on them is a usage error. `barca list` shows the configured
+  server’s nodes by default. Use `barca list --local` for this machine’s files. `barca sql` runs a query over results on this machine: a server only says
   which results its views read ([barca sql: With a server](/reference/cli/sql/#with-a-server)). The server never runs SQL
   over results or files; a query over barca's own tables alone it answers itself.
   `doctor` runs its checks here and, with a server (configured, or `--server`), checks the

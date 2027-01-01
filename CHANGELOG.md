@@ -8,6 +8,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Allow `evaluate` to compute assets that have sinks. Evaluation keeps publication off
+  for both newly computed and cached results, locally and on a server.
+
 - Clarify content-based refresh and graph and destination holds in CLI help. Update the
   site, Python reference and examples to use sensor observations and order tasks explicitly.
 
@@ -22,6 +25,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Report a busy metadata file during scheduled WAL maintenance and retry on the next check.
 
 ### Breaking
+
+- `barca list` shows deployed nodes by default with a configured server. Use `--local` for local files.
+- A configured server now receives `evaluate` inputs by default, including values
+  supplied from files. Use `--local` or Python `server=False` to keep them local.
 
 - Upgrade both sides of `--ledger` together. Clients now require the server to confirm a matching graph digest. Older pending posts without a digest cannot be replayed.
 - Asset consumers now use output bytes by default. Set `cutoff=False` for run-hash dependencies and same-phase planning. Existing downstream steps can miss once and predictions can be unknown until the producer completes.

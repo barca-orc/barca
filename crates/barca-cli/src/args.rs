@@ -103,7 +103,7 @@ pub(crate) struct ServerFlags {
     /// Run this command on a barca server (`barca serve`) and print its result here: the URL
     /// given, or with no URL the configured one (BARCA_SERVER, else [server] url in
     /// barca.toml). Without it, a `barca serve` running in this project is used the same way
-    /// (found by its socket under .barca/); get, run, status, history, stats and logs are answered by a
+    /// (found by its socket under .barca/); get, run, evaluate, list, status, history, stats and logs are answered by a
     /// configured server, and sql resolves its views from it (the query always runs here)
     #[arg(
         long,
@@ -327,7 +327,7 @@ Examples:
   barca evaluate validated --given raw_form=@form.json --env staging   # use that environment’s scratch space
   barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
   barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
-  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)
+  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code; values are sent as JSON (experimental)
   barca evaluate validated --given raw_form=@form.json --server --queue first   # ahead of every run waiting in the server's queue ([server] queue_first)
   barca evaluate validated --given raw_form=@form.json --local   # on this machine, though a `barca serve` is running in this project
 
@@ -948,7 +948,7 @@ pub(crate) enum Cli {
         pretty: bool,
         /// Environment name (separates cache/state per environment)
         #[arg(long)]
-        #[arg(help = "Read the other inputs from this environment's results", long_help = None)]
+        #[arg(help = "Use this environment's evaluation scratch space", long_help = None)]
         env: Option<String>,
         /// How long the evaluation may take, in seconds (a fraction is allowed; at most
         /// 86400). Past it the evaluation is cancelled and the command fails (exit 3). On a

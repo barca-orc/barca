@@ -92,7 +92,7 @@ pub(crate) static ROUTES: &[Route] = &[
     route("run", Named::Runs, true, Configured::Answers, true),
     route("status", Named::Runs, true, Configured::Answers, true),
     // It reads source only, never the database: nothing to wait for beside a server.
-    route("list", Named::Runs, false, Configured::No, true),
+    route("list", Named::Runs, false, Configured::Answers, true),
     route("history", Named::Runs, true, Configured::Answers, true),
     route("stats", Named::Runs, true, Configured::Answers, true),
     route("logs", Named::Runs, true, Configured::Answers, true),
@@ -104,9 +104,7 @@ pub(crate) static ROUTES: &[Route] = &[
     route("pin", Named::Runs, true, Configured::Answers, true),
     route("unpin", Named::Runs, true, Configured::Answers, true),
     route("gc", Named::Runs, true, Configured::No, true),
-    // Experimental. A configured server is not used unless it is named: without `--server`
-    // the evaluation reads this machine's own results.
-    route("evaluate", Named::Runs, true, Configured::No, true),
+    route("evaluate", Named::Runs, true, Configured::Answers, true),
     route("doctor", Named::Checks, false, Configured::Checks, true),
     // It records a run in this machine's history.
     Route {

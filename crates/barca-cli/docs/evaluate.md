@@ -116,8 +116,8 @@ A given value is a pin that lasts one request (`barca docs pins`):
 - **Several targets are one evaluation**: a node two targets read is computed once.
 - **Nothing changes for anyone else.** No pin is recorded, no run of the project reads the
   given value or a result computed from it, and a schedule's tick is unaffected.
-- **Nothing leaves the scratch.** No `@sink` is written, of a node computed (one with a sink
-  is refused) or of a supplied input: an evaluation runs with sinks off whatever
+- **Nothing leaves the scratch.** An asset may have sinks. Evaluating it never publishes
+  those destinations, including on a scratch cache hit. Sinks stay off whatever
   `--sinks`, `BARCA_SINKS` or barca.toml say. Nothing is sent to a telemetry integration,
   whatever `BARCA_TELEMETRY`, `BARCA_SLACK_WEBHOOK_URL` and the `DD_*` variables switch on:
   no Slack post for a failed evaluation, no Datadog trace of the run or of a step. On a
@@ -130,7 +130,7 @@ and the rule, and nothing runs.
 
 | Refused | Why |
 |---|---|
-| A node of the slice that is a task or a sensor, is partitioned, reads a `collect()`, is batched, has a sink, or is `deterministic=False` | The slice must be a function of its inputs with no effect outside the run; partitions are not designed yet |
+| A node of the slice that is a task or a sensor, is partitioned, reads a `collect()`, is batched, or is `deterministic=False` | The slice must be a function of its inputs with no effect outside the run; partitions are not designed yet |
 | A node of the slice with `freshness=Manual`, or one that is pinned | It is read as it was last computed (or as pinned) whatever is given; `barca unpin NODE` removes a pin |
 | A given node that is not an unpartitioned asset | Only an unpartitioned asset can be given a value |
 | A given node that writes pickle (declared, or by its latest recorded result), text or yaml | Loading a pickle a caller sent runs the code it names; a value is given as json, parquet or csv |
@@ -204,7 +204,7 @@ out = barca.evaluate(["validated", "risk_score"], "pipeline.py", given=given)
 out["risk_score"]  # 0.9
 ```
 
-`barca.evaluate(targets, *files, given, server=False, queue=None, timeout=None)` runs the
+`barca.evaluate(targets, *files, given, server=None, queue=None, timeout=None)` runs the
 command. A `str` target returns the value; a list returns a dict of target to value, a list of
 one included. Each given value is written with `json.dump(allow_nan=False)`: NaN and infinity
 raise `ValueError`, and so do an empty `given` and an empty list of targets. A failed step
@@ -220,11 +220,10 @@ barca evaluate validated --given raw_form=@form.json --given blocked_domains=@do
 barca evaluate validated pipeline.py --given raw_form=@form.json --given blocked_domains=@domains.json --local
 ```
 
-With `--server` the evaluation runs on that server, against its deployed code and its recorded
-results; files are optional. In a project whose own `barca serve` is running, the command goes
-to it by its socket, as `get` does; `--local` evaluates in this process instead. A server that
-is only configured (`BARCA_SERVER`, `[server] url`) is **not** used without `--server`: the
-evaluation then runs on this machine. A server that does not report `capabilities.evaluate` in
+By default, a configured server (`BARCA_SERVER` or `[server] url`) receives the supplied
+values and evaluates them against its deployed code. Files are optional. Without a URL,
+the command uses the project server socket if available. Use `--local` or Python
+`server=False` to keep all supplied values on this machine and bypass both routes. A server that does not report `capabilities.evaluate` in
 `GET /health` (an older barca) is refused before anything is sent.
 
 A server lets a node be given only if its barca.toml lists it:
@@ -364,7 +363,7 @@ the memory of the server that accepted the request. So:
 
 ## Limitations
 
-- Unpartitioned assets only: no partitioned node, `collect()`, batched node, sink, task or
+- Unpartitioned assets only: no partitioned node, `collect()`, batched node, task or
   sensor in the slice, and no partitioned input.
 - Every input outside the slice must be supplied.
 - Values are JSON or a parquet/csv file; over HTTP and with a server, JSON only (a table as

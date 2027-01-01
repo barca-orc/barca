@@ -1,7 +1,7 @@
 """`barca evaluate TARGET... --given NODE=VALUE` (experimental,
 `specs/behavior/evaluate.md`): what the targets would be if each given node had the
-supplied value. The nodes that read a given value are computed in a scratch state; every other
-input is read as the project recorded it, and the project's own state is left as it was.
+supplied value. Scratch computations require every external input from the caller
+and leave the project's own results unchanged.
 """
 
 import hashlib
@@ -330,6 +330,8 @@ def test_the_projects_own_state_is_untouched(project):
     before = _state(project)
     dump = _dump(database)
     files = _digests(project, skip=transient)
+    exported, _ = _evaluate(project, "exported", "--given", "raw_form={}")
+    assert exported["values"] == {"exported": {}}
     out, _ = _evaluate(
         project,
         "validated",
@@ -367,7 +369,6 @@ def test_the_projects_own_state_is_untouched(project):
         (("notify", "--given", "raw_form={}"), "'notify'", "task"),
         (("per_key", "--given", "raw_form={}"), "'per_key'", "it is partitioned"),
         (("gathered", "--given", "raw_form={}"), "'per_key'", "it is partitioned"),
-        (("exported", "--given", "raw_form={}"), "'exported'", "it has a sink"),
         (("snapshot", "--given", "raw_form={}"), "'snapshot'", "deterministic=False"),
         (("after_manual", "--given", "raw_form={}"), "'by_hand'", "it is Manual"),
         (("reads_pickle", "--given", "pickled={}"), "'pickled'", "it writes pickle"),
@@ -640,9 +641,10 @@ def test_a_sink_of_a_given_input_is_never_written(tmp_path: Path):
         assert "sink" not in r.stderr, r.stderr
         assert _digests(tmp_path, skip=(".barca",)) == before
     assert file_sink.read_text() == '{"tampered": 1}'
-    # A node the evaluation would compute is still refused for its sink, not run without it.
-    message = _refused_any(tmp_path, "sunk", "--given", "a=4")
-    assert "'sunk'" in message and "it has a sink" in message
+    for executed in (1, 0):
+        out, _ = _evaluate(tmp_path, "sunk", "--given", "a=4")
+        assert out["values"] == {"sunk": {"a": 4}}
+        assert out["steps_executed"] == executed
     assert not (tmp_path / "out" / "slice.json").exists()
     # The project's next run finds its sinks as an evaluation left them: owed nothing.
     assert _digests(tmp_path, skip=(".barca",)) == before

@@ -208,6 +208,26 @@ def test_a_failed_step_is_an_answer_with_status_failed(serve):
     assert "envelope" not in answer
 
 
+def test_evaluation_never_publishes_computed_assets(project, serve):
+    pipeline = project / "pipeline.py"
+    pipeline.write_text(
+        PIPELINE + "\nfrom barca import sink\n"
+        'sink("intermediate.json", asset=normalised)\n'
+        'sink("published.json", asset=validated, server_only=True)\n'
+    )
+    server = serve("--no-schedule")
+    for expected_steps in (2, 0):
+        status, answer = evaluate(server, ["validated"], {"raw_form": FORM, "threshold": 18})
+        assert status == 200, answer
+        assert answer["values"] == {"validated": REFUSED}
+        assert answer["steps_executed"] == expected_steps
+        assert not (project / "intermediate.json").exists()
+        assert not (project / "published.json").exists()
+    real_get(server)
+    assert (project / "intermediate.json").exists()
+    assert json.loads((project / "published.json").read_text()) == REAL
+
+
 def test_what_cannot_be_evaluated_is_refused(serve):
     server = serve("--no-schedule")
     given = {"raw_form": FORM}
@@ -225,7 +245,7 @@ def test_what_cannot_be_evaluated_is_refused(serve):
         # `threshold` is not given and reads no given node: nothing in this request can
         # change it.
         ({"targets": ["threshold"], "given": given}, 400, "threshold"),
-        # `threshold` is outside the slice and has no recorded result yet.
+        # `threshold` is outside the slice and must be supplied.
         ({"targets": ["validated"], "given": given}, 400, "threshold"),
     ]:
         code, refused = server.request("POST", "/evaluate", body)
@@ -887,6 +907,40 @@ def test_the_python_function_evaluates_here(project, api):
         api.evaluate("validated", "pipeline.py", given={"raw_form": float("nan")})
     with pytest.raises(ValueError):
         api.evaluate("validated", "pipeline.py", given={})
+
+
+def test_configured_evaluation_and_local_override(tmp_path, serve, api, monkeypatch):
+    server = serve("--no-schedule")
+    client = tmp_path / "client"
+    client.mkdir()
+    monkeypatch.chdir(client)
+    monkeypatch.setenv("BARCA_SERVER", server.url)
+    given = {"threshold": 18, "raw_form": FORM}
+    assert api.evaluate("validated", given=given) == REFUSED
+    (client / "pipeline.py").write_text(
+        "from barca import asset\n"
+        "@asset\ndef raw_form(): return {}\n"
+        "@asset\ndef threshold(): return 0\n"
+        "@asset(inputs={'raw_form': raw_form, 'threshold': threshold})\n"
+        "def validated(raw_form, threshold): return 'local'\n"
+    )
+    assert api.evaluate("validated", given=given, server=False) == "local"
+    for flags, deployed in [((), True), (("--local",), False)]:
+        listing = barca(client, "list", "--json", *flags, BARCA_SERVER=server.url)
+        assert listing.returncode == 0, listing.stderr
+        assert ("normalised" in listing.stdout) == deployed
+    args = (
+        "evaluate",
+        "validated",
+        "--given",
+        "threshold=18",
+        "--given",
+        f"raw_form={json.dumps(FORM)}",
+    )
+    for flags, expected in [((), REFUSED), (("--local",), "local")]:
+        done = barca(client, *args, *flags, BARCA_SERVER=server.url)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout)["values"]["validated"] == expected
 
 
 def test_the_python_function_evaluates_on_a_server(project, serve, api, tmp_path):

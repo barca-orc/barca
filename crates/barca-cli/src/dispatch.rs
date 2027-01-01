@@ -64,7 +64,10 @@ pub(crate) fn place(
         &cli,
         Cli::Get { ledger: true, .. } | Cli::Run { ledger: true, .. }
     );
-    let compute = matches!(cli, Cli::Get { .. } | Cli::Run { .. });
+    let before_discovery = matches!(
+        cli,
+        Cli::Get { .. } | Cli::Run { .. } | Cli::Evaluate { .. } | Cli::List { .. }
+    );
     // A graph changes server state only on an explicit submission, never by discovery.
     if let Cli::Graph {
         submit: Some(url), ..
@@ -83,7 +86,7 @@ pub(crate) fn place(
     let mut named = None;
     if let Some(flags) = input::server_flags(&cli) {
         // Resolve before local discovery. A nested get must not queue behind its own worker.
-        if compute
+        if before_discovery
             && !use_ledger
             && std::env::var_os("BARCA_WORKER").is_none()
             && let Some(server) = client::configured(flags)?
@@ -151,7 +154,7 @@ pub(crate) fn place(
     // 4. A configured server with `--ledger`: `get` and `run` run
     // here against its ledger; the inspection commands answer from it (RFC-0007 §4.1).
     let configured = match input::server_flags(&cli) {
-        Some(_) if compute && !use_ledger => None,
+        Some(_) if before_discovery && !use_ledger => None,
         Some(flags) => client::configured(flags)?,
         None => None,
     };

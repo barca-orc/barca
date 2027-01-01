@@ -199,7 +199,7 @@ fn usage(message: String) -> BarcaError {
 }
 
 /// Why a node that would be computed cannot be: `None` for an unpartitioned, deterministic
-/// `@asset` with no sink that is computed on request.
+/// `@asset` that can be computed on request. Publications are outside the slice.
 fn not_evaluable(node: &barca_model::ir::DagNode) -> Option<&'static str> {
     let decl = &node.decl;
     if node.kind() != crate::NodeKind::Asset {
@@ -217,9 +217,6 @@ fn not_evaluable(node: &barca_model::ir::DagNode) -> Option<&'static str> {
     }
     if decl.batch.is_some() {
         return Some("it is batched");
-    }
-    if !decl.hashed_sinks().is_empty() {
-        return Some("it has a sink");
     }
     if !decl.deterministic {
         return Some("it is declared deterministic=False");
@@ -325,7 +322,7 @@ pub fn slice(dag: &Dag, targets: &[String], given: &[String]) -> Result<Slice, B
         if let Some(why) = not_evaluable(node) {
             return Err(usage(format!(
                 "'{}' cannot be evaluated: {why}\nEvery node between a given value and a \
-                 target must be an unpartitioned, deterministic @asset with no sink.",
+                 target must be an unpartitioned, deterministic @asset.",
                 short_name(id)
             )));
         }
@@ -586,10 +583,8 @@ impl Scratch {
             // evaluation changes nothing there. The scratch is bounded here instead.
             scratch.cache_max_size = barca_model::cache_size::MaxSize::Off;
             scratch.cache_pack_small = false;
-            // No sink is written, whatever the project's setting says: the nodes computed
-            // have none (`not_evaluable`), and a held node's sink is the project's to
-            // publish. Without this, a held node's cache hit would be published again at
-            // its real destination, because this state has no record that it ever was.
+            // A publication is outside the pure slice. Disable both writes from
+            // freshly computed assets and republishing on scratch cache hits.
             scratch.sinks = barca_model::sinks_mode::SinksMode::Off;
             return Ok(Self {
                 cfg: scratch,

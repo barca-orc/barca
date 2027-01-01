@@ -102,7 +102,7 @@ metadata_max_size = "2GB"
 pack_small = false
 
 [server]
-# get and run execute deployed code by default. Use --local for independent
+# get, run and evaluate execute deployed code by default. Use --local for independent
 # execution or --ledger to compute locally with the server's shared store.
 url = "https://barca.internal.example.com"
 # "token" makes barca serve require project bearer tokens. Default: "off".
@@ -219,7 +219,7 @@ endpoint_url = "https://<account-id>.r2.cloudflarestorage.com"
 | `[remote.storage_options.<protocol>]` | none | Options for the fsspec filesystem of that protocol. |
 | `[server].allowed_hosts` | `[]` | Additional exact DNS names accepted by a loopback HTTP listener (for a trusted reverse proxy). No scheme, port, path or wildcard. Loopback names are always accepted; foreign Host headers receive 403. See [Server Mode](/reference/server-mode/#loopback-host-protection). |
 | `[server].auth` | `"off"` | Opt-in project bearer authentication: `"off"` or `"token"`; `BARCA_SERVER_AUTH` overrides it, `serve --auth` overrides both. Local `tokens bootstrap` grants initial access; see [Server Mode](/reference/server-mode/). |
-| `[server].url` | none | The `barca serve` that is the team's ledger (`BARCA_SERVER` overrides it): `http://` or `https://`, with any proxy path prefix. `get` and `run` execute there by default. Use `--ledger` for local computation with the shared ledger (requires `[remote]` pointing at the server's store); `status`, `history` and `stats` answer from it; `sql` resolves its views from it; a bare `--server` runs the command there; `--local` ignores it. See [Server mode](#server-mode) and [Server Mode](/reference/server-mode/). |
+| `[server].url` | none | The `barca serve` that is the team's ledger (`BARCA_SERVER` overrides it): `http://` or `https://`, with any proxy path prefix. `get`, `run` and `evaluate` execute there by default. `list` shows deployed nodes. Use `--ledger` for local computation with the shared ledger (requires `[remote]` pointing at the server's store); `status`, `history` and `stats` answer from it; `sql` resolves its views from it; a bare `--server` runs the command there; `--local` ignores it. See [Server mode](#server-mode) and [Server Mode](/reference/server-mode/). |
 
 An unknown key or a malformed file is a usage error (exit 2) that names the key and lists the
 valid ones:
@@ -369,7 +369,8 @@ What a command does with it:
 |---|---|---|---|
 | `get`, `run` | runs deployed code on the server | runs on the server, printed here | runs here against this machine's ledger; nothing sent |
 | `status`, `history`, `stats` | answered by the server (`status` adds `local` per node) | answered by the server | this machine's records |
-| `list` | this machine's files | the deployed nodes | this machine's files |
+| `evaluate` | sends inputs to deployed code | sends inputs to that server | evaluates here without publication |
+| `list` | the deployed nodes | the deployed nodes | this machine's files |
 | `sql` | views and `barca.*` tables from the server's ledger; the query runs here | the same, from that server | this machine's results |
 
 ```bash
@@ -384,8 +385,8 @@ barca get total --local                                        # this machine on
 One server needs no configuration: a `barca serve` running in this project. A command typed in
 its directory finds it by its socket (`.barca/serve.sock`) and goes to it, as with `--server`:
 `get` and `run` join its queue, the inspection commands are answered by it, and `gc` runs in
-it. It takes precedence over a configured server, and `--local` runs the command in its own
-process instead ([Server Mode](/reference/server-mode/), "In the server's own project").
+it. For `get`, `run` and `evaluate` a configured URL takes precedence over the project socket. Other
+socket-aware commands check the socket first. Use `--local` for independent execution ([Server Mode](/reference/server-mode/), "In the server's own project").
 
 A bare `--server` with no server configured is a usage error (exit 2). When the URL came from
 `BARCA_SERVER` or `barca.toml`, barca prints `[barca] server <url> (<source>)` once on stderr.

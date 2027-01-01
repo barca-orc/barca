@@ -9,7 +9,7 @@ Options:
       --given <NODE=VALUE>  Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable
       --json                Accepted for symmetry with the other commands: the output is always JSON
       --pretty              Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form)
-      --env <ENV>           Read the other inputs from this environment's results
+      --env <ENV>           Use this environment's evaluation scratch space
       --timeout <SECONDS>   Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)
       --queue <PLACE>       On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused [possible values: next, last, first]
       --server [<URL>]      Use a server (URL or configured); get/run execute its deployed code

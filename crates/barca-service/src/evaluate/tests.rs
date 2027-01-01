@@ -159,11 +159,11 @@ fn only_an_unpartitioned_asset_with_a_data_format_can_be_given() {
 
 #[test]
 fn every_node_computed_is_a_plain_asset() {
+    assert!(check(&["exported"], &["raw"]).is_ok());
     for (target, node, why) in [
         ("per_key", "per_key", "it is partitioned"),
         ("gathered", "per_key", "it is partitioned"),
         ("fan_in", "fan_in", "it reads a collect()"),
-        ("exported", "exported", "it has a sink"),
         ("snapshot", "snapshot", "it is declared deterministic=False"),
         ("after_manual", "by_hand", "it is Manual"),
     ] {
