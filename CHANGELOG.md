@@ -8,6 +8,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Clarify content-based refresh and graph and destination holds in CLI help. Update the
+  site, Python reference and examples to use sensor observations and order tasks explicitly.
+
 - Pull snapshots, check receipts and apply reviewed patches over SSH with
   `python -m barca.deploy`. Reject managed graph loads, pulls and promotions after source drift.
 

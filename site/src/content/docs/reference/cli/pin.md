@@ -32,7 +32,7 @@ is pinned:
   pinned result is never overwritten. A pinned asset's upstream steps are not planned by a run
   that only needs them for it.
 - **What reads it is hashed against the pinned result.** A consumer's run hash folds in the
-  pinned materialization's run hash, exactly as when that materialization was current. A
+  pinned output digest by default, or its run hash with `cutoff=False`. A
   consumer computed from it before is served from cache; otherwise it runs once against the
   pinned data, and later runs reuse that result.
 - **The pinned result is kept.** `barca gc` and the cache size limit never evict it, and the
@@ -52,7 +52,7 @@ barca pin 'orders[region=emea,day=2026-11-08]' --from-file fixed.json --reason "
 barca unpin 'orders[region=emea,day=2026-11-08]'
 ```
 
-The pin holds only that key. Its consumers use the replacement's run hash; neighboring keys
+The pin holds only that key. Its consumers use the replacement's bytes by default. Neighboring keys
 keep their own data and normal cache decisions. Uploading to an unknown value is refused.
 Runtime-derived keys are checked against their source's current recorded output; run the source
 first if its keys are not known. The source still supplies membership during a run: a pin does
@@ -135,7 +135,7 @@ configured server) act on the server's database.
 
 - Only assets or complete keys of partitioned assets can be pinned. Tasks, sensors and a whole partitioned asset cannot be pinned.
 - A pin lives in one metadata database. A server's pin holds for the server's own runs
-  (scheduled, requested, `--server`); a laptop's local `barca get` against that server's ledger
+  (scheduled, requested, `--server`); a laptop's `barca get --ledger`
   does not read the server's pins, and a local pin is not sent to a server.
 - If the pinned row or artifact disappears anyway (a restored database, a file deleted by hand),
   a run that reads the asset stops with exit 2 naming the pin (a scheduled tick reports its

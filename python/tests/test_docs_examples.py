@@ -376,6 +376,79 @@ def test_partitions_topic_batched_example(binary, topics, tmp_path):
     logs = result(barca(binary, tmp_path, "logs", tick["run_id"], "--json"))
     assert "reading orders of 3 retailers" in [line["line"] for line in logs]
 
+    # A row can change without an update to the producer's version file.
+    with (tmp_path / "orders.csv").open("a") as source:
+        source.write("r03,7\n")
+    changed = result(barca(binary, tmp_path, "get", "scored", "pipeline.py"))
+    assert partition_keys_run(changed) == {
+        "pipeline.py:orders": ["retailer=r03"],
+        "pipeline.py:scored": ["retailer=r03"],
+    }
+    assert changed["final_output"]["retailer=r03"] == [{"retailer": "r03", "total": 11, "n": 3}]
+
+
+def site_example(path, marker):
+    root = Path(__file__).resolve().parents[2]
+    page = root / path if path == "README.md" else root / "site/src/content/docs" / path
+    if not page.exists():
+        pytest.skip("site docs are not in this checkout")
+    return next(b for b in blocks(page.read_text(), "python") if marker in b)
+
+
+@pytest.mark.parametrize(
+    ("page", "marker", "target", "expected"),
+    [
+        ("README.md", "def orders_csv()", "orders", ["1,10", "2,20"]),
+        ("guide.md", "def orders_csv()", "order_count", 2),
+        ("examples/sensors.md", "def orders_version()", "total", {"rows": 2, "amount": 30}),
+    ],
+)
+def test_site_csv_assets_use_the_observed_data(binary, tmp_path, page, marker, target, expected):
+    code = site_example(page, marker)
+    # Replace the file between observation and consumption to detect any second read.
+    code = code.replace(
+        'return Path("orders.csv").read_text()',
+        'text = Path("orders.csv").read_text()\n    Path("orders.csv").unlink()\n    return text',
+    )
+    (tmp_path / "pipeline.py").write_text(code)
+    source = tmp_path / "orders.csv"
+    source.write_text("id,amount\n1,10\n2,20\n")
+    run = result(barca(binary, tmp_path, "get", target, "pipeline.py"))
+    assert not source.exists()
+    assert run["final_output"] == expected
+
+
+def test_site_tasks_share_model_data_and_order_effects(binary, tmp_path):
+    code = site_example("examples/tasks.md", "def smoke_test(")
+    (tmp_path / "pipeline.py").write_text(code)
+
+    def run(*args):
+        return result(barca(binary, tmp_path, "run", "notify", "pipeline.py", "--json", *args))
+
+    first = run()
+    assert first["steps_executed"] == 5
+    assert run()["steps_executed"] == 3
+    refreshed = run("--refresh", "raw_data")
+    assert refreshed["steps_executed"] == 4
+    assert not refreshed["warnings"]
+
+
+def test_site_asset_refresh_uses_content_by_default(binary, tmp_path):
+    code = site_example("examples/one-asset-one-input.md", "def a()")
+    path = tmp_path / "pipeline.py"
+    path.write_text(code)
+
+    def get(*args):
+        return result(barca(binary, tmp_path, "get", "b", "pipeline.py", *args))
+
+    assert get()["steps_executed"] == 2
+    path.write_text(code.replace('"banana"', '"ban" + "ana"'))
+    assert get()["steps_executed"] == 1
+    for flags in [[], ["--no-cascade"]]:
+        run = get("--refresh", "a", *flags)
+        assert run["steps_executed"] == 1 and not run["warnings"]
+    assert get("--refresh-all")["steps_executed"] == 2
+
 
 def test_overview_topic_example(binary, topics, tmp_path):
     write_example(topics, "overview", tmp_path)

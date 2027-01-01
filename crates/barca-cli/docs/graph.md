@@ -1,7 +1,7 @@
 # Graph documents
 
 `barca graph` is an experimental way to plan or execute a complete JSON graph on this
-machine. Supply its targets and optional partition keys on the command line. The graph
+machine, or submit a graph to a server with `--submit`. For local execution, supply its targets and optional partition keys on the command line. The graph
 document describes the definitions and dependencies.
 
 ```sh

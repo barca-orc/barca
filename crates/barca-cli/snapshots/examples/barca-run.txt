@@ -11,10 +11,10 @@ Options:
           Compute here using the configured server's shared ledger (experimental)
 
       --refresh <REFRESH>
-          Recompute assets or selected keys and their dependents: --refresh a,b
+          Recompute named assets or keys and check downstream inputs: --refresh a,b
 
       --no-cascade
-          Refresh only named assets; cached downstream results may be outdated
+          Disable forced refresh of consumers. Changed input bytes still count
 
       --refresh-all
           Recompute every asset needed by the target
@@ -90,9 +90,9 @@ Examples:
   barca run deploy                                     # find the task anywhere in the project and run it
   barca run deploy pipelines/                          # only read files under pipelines/
   barca run deploy pipeline.py                         # task runs; upstream assets come from cache
-  barca run deploy pipeline.py --refresh fetch,clean   # re-materialize these and everything downstream of them
+  barca run deploy pipeline.py --refresh fetch,clean   # refresh both and check downstream inputs
   barca run deploy pipeline.py --refresh 'fetch[account=A],fetch[account=C]' # refresh a set; retain full DAG
-  barca run deploy pipeline.py --refresh fetch --no-cascade   # re-materialize only fetch; downstream stays cached
+  barca run deploy pipeline.py --refresh fetch --no-cascade   # disable forced downstream refresh
   barca run deploy pipeline.py --refresh-all           # re-materialize every upstream asset
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded

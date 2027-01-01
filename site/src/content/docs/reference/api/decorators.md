@@ -267,7 +267,7 @@ Star-import dependency hashing remains conservative.
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = False,
+    cutoff: bool = True,
 )
 ```
 
@@ -286,9 +286,9 @@ limit for one attempt. `description` and `tags` are metadata.
 delay in seconds between attempts (delay grows linearly: `retry_backoff * attempt`).
 
 Of these arguments, `inputs`, `serializer` and the dimension names in `partitions` are part of
-the run hash, with stacked `@sink` decorators and any decorator that is not barca's: changing
+the run hash, along with any decorator that is not barca's: changing
 one runs the asset again. `name`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`,
-`weight`, `deterministic`, `cutoff`, `description`, `tags` and the partition keys are not, and neither is the formatting of the
+sink declarations, `weight`, `deterministic`, `cutoff`, `description`, `tags` and the partition keys are not, and neither is the formatting of the
 decorator: editing them re-runs nothing. [The Run Hash](/reference/hashing/#which-decorator-arguments-count) has the full list with the reason
 for each (from 0.19; up to 0.18 any edit to the decorator re-ran the asset).
 
@@ -298,11 +298,11 @@ much of the pool's capacity the step takes while it runs; see
 [Heavy steps](#heavy-steps-weight) below. `cutoff=True` makes what reads the asset depend on the
 bytes it wrote instead of its run hash; see [Early cutoff](#early-cutoff-cutofftrue) below.
 
-`deterministic=False` says the asset may return other bytes for the same code and inputs (a
-snapshot of an external system), so barca does not warn `produced different bytes for the same
+`deterministic=False` says the asset may return other bytes for the same code and inputs (for
+example, a format with variable metadata), so barca does not warn `produced different bytes for the same
 code and inputs; the function is not deterministic` for it, and does not report
 `bytes_changed` or `last_bytes_change`. It changes nothing else: the result is cached under
-its run hash as before, and what reads it is not made stale by new bytes alone. Sensors and
+its run hash as before. New bytes invalidate consumers by default. Sensors and
 `Manual` assets never get the warning.
 
 ```python
@@ -375,7 +375,7 @@ computed name is a parse error). When it plans a run, barca reads each declared 
 own environment (the workers inherit the same environment), or when it is not set there from the
 project's `.env`, and folds the name and value into the step's run hash:
 
-- Changing a declared variable re-materializes the asset and everything downstream of it. An
+- Changing a declared variable re-materializes the asset. Its output determines which consumers rerun. An
   unset variable is its own value, distinct from an empty string.
 - Each step's entry in the JSON result carries `"env": {"API_TOKEN": null, "SOURCE_CSV": "b.csv"}`
   (`null` = unset), and `--agent` step lines end with `env API_TOKEN=<unset> SOURCE_CSV=b.csv`.
@@ -457,12 +457,10 @@ def embed_c() -> dict:
 
 ### Early cutoff (`cutoff=True`)
 
-Experimental (0.31). What reads an asset folds in its run hash, so when the asset reruns (its
-code, an upstream or a sensor it reads changed) everything below it reruns, even when it wrote
-the same bytes. With `cutoff=True`, what reads it folds in the SHA-256 of the bytes it wrote
-instead: a rerun that writes the same bytes leaves its consumers cached. A global step that
-every partition key reads is where this pays: one rerun with unchanged output no longer reruns
-every key.
+By default an asset contributes the SHA-256 digest of its output bytes to each
+consumer's cache key. Changing its code can leave every consumer cached if the
+output stays identical. Set `cutoff=False` on the producer to pass its run hash
+instead. A change to that hash invalidates consumers even when the bytes match.
 
 ```python
 from pathlib import Path
@@ -496,7 +494,7 @@ def billed(customer: str, rates: dict) -> dict:
   nothing on it.
 
 [External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue) has the details: what is hashed, parquet and library
-versions, server mode, sinks, and why it is opt-in.
+versions, server mode, sinks, and when to disable cutoff.
 
 ## @sensor
 
@@ -549,8 +547,8 @@ and its value. Consumers receive only the optional value. Through 0.32.0 the fla
 ignored: replace `(True, etag)` with `etag` when comparison is intended.
 
 **Caching.** The sensor's `value` is part of the run hash of every asset that reads it: with
-the same files `loaded` is served from cache, and after a file is added `loaded` and
-everything below it run again. This is the supported way to bring outside data into a
+the same files `loaded` is served from cache. Adding a file reruns `loaded`. Its consumers
+run when the count changes. This is the supported way to bring outside data into a
 pipeline; an asset that reads a file or a bucket in its own body is computed once and then
 served from cache. Return only what identifies the data (file names, an etag). A value that
 changes on every run, such as a timestamp, re-runs every consumer every time.
@@ -595,11 +593,11 @@ a walk-through, and [Assets, Sensors and Inputs: Sensors](/reference/assets/#sen
 Declares a task: a step that does something (a deploy, a notification, a migration) and is
 not cached. A task runs every time it is in a run's cone.
 
-- They may appear anywhere in the graph, not only at the leaves.
+- Tasks are leaves in the data graph. No node can consume a task result.
 - `partitions` runs the task once per key, with the key passed as the parameter named in the
   dict. `serializer` forces the format the return value is stored in (`"json"`, `"pickle"` or
   `"parquet"`).
-- They may depend on assets, sensors, or other tasks (via `inputs=`).
+- A task may read assets and sensors. It may follow another task using an ordering-only input.
 - For ordering-only dependencies (no data needed), use the `_` prefix convention:
   `inputs={"_dep": some_node}`. The `_` prefix tells barca to skip artifact
   deserialization — the parameter receives `None`.

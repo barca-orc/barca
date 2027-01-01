@@ -366,7 +366,7 @@ Pass several as a comma-separated list: --refresh sales,summary
 ```
 
 - `barca get sales pipeline.py` brings every key up to date.
-- `--refresh sales` recomputes every key, and everything downstream; with
+- `--refresh sales` recomputes every key and checks downstream inputs. With
   `--partition region=emea` on a `sales` target, only that key.
 - `barca get sales pipeline.py` returns every key: one artifact path per key, and in JSON a
   `final_output` object keyed by `region=...` (past 1000 keys, only the keys the run

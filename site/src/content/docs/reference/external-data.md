@@ -48,7 +48,7 @@ How it works:
 
 - A sensor always runs. Its output is serialized like any other ([Output Formats and Types](/reference/types/)), and the
   SHA-256 of those bytes is folded into the run hash of every asset that reads the sensor
-  directly. Everything downstream of those assets changes with them, through their run hashes.
+  directly. Further consumers run when their input bytes change by default.
   Assets that do not depend on the sensor are not affected.
 - The sensor's own code counts too. A sensor's run hash covers its function and the helpers it
   reaches, and is part of its consumers' run hashes next to the hash of its output. Editing

@@ -112,7 +112,7 @@ manifests keep this shape and which crates link libsql.
    function, which a resolver subprocess evaluates.
 2. **Graph.** `link.rs` resolves each input to the node it means and `dag.rs` builds a petgraph
    graph from the result; together they reject cycles, unknown inputs, a sensor with inputs, a
-   task used as an input to an asset or sensor, and two nodes with the same id.
+   task result used as data, and two nodes with the same id.
 3. **Plan.** `planner.rs` splits the part of the graph the target needs into phases. A phase
    ends where a step needs the whole result of an earlier one before it can be planned: the keys
    of a `partitions_from` source, every key a `collect()` gathers, a sensor's output. Inside a
@@ -159,8 +159,8 @@ Planning happens on every command. There is no stored plan to go stale between c
 
 `barca serve` runs the same commands as the CLI, in the same process. A run started over HTTP
 or by the scheduler runs as a background task; its status and live events are held in memory,
-and finished runs are also in the `runs` table. The scheduler fires nodes declared with
-`freshness=Schedule(...)`. The server binds `127.0.0.1`; authentication is off unless you turn on [project tokens](/auth/). See
+and finished runs are also in the `runs` table. The scheduler runs explicit schedules and checks uncovered
+`Always` assets and their eligible sinks every minute. That check never targets tasks. The server binds `127.0.0.1`; authentication is off unless you turn on [project tokens](/auth/). See
 [Scheduling](/scheduling/), [Deploying](/deploying/) and the
 [Server API](/reference/server-api/).
 
@@ -168,11 +168,12 @@ and finished runs are also in the `runs` table. The scheduler fires nodes declar
 
 | Kind | Decorator | Default freshness | Cached | Can be an input to |
 |------|-----------|-------------------|--------|--------------------|
-| asset | `@asset()` | `Always` | yes, by run hash | assets and tasks |
+| asset | `@asset()` | `Always` | yes, by run hash | assets, tasks and sinks |
 | sensor | `@sensor()` | `Manual` | no, runs every time | assets and tasks |
-| task | `@task()` | `Always` | no, runs every time | other tasks only |
+| task | `@task()` | `Always` | no, runs every time | none (ordering only between tasks) |
+| sink | `sink(path, asset=...)` | follows its asset | tracks publication per destination | none |
 
-Only `Schedule` freshness has an effect at run time today; see
+For automatic refresh and manual boundaries, see
 [Core constraints](/core-constraints/#freshness-declarations).
 
 ## Storage
@@ -186,7 +187,7 @@ artifact path, timings, attempts, error), `runs` (one row per run), `logs` (capt
 steps), `cost_estimates` (the time estimate per node, used to size batches) and
 `schedule_state` (when each scheduled node last fired, and whether it is paused) and
 `schedule_failures` (the consecutive failed ticks of a scheduled node) and `sink_publications`
-(the run hash each `@sink` last wrote) and `asset_pins` (assets held at an earlier
+(the last publication identity per sink and partition) and `asset_pins` (assets held at an earlier
 materialization by `barca pin`), and for `barca serve`
 `run_queue` (the runs it accepted and has not finished, in order), `server_state` (whether
 that queue is paused) and `schedule_ticks` (what each due tick of a schedule decided and what

@@ -314,9 +314,9 @@ def get(
     Remote table values are JSON rows.
 
     Assets come from cache when fresh. ``refresh=["asset", ...]`` re-materializes
-    those assets (the target may be one of them) and everything downstream of
-    them; ``cascade=False`` (``--no-cascade``) re-materializes only the named
-    ones. ``refresh_all=True`` re-materializes every asset in the cone.
+    those assets, which may include the target. By default, consumers check the
+    resulting bytes. ``cascade=False`` disables forced propagation across
+    ``cutoff=False`` edges. ``refresh_all=True`` refreshes the full cone.
     Select a key or set with ``refresh=["source[account=A]", "source[account=C]"]``.
     Keyed refresh retains the complete target domain and fan-ins, reuses fresh siblings,
     and cascades only through affected keys (stopping at unchanged cutoff bytes).
@@ -399,7 +399,7 @@ def evaluate(
     ``given={"raw_form": {...}}`` replaces the output of each named node for this call
     only (``barca evaluate TARGET --given NODE=VALUE``). The assets that read a given value
     on the way to a target are computed. Supply every other input explicitly.
-    Nothing is recorded in the project: ``get`` returns
+    Evaluation leaves materialized values unchanged. ``get`` returns
     what it returned before. A value is anything ``json.dumps`` writes (NaN and infinity
     are refused with :class:`ValueError`); a table is given as a list of row dicts.
 
@@ -485,9 +485,9 @@ def run(
     ``refresh=["source[account=A]", "source[account=C]"]`` refreshes a set of keys
     while keeping the full target domain, cached siblings and complete fan-ins.
     Each keyed selector names one dimension and value. Use
-    ``refresh=["asset_name", ...]`` to force re-materialize those assets and every
-    asset downstream of them in the task's cone; add ``cascade=False``
-    (``--no-cascade``) to re-materialize only the named assets. Pass
+    ``refresh=["asset_name", ...]`` to recompute those assets. Consumers check
+    output bytes by default. Disable forced propagation with ``cascade=False``
+    (``--no-cascade``). Pass
     ``refresh_all=True`` to refresh every upstream asset. ``partition=`` selects partition
     keys across the task's cone, as for :func:`get` (``--partition``), and
     ``with_upstream=True`` lets it compute a fan-in the selected keys read. ``server=`` runs it

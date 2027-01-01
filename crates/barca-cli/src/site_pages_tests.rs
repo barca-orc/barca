@@ -44,7 +44,7 @@ const SITE_PAGES: &[SitePage] = &[
         file: "graph.md",
         slug: "reference/cli/graph",
         title: "barca graph",
-        description: "Plan or run a local experimental JSON graph document.",
+        description: "Plan or run a JSON graph locally, or submit it to a server.",
     },
     SitePage {
         topic: "evaluate",

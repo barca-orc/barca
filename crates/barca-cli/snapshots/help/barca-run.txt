@@ -9,9 +9,9 @@ Options:
       --ledger
           Compute here using the configured server's shared ledger (experimental)
       --refresh <REFRESH>
-          Recompute assets or selected keys and their dependents: --refresh a,b
+          Recompute named assets or keys and check downstream inputs: --refresh a,b
       --no-cascade
-          Refresh only named assets; cached downstream results may be outdated
+          Disable forced refresh of consumers. Changed input bytes still count
       --refresh-all
           Recompute every asset needed by the target
       --partition <KEY=VALUE[,VALUE]|JSON>

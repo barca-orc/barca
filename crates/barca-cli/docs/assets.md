@@ -344,20 +344,22 @@ Star-import dependency hashing remains conservative.
 | `env=["NAME", ...]` | Environment variables the function reads. Their values are part of the cache key and are reported per step. See below. |
 | `weight=` | How much of the pool's capacity the step takes while it runs (default 1). Experimental. See "Heavy steps" below. |
 | `deterministic=False` | `@asset` only: new bytes for the same code and inputs are expected, so barca does not warn that the function is not deterministic. Caching is unchanged. See `barca docs artifacts`, "Recompute byte checks". |
-| `cutoff=True` | What reads the asset depends on the bytes it wrote, not its run hash: a rerun that writes the same bytes leaves everything below it cached. `@asset` only. Experimental. See `barca docs external-data`, "Early cutoff". |
+| `cutoff=True` (default) | Consumers depend on output bytes. Use `cutoff=False` to depend on the producer run hash. `@asset` only. See `barca docs external-data`, "Early cutoff". |
 | `batch=` | On partitioned assets and tasks, group stale keys into calls: a positive integer, `"all"`, `batches([...])` or `batches_by(fn)`. The function receives lists of keys; caching stays per key. See `barca docs partitions`, "Processing many keys per call". |
 | `sort_by=["col", ...]` | Sort a returned table by these columns before it is stored. See "Row order: `sort_by=`" below. |
 | `description=`, `tags=` | Metadata. |
 
-Stacked under `@asset`, `@sink("path")` writes the output to a file as well, and
-`@sink("prefix/", partition_by=[...], rows_per_file=N)` (a path ending in `/`) writes it as a
+Declare a sink after an asset with `sink("path", asset=report)`. Add `server_only=True`
+to skip local publication. Stacked `@sink("path")` is shorthand. A trailing slash in
+`sink("prefix/", asset=report, partition_by=[...], rows_per_file=N)` selects a
 Hive-partitioned dataset with one directory level per partition dimension of the asset. Sinks
 are published after the step, while the run goes on; one that cannot be published is owed and
 fails nothing. See `barca docs sinks`.
 
 `inputs=`, `serializer=` and the dimension names in `partitions=` are part of the asset's run
-hash: changing one runs the asset again. The other options, the partition keys and the
-formatting of the decorator are not: editing them re-runs nothing. `barca docs hashing` ("Which
+hash: changing one runs the asset again. Declared environment variables and output
+ordering also affect computation. Changing publication settings, the partition key list
+or decorator formatting preserves the cache for otherwise unchanged keys. `barca docs hashing` ("Which
 decorator arguments count") has the full list and the reason for each.
 
 A step that raises an exception fails without stopping its worker: the same Python process

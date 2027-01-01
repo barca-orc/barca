@@ -57,7 +57,7 @@ The second run does not see the new row:
 ```
 
 Without a sensor, the way to pick up the change is `--refresh`, which recomputes the assets you
-name and everything downstream of them. It takes one comma-separated list (`--refresh a,b`).
+name and checks downstream steps against the new bytes. It takes one comma-separated list (`--refresh a,b`).
 
 ```bash
 barca get total pipeline.py --refresh orders --agent -o value --json
@@ -69,7 +69,6 @@ barca get total pipeline.py --refresh orders --agent -o value --json
 [barca] step:pipeline.py:total completed 0.0s (2/2)
 [barca] 2/2 steps | done in 0.0s
 [barca] warning: pipeline.py:orders produced different bytes for the same code and inputs; the function is not deterministic
-[barca] warning: pipeline.py:total produced different bytes for the same code and inputs; the function is not deterministic
 {"elapsed_seconds":0.044999188,"final_output":{"amount":60,"rows":3}, ...
 ```
 
@@ -77,19 +76,19 @@ barca get total pipeline.py --refresh orders --agent -o value --json
 absolute path, shortened to `pipeline.py` on this page. A run served entirely from cache imports
 nothing.
 
-The warnings are barca noticing the problem this page is about: the same code and inputs gave a
+The warning identifies the problem this page is about: the same code and inputs gave a
 different result, because the data changed underneath them. `barca status` keeps a note of it
 (see below).
 
 ## Converting the asset to a sensor plus an asset
 
-Add a sensor that returns something identifying the current version of the data, and make the
-asset that reads the data take the sensor as an input. The asset body does not change.
+Have the sensor read the CSV once. The asset parses the exact text that Barca observed,
+even if a writer replaces the file before the asset starts.
 
 ```python
 # pipeline.py
 import csv
-import hashlib
+import io
 from pathlib import Path
 
 from barca import asset, sensor
@@ -97,14 +96,12 @@ from barca import asset, sensor
 
 @sensor()
 def orders_version() -> str:
-    # Stands in for a blob's etag or a table's last-modified time.
-    return hashlib.sha256(Path("orders.csv").read_bytes()).hexdigest()[:12]
+    return Path("orders.csv").read_text()
 
 
-@asset(inputs={"version": orders_version})
-def orders(version: str) -> list:
-    with Path("orders.csv").open() as f:
-        return list(csv.DictReader(f))
+@asset(inputs={"text": orders_version})
+def orders(text: str) -> list:
+    return list(csv.DictReader(io.StringIO(text)))
 
 
 @asset(inputs={"orders": orders})
@@ -112,8 +109,7 @@ def total(orders: list) -> dict:
     return {"rows": len(orders), "amount": sum(int(r["amount"]) for r in orders)}
 ```
 
-The consumer receives the sensor's `value` only (here a `str`), not the tuple. `orders` does not
-use `version` in its body; barca does not warn about an unused input that comes from a sensor.
+The consumer receives the sensor's value, here the file contents as a string.
 
 ### First run after the conversion
 
@@ -121,18 +117,9 @@ use `version` in its body; barca does not warn about an unused input that comes 
 barca get total pipeline.py --agent -o value --json
 ```
 
-```
-[barca] importing pipeline.py
-[barca] step:pipeline.py:orders_version completed 0.0s (1/3)
-[barca] step:pipeline.py:orders completed 0.0s (2/3)
-[barca] step:pipeline.py:total completed 0.0s (3/3)
-[barca] 3/3 steps | done in 0.1s
-{"elapsed_seconds":0.051672066,"final_output":{"amount":60,"rows":3}, ...
-```
-
-`orders` and `total` recompute once, although `orders.csv` has not changed since the last run.
-Adding the input changed the definition of `orders`, so its run hash is new, and `total` follows.
-Expect one recompute of every converted asset and everything downstream of it.
+The sensor runs and the changed definition of `orders` runs. If its serialized rows
+match the previous result, `total` stays cached. Starting in a clean directory
+runs all three steps.
 
 ### Unchanged observation
 
@@ -270,76 +257,29 @@ Dry run: barca get total (sensors evaluated, nothing else executed, nothing writ
 STATUS    WHY                                                                     STEP
 will run  sensors always re-run                                                   pipeline.py:orders_version
 will run  changed: sensor pipeline.py:orders_version; sensor 'orders_version' was evaluated: its value changed since its last run  pipeline.py:orders
-will run  changed: input pipeline.py:orders                                       pipeline.py:total
+unknown   waiting for the output of orders                                      pipeline.py:total
 
-3 will run, 0 cached, 0 unknown
-1 of 1 sensor evaluated in 0.0s (nothing recorded): 1 changed
+2 will run, 0 cached, 1 unknown
 ```
 
-The sensor's function ran; its new value was used for this prediction and dropped. Nothing
-under `.barca` changed, so a plain `--dry-run` afterwards still assumes the old value and the
-real `get` still runs all three steps. With `--json`, `up_to_date` is the answer and
-`sensors.nodes[]` says, per sensor, whether its value was `evaluated` or `recorded` and whether
-it `changed` ([Forcing a recompute](/reference/refresh/), "Evaluating the sensors").
+The poll evaluates only the sensor and discards that observation. It can predict that
+`orders` will run. It cannot predict whether the output bytes will change until the
+asset runs. A plain dry run still uses the last recorded observation.
 
-Running the sensor on its own records a new value without computing anything else. After that,
-`barca status` and `--dry-run` report the consumers as stale:
+Running the sensor alone records the new text. Status then reports `orders` as
+stale and `total` as unknown. Before the first observation, both are unknown.
 
 ```bash
 barca get orders_version pipeline.py
 barca status pipeline.py
+barca get total pipeline.py
 ```
-
-```
-NAME            KIND    STATE        WHY                                                                                                                 LAST RUN                               SHAPE            DEPS
-orders_version  sensor  always-runs  sensor                                                                                                              success 2026-10-23 17:01:40 UTC 0.00s  str              -
-orders          asset   stale        changed: sensor pipeline.py:orders_version; assumes sensor 'orders_version' returns the same value as its last run  success 2026-10-23 17:01:40 UTC 0.00s  4 rows x 2 cols  orders_version
-total           asset   stale        upstream_stale                                                                                                      success 2026-10-23 17:01:40 UTC 0.00s  dict (2 keys)    orders
-orders: different bytes for the same code and inputs at 2026-10-23 17:01:39 UTC (pipeline.py:orders)
-total: different bytes for the same code and inputs at 2026-10-23 17:01:39 UTC (pipeline.py:total)
-
-0 cached, 2 stale, 0 never run, 0 partial, 0 unknown, 1 always run
-```
-
-LAST RUN and SHAPE describe the most recent materialization, the four-row one from "Changed
-observation" (going back to three rows was served from cache and materialized nothing). The two
-lines under the table are the notes left by the `--refresh` at the top of the page.
-
-A sensor that has never run has no recorded value. Its consumers, and everything downstream of
-them, are `unknown`. This is what `--dry-run` shows straight after the conversion above
-(`barca status` reports both assets as `unknown` with the reason `sensor_output_unknown`):
-
-```
-STATUS    WHY                                                                     STEP
-will run  sensors always re-run                                                   pipeline.py:orders_version
-unknown   reads sensor 'orders_version', which has no recorded output: its value is not known until it runs  pipeline.py:orders
-unknown   depends on 'orders', whose inputs include a sensor with no recorded output  pipeline.py:total
-
-1 will run, 0 cached, 2 unknown
-```
-
-In JSON the reason is `"sensor_output_unknown"`.
 
 ## Looking at the results
 
-`barca sql` queries cached results by function name. A sensor's last value is a view too; a
-sensor that returns a string or a number has one column, named `json`. With the three-row file
-back in place, as above:
-
-```
-$ barca sql "select * from total"
-rows  amount
-3     60
-
-$ barca sql "select * from orders_version"
-json
-aac441b2f011
-```
-
-`barca sql` shows the result that matches the sensor's current value. `barca status` reports
-both assets as `cached` at this point, but its LAST RUN and SHAPE columns still describe the most
-recent materialization, which here is the four-row one (`4 rows x 2 cols` for `orders`), as in
-the table above.
+After materializing the new rows, query the current result with
+`barca sql "select * from total"`. The `orders_version` view holds the observed CSV
+text in its `json` column.
 
 ## A scheduled sensor under `barca serve`
 
@@ -350,7 +290,7 @@ same tick, in the same run, brings up to date every `Always` asset and task belo
 ```python
 @sensor(freshness=Schedule("*/5 * * * * *"))      # every 5 seconds, for the demonstration
 def orders_version() -> str:
-    return hashlib.sha256(Path("orders.csv").read_bytes()).hexdigest()[:12]
+    return Path("orders.csv").read_text()
 ```
 
 With `orders` and `total` left at their default freshness, each tick polls `orders_version`.
@@ -373,7 +313,7 @@ ticks coincide may both compute a shared upstream.
 
 - A sensor cannot have inputs. `@sensor(inputs={...})` is a usage error (exit 2):
   `DAG error: sensor 'pipeline.py:s' cannot have inputs`.
-- Assets and tasks may read sensors. A task cannot be an input to a sensor or an asset.
+- Assets and tasks may read sensors. No node may read a task result.
 - A sensor's default freshness is `Manual`. `@sensor(freshness=Always)` is accepted without an
   error. A sensor is never pinned: it is polled whenever a run needs it, whatever its freshness.
   `Schedule(...)` makes `barca serve` poll it on a cron.

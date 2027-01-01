@@ -39,7 +39,7 @@ barca get summary pipeline.py     # one asset and what it depends on
 
 - The target comes first, then the files.
 - An asset runs again when its own code changes or when one of its inputs does. Edit
-  `summary` and only `summary` runs. Edit `raw_data` and both run.
+  `summary` and only `summary` runs. Change the output of `raw_data` and both run.
 - `inputs=` has to be written literally in the decorator, because barca reads it from the
   source without importing the file. `inputs=` passed through a variable or a call is an
   error (exit 2); inputs built in a loop are not seen.
@@ -64,8 +64,7 @@ A run creates `.barca/` in the project root:
 - **Do not commit `.barca/`.** Barca writes a `.gitignore` inside it, so git already ignores
   it and nothing needs adding to your own.
 - **Results are cached by run hash.** The run hash covers the function's code, the helpers
-  it uses from your project, and the run hashes of its inputs. It does not cover the bytes
-  of the output.
+  it uses from your project, and by default the output digests of its asset inputs.
 - **The format follows the returned value.** A dict, list, string or number is stored as
   json. A DataFrame, Arrow table or DuckDB relation is stored as parquet. Anything else is
   pickled ([Output Formats and Types](/reference/types/)).
@@ -130,21 +129,19 @@ return `True`/`False`, or `(changed, value)` to also pass data. A change advance
 without requiring a payload; an unchanged signal retains the previous observation.
 
 ```python
-import hashlib
 from pathlib import Path
 
 from barca import asset, sensor
 
 
 @sensor()
-def orders_version() -> str:
-    # anything that identifies the version of the data: an etag, a last-modified time
-    return hashlib.md5(Path("orders.csv").read_bytes()).hexdigest()
+def orders_csv() -> str:
+    return Path("orders.csv").read_text()
 
 
-@asset(inputs={"version": orders_version})
-def orders(version: str) -> list:
-    return Path("orders.csv").read_text().splitlines()[1:]
+@asset(inputs={"text": orders_csv})
+def orders(text: str) -> list:
+    return text.splitlines()[1:]
 
 
 @asset(inputs={"rows": orders})
@@ -161,10 +158,10 @@ barca get order_count pipeline.py    # 1 step runs: the sensor. orders and order
 barca get order_count pipeline.py    # 3 steps run; the value is 3
 ```
 
-- The asset receives only `value` (here `version: str`), not the tuple. The `bool` is the
+- The asset receives only `value` (here `text: str`), not the tuple. The `bool` is the
   change flag: `True` marks the data changed even when `value` is the same as last time, and
   `False` keeps the previous observation (`barca docs assets`, "Sensors").
-- Return only what identifies the data. A value that changes on every run, such as a
+- Return the observation the consumer needs. A value that changes on every run, such as a
   timestamp, re-runs the sensor's consumers every time.
 - A sensor has no inputs.
 - The cache is keyed by the value, not by time. If the sensor returns a value it returned
@@ -178,8 +175,8 @@ through each of these with output.
 ### Recomputing by hand: `--refresh`
 
 ```bash
-barca get order_count pipeline.py --refresh orders                # orders and everything downstream of it
-barca get order_count pipeline.py --refresh orders --no-cascade   # only orders; barca warns that order_count is out of date
+barca get order_count pipeline.py --refresh orders                # orders, then order_count if the rows changed
+barca get order_count pipeline.py --refresh orders --no-cascade   # disable forced downstream refresh
 barca get order_count pipeline.py --refresh-all                   # every asset the target depends on
 ```
 
@@ -217,8 +214,8 @@ def notify(report: dict) -> None:
 ```
 $ barca run notify pipeline.py
 [pipeline.py:notify] Daily revenue: 42000
-[barca] 1/2 steps | done in 0.0s
-Run 14d08771a6ca | ran 'notify' in 0.167s (1 step, 1 phase)
+[barca] 2/2 steps | done in 0.0s
+Run 14d08771a6ca | ran 'notify' in 0.167s (2 steps, 2 phases)
 
 Value:
 null
@@ -234,8 +231,8 @@ null
 
 - Using the wrong command, or putting a file before the target, exits 2 with a message
   that names the right command.
-- A task can depend on assets, sensors and other tasks. An asset or a sensor cannot depend
-  on a task.
+- A task can read assets and sensors. No node can read a task result. Use an ordering-only
+  input to sequence two tasks.
 - An input whose name starts with `_` is for ordering only: the step runs after it, the
   value is not loaded, and the parameter receives `None`.
 

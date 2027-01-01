@@ -104,8 +104,9 @@ instead. If the connection drops during a run, the client exits 3 naming the run
 run continues on the server (`barca history --server`). [Server Mode: a Shared Ledger and --server](/reference/server-mode/) has the full
 rules, and the few declared differences from a local run (the server's paths, `triggered_by`).
 
-The client sends no credentials. Reach the server over a private network (a VPN, Tailscale,
-an internal load balancer), or through a proxy that admits the client's network.
+With [project tokens](/auth/) enabled, set `BARCA_SERVER_TOKEN` on the client.
+Use HTTPS for remote requests. Authentication defaults to off. Restrict access to
+trusted clients.
 
 ## The server as the team's ledger
 

@@ -57,19 +57,25 @@ changes. Only removing the input removes the dependency.
 
 ## An unused input without the prefix is loaded, and reported
 
-An input whose name does not start with `_` is loaded and passed whether or not the function
+An asset input whose name does not start with `_` is loaded and passed whether or not the function
 uses it. At plan time barca reads each function body, and when a step never mentions an input
 (or only `del`s it), `barca plan`, `barca get`, `barca run` and `--dry-run` print one line on
 stderr and add an entry to the `warnings` array of their JSON output:
 
 ```python
-@task(inputs={"migrate": migrate_db})
-def seed_data(migrate):      # never used
+from barca import asset, task
+
+@asset()
+def records():
+    return [1, 2]
+
+@task(inputs={"rows": records})
+def seed_data(rows):      # never used
     insert_seed_records()
 ```
 
 ```
-[barca] warning: unused.py:seed_data never uses its input `migrate`. It is still loaded in full each time the step runs, and it counts toward the step's cache key. Use it, remove it from inputs=, or rename the parameter `_migrate` if it is there for ordering only (a `_` input is not loaded and never flagged)
+[barca] warning: unused.py:seed_data never uses its input `rows`. It is still loaded in full each time the step runs, and it counts toward the step's cache key. Use it, remove it from inputs=, or rename the parameter `_rows` if it is there for ordering only (a `_` input is not loaded and never flagged)
 ```
 
 A `_`-prefixed input is never reported. There is no flag or configuration key that turns the

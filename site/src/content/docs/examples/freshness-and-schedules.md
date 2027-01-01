@@ -80,8 +80,8 @@ Each target is brought up to date, not forced:
   pinned `baseline`, and fires `send_report`, because the result of `report` it reads changed.
 - **`publish` does not fire**, because nothing it reads changed: `baseline` was not
   recomputed.
-- **`standalone` is never run by a tick.** No scheduled node is above it. A node like it is
-  computed by a tick only when a target reads it and it has no cached result.
+- **`standalone` has no scheduled ancestor.** The server checks it separately every minute
+  with scheduling enabled. An existing fresh result keeps the function cached.
 
 The cache is keyed by the sensor's value, not by time. A scheduled asset that fetches outside
 data in its own body, with no sensor upstream, is computed once and then served from cache on
@@ -142,7 +142,7 @@ another run, such as `barca get report pipeline.py` after a fix. See
 
 | Freshness | `barca get` / `barca run` | `barca serve` tick |
 |---|---|---|
-| `Always` (default for assets and tasks) | computed when the target needs it and it has no cached result | below a scheduled node: an asset is computed if it has no cached result; a task runs if its inputs changed since its last successful run. Otherwise not run by a tick. |
+| `Always` (default for assets and tasks) | computed when the target needs it and it has no cached result | below a scheduled node: an asset is computed if it has no cached result; a task runs if its inputs changed since its last successful run. Outside schedule coverage the server checks assets every minute and leaves tasks alone. |
 | `Manual` (default for sensors) | an asset or task upstream is read as it is, even when stale; recomputed only when named | never run by a tick; nodes below read its last result |
 | `Schedule("<cron>")` | no effect | sensor: polled. Asset: checked, computed if no cached result. Task: runs. |
 

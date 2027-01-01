@@ -114,8 +114,8 @@ run's other steps go on (from 0.48.0, #1006):
    on `s3://`, `gs://` or `abfs://` are therefore bound by the store, not by one request after
    another, whatever the worker pool and with or without `batch=`. A dataset prefix's marker
    is read once per run.
-3. **The run waits at its end** for everything it prepared, before the keys an asset no longer
-   has are deleted and before the run is recorded: when `barca get` returns, each sink is at
+3. **The run waits at its end** for everything it prepared, before pruning removed static keys
+   on a full publication and before the run is recorded: when `barca get` returns, each sink is at
    its path or reported as owed. A wait of over 10 seconds prints `[barca] still publishing
    sinks (12s)`.
 

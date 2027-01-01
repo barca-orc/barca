@@ -33,26 +33,24 @@ computed once and then served from cache, whatever happens to the file. After a 
 appended to `orders.csv`, `barca get total pipeline.py` runs 0 steps and returns the old
 total. The same holds for a bucket, a database table or an API.
 
-**What to do instead.** Put a `@sensor` in front of the asset that returns something
-identifying the current version of the data, and make the asset take it as an input. A sensor
-runs every time, and its value is part of the run hash of the assets that read it.
+**What to do instead.** Read the data in a sensor and parse that observation in the asset.
 
 ```python
-import hashlib
+import csv
+import io
+from pathlib import Path
 
-from barca import sensor
+from barca import asset, sensor
 
 
 @sensor()
-def orders_version() -> str:
-    # Return only what identifies the data. For a bucket: the object's etag.
-    return hashlib.sha256(Path("orders.csv").read_bytes()).hexdigest()
+def orders_csv() -> str:
+    return Path("orders.csv").read_text()
 
 
-@asset(inputs={"version": orders_version})
-def orders(version: str) -> list:
-    with Path("orders.csv").open() as f:
-        return list(csv.DictReader(f))
+@asset(inputs={"text": orders_csv})
+def orders(text: str) -> list:
+    return list(csv.DictReader(io.StringIO(text)))
 ```
 
 For a one-off recompute without a sensor, name the asset:
@@ -81,7 +79,7 @@ def user_counts(_done) -> dict:
 **What happens.** Barca rejects the graph before anything runs (exit 2):
 
 ```
-DAG error: task 'bad.py:migrate_db' cannot be an input to asset 'bad.py:user_counts' (tasks are never cached, so this would poison caching)
+DAG error: task 'bad.py:migrate_db' cannot be an input to asset 'bad.py:user_counts' (use an asset for data or an underscore input to order two tasks)
 ```
 
 **What to do instead.** If the upstream produces a value worth caching, make it an `@asset`.

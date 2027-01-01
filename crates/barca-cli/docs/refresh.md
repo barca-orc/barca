@@ -203,7 +203,7 @@ differs from that success and `detail` reads `changed: code (+1 more)`, with the
 `artifact_missing` (the result is cached, but its
 artifact is gone and something needs to read it) or `evicted` (the same, because the cache size
 limit deleted it). A `cached` step of an asset pinned with `barca pin` has `reason` `pinned`
-(`barca docs pins`). Under `--no-cascade`, a cached step downstream of a refreshed asset carries a
+(`barca docs pins`). With `--no-cascade`, a cached consumer across a `cutoff=False` edge can carry a
 `warning`. A step that reads a sensor is predicted from the sensor's last recorded output, and
 its `detail` says so (`assumes sensor 'etag' returns the same value as its last run`); under
 `--poll-sensors` it is predicted from what the sensor returned, and says that. `summary` counts

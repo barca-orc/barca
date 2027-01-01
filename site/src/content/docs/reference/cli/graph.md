@@ -1,13 +1,13 @@
 ---
 title: "barca graph"
-description: "Plan or run a local experimental JSON graph document."
+description: "Plan or run a JSON graph locally, or submit it to a server."
 editUrl: https://github.com/barca-orc/barca/edit/main/crates/barca-cli/docs/graph.md
 ---
 
 <!-- Generated from crates/barca-cli/docs/graph.md (barca docs graph). Edit that file, then regenerate: BARCA_UPDATE_SNAPSHOTS=1 cargo test -p barca site_pages_tests:: (or scripts/update-cli-snapshots.sh). -->
 
 `barca graph` is an experimental way to plan or execute a complete JSON graph on this
-machine. Supply its targets and optional partition keys on the command line. The graph
+machine, or submit a graph to a server with `--submit`. For local execution, supply its targets and optional partition keys on the command line. The graph
 document describes the definitions and dependencies.
 
 ```sh

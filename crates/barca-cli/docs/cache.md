@@ -28,13 +28,12 @@ below one is `cached` while it is up to date against that node's current result,
 
 ## What is cached
 
-Each asset step has a **run hash**: a hash of the function's definition, its inputs' run hashes,
-the output of any sensor or `Manual` asset it reads (and, in place of the run hash, the output
-of an `@asset(cutoff=True)` it reads: `barca docs external-data`, "Early cutoff"), for partitioned assets the partition key,
-and the values of any environment variables it declares with `env=[...]`. If the hash matches a
-previous successful materialization, the artifact is reused and the function does not run.
-Change the function's code, any upstream, a sensor's or `Manual` asset's output or a declared
-environment variable and the hash changes, so only the affected subgraph re-runs.
+Each asset step has a **run hash** covering its definition, sensor observations,
+asset input digests, partition key and the values of variables declared with `env=[...]`.
+By default, an asset input contributes its output bytes. With `cutoff=False` on the
+producer, its run hash counts instead (see `barca docs external-data`, "Early cutoff").
+A matching successful materialization lets Barca reuse the artifact. A change in an
+upstream definition alone can leave every consumer cached.
 
 - Tasks and sensors are never served from cache. Partitioned assets are cached per key (see
   `barca docs partitions`).

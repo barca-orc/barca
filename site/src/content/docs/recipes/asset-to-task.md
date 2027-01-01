@@ -39,7 +39,7 @@ with the step's id. In a terminal `run` prints the task's value under the summar
 ```
 [pipeline.py:deploy] deploying model v3
 [barca] 2/2 steps | done in 0.0s
-Run 150dcb149a6c | ran 'deploy' in 0.064s (2 steps, 1 phase)
+Run 150dcb149a6c | ran 'deploy' in 0.064s (2 steps, 2 phases)
 
 Value:
 {
@@ -52,7 +52,7 @@ Second run: one step. `model` is served from cache and `deploy` runs again.
 ```
 [pipeline.py:deploy] deploying model v3
 [barca] 1/2 steps | done in 0.0s
-Run 150f3857378c | ran 'deploy' in 0.061s (1 step, 1 phase)
+Run 150f3857378c | ran 'deploy' in 0.061s (1 step, 2 phases)
 
 Value:
 {
@@ -95,10 +95,10 @@ To recompute the asset as well, name it: `barca run deploy pipeline.py --refresh
   barca rejects the edge when it builds the graph (exit 2):
 
   ```
-  DAG error: task 'bad.py:migrate_db' cannot be an input to asset 'bad.py:user_counts' (tasks are never cached, so this would poison caching)
+  DAG error: task 'bad.py:migrate_db' cannot be an input to asset 'bad.py:user_counts' (use an asset for data or an underscore input to order two tasks)
   ```
 
-  A task may be an input to another task; see
+  Only an ordering edge can connect two tasks; see
   [Ordering-Only Dependencies](/recipes/ordering-only-deps/).
 - **A task that fails is not retried unless you ask.** See
   [Error Handling](/recipes/retries-timeouts-failures/).

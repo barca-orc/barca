@@ -162,8 +162,8 @@ fetch_prices pricing.py` answers `Asset 'fetch_prices' not found. Available: pri
 - **Old results stay until the cache size limit evicts them.** Results under ids that no longer
   exist stay on disk until `.barca/` reaches its size limit or you run `barca gc`
   ([Disk Use](/reference/disk/)).
-- **Downstream assets follow their upstream.** When an asset recomputes because of a rename
-  or move, everything downstream of it recomputes too.
+- **Check downstream declarations.** Updating an input reference can change a consumer’s
+  definition. Beyond that edge, unchanged output bytes can keep consumers cached.
 
 If you expect to reorganize files, give assets a `name=` before they accumulate history you
 want to keep.

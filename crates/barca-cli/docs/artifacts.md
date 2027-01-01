@@ -48,21 +48,10 @@ new data, so new bytes are what the refresh is for: no warning, no `bytes_change
 `last_bytes_change`. What reads it is stale after such a refresh, since its bytes count in their
 run hashes (`barca docs scheduling`).
 
-An asset that is expected to return new bytes for the same code and inputs, such as a snapshot
-of an external system, can say so with `@asset(deterministic=False)`: barca then neither warns
-nor sets `bytes_changed` or `last_bytes_change` for it. Nothing else changes. Its result is
-cached under its run hash like any asset's (it is not recomputed more often), what reads it is
-hashed with its run hash as before (new bytes alone do not make them stale; make the external
-data an input, a sensor or `freshness=Manual` for that), and the argument is not part of the run
-hash, so adding or removing it recomputes nothing.
-
-```python
-from barca import asset
-
-@asset(deterministic=False)
-def exchange_rates() -> dict:
-    return fetch_rates()   # an external snapshot: new bytes are expected
-```
+Use `@asset(deterministic=False)` to suppress the warning and the
+`bytes_changed` and `last_bytes_change` fields when a serializer writes variable
+metadata. The flag has no effect on the cache key. New bytes still invalidate
+consumers by default. Observe external data with a sensor.
 
 `barca status` shows the last such event even after a later unchanged recompute: its JSON has
 `last_bytes_change` (node id, run hash, digest, UTC timestamp) and

@@ -61,7 +61,7 @@ did not raise:
 
 ```
 [barca] 4/4 steps | done in 3.2s
-Run 1504cbf23786 | ran 'deploy_all' in 1.229s (2 steps, 1 phase)
+Run 1504cbf23786 | ran 'deploy_all' in 1.229s (2 steps, 2 phases)
 
 Value:
 {

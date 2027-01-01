@@ -35,8 +35,8 @@ def notify(_migrate) -> None:
 - An `inputs` key starting with `_` means "run after, but do not load the data": the
   parameter receives `None` and no artifact is deserialized.
 - `@task(freshness=Schedule("<cron>"))` runs on a timer under `barca serve`.
-- `@task` takes the same arguments as `@asset`; the table is in `barca docs assets`, "Accepted
-  arguments". `partitions=` runs the task once per key, with the key passed as the parameter
+- Only assets accept `deterministic=` and `cutoff=`. See `barca docs assets`, "Accepted
+  arguments", for the full list. `partitions=` runs the task once per key, with the key passed as the parameter
   named in the dict (`barca docs partitions`). `serializer=` forces the format its return value
   is stored in. Any other argument (`when=`, `after=`, a misspelt `input=`) is an error when
   the file is read, exit 2.
@@ -45,7 +45,7 @@ def notify(_migrate) -> None:
 
 ```bash
 barca run send_email pipeline.py                      # task runs; upstream assets come from cache
-barca run send_email pipeline.py --refresh report     # re-materialize report and what is downstream of it
+barca run send_email pipeline.py --refresh report     # refresh report and check downstream inputs
 barca run send_email pipeline.py --refresh report --no-cascade   # re-materialize only report
 barca run send_email pipeline.py --refresh-all        # re-materialize every upstream asset
 ```

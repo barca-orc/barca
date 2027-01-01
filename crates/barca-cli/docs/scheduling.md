@@ -70,8 +70,8 @@ A tick of a scheduled node is one run with several targets: the scheduled node, 
 `Always` node below it and every `Always` node below an unscheduled sensor (one with no
 `Schedule` of its own) that the run polls ("A sensor a tick polls", below). The walk down, from the scheduled node or from a polled sensor,
 goes past a `Manual` asset or task (which is not updated) and stops at a node with a `Schedule`
-of its own (which follows its own ticks). An `Always` node that is neither below a scheduled
-node nor below an unscheduled sensor some tick polls is never touched by a tick. A tick brings each target up to
+of its own (which follows its own ticks). Outside that coverage the server checks `Always` assets and their sinks
+every minute. This separate check does not target tasks. A tick brings each target up to
 date; it does not force it:
 
 - The scheduled node: a **sensor** is polled; an **asset** and its cone are checked, each asset

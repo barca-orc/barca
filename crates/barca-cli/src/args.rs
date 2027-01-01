@@ -225,9 +225,9 @@ Examples:
   barca get total pipeline.py other.py     # target defined across several files
   barca get orders pipeline.py --refresh orders --json  # check recomputed artifact bytes
   barca get total pipeline.py --refresh-all        # recompute everything in that cone
-  barca get total pipeline.py --refresh clean      # recompute clean and everything downstream of it
+  barca get total pipeline.py --refresh clean      # refresh clean and check downstream inputs
   barca get total pipeline.py --refresh 'clean[account=A],clean[account=C]' # refresh a set; retain full DAG
-  barca get total pipeline.py --refresh clean --no-cascade   # recompute only clean
+  barca get total pipeline.py --refresh clean --no-cascade   # disable forced downstream refresh
   barca get total pipeline.py --dry-run    # what would run vs come from cache; no steps execute
   barca get total pipeline.py --dry-run --json   # also `uploads`: results still waiting for the store
   barca get scored pipeline.py --dry-run --json  # partitions.changed: per key, what changed (a dict sensor's new value)
@@ -280,9 +280,9 @@ Examples:
   barca run deploy                                     # find the task anywhere in the project and run it
   barca run deploy pipelines/                          # only read files under pipelines/
   barca run deploy pipeline.py                         # task runs; upstream assets come from cache
-  barca run deploy pipeline.py --refresh fetch,clean   # re-materialize these and everything downstream of them
+  barca run deploy pipeline.py --refresh fetch,clean   # refresh both and check downstream inputs
   barca run deploy pipeline.py --refresh 'fetch[account=A],fetch[account=C]' # refresh a set; retain full DAG
-  barca run deploy pipeline.py --refresh fetch --no-cascade   # re-materialize only fetch; downstream stays cached
+  barca run deploy pipeline.py --refresh fetch --no-cascade   # disable forced downstream refresh
   barca run deploy pipeline.py --refresh-all           # re-materialize every upstream asset
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
@@ -764,15 +764,13 @@ pub(crate) enum Cli {
         #[arg(help = "Override declared batching: none, all, N or NODE=N (experimental)", long_help = None)]
         batch: Vec<String>,
         /// Assets to force re-materialize, as ONE comma-separated list (`--refresh a,b`, not
-        /// `--refresh a b`); the target itself may be named. Every asset downstream of them in
-        /// the target's cone re-materializes too (see --no-cascade)
+        /// `--refresh a b`); the target itself may be named. Consumers check output bytes by default.
         #[arg(long, value_delimiter = ',', conflicts_with = "refresh_all")]
-        #[arg(help = "Recompute assets or selected keys and their dependents: --refresh a,b", long_help = None)]
+        #[arg(help = "Recompute named assets or keys and check downstream inputs: --refresh a,b", long_help = None)]
         refresh: Option<Vec<String>>,
-        /// With --refresh: re-materialize only the named assets, not what is downstream of
-        /// them. Cached downstream assets then do not reflect the refresh; barca warns
+        /// Disable forced propagation. Changed input bytes still invalidate consumers.
         #[arg(long, requires = "refresh")]
-        #[arg(help = "Refresh only named assets; cached downstream results may be outdated", long_help = None)]
+        #[arg(help = "Disable forced refresh of consumers. Changed input bytes still count", long_help = None)]
         no_cascade: bool,
         /// Force re-materialize EVERY asset in the target's cone (nothing comes from cache)
         #[arg(long)]
@@ -842,15 +840,13 @@ pub(crate) enum Cli {
         #[arg(help = "Target(s), then optional files/directories; omit files to discover the project", long_help = None)]
         args: Vec<String>,
         /// Upstream assets to force re-materialize, as ONE comma-separated list
-        /// (`--refresh a,b`, not `--refresh a b`). Every asset downstream of them in the
-        /// task's cone re-materializes too (see --no-cascade)
+        /// (`--refresh a,b`, not `--refresh a b`). Consumers check output bytes by default.
         #[arg(long, value_delimiter = ',', conflicts_with = "refresh_all")]
-        #[arg(help = "Recompute assets or selected keys and their dependents: --refresh a,b", long_help = None)]
+        #[arg(help = "Recompute named assets or keys and check downstream inputs: --refresh a,b", long_help = None)]
         refresh: Option<Vec<String>>,
-        /// With --refresh: re-materialize only the named assets, not what is downstream of
-        /// them. Cached downstream assets then do not reflect the refresh; barca warns
+        /// Disable forced propagation. Changed input bytes still invalidate consumers.
         #[arg(long, requires = "refresh")]
-        #[arg(help = "Refresh only named assets; cached downstream results may be outdated", long_help = None)]
+        #[arg(help = "Disable forced refresh of consumers. Changed input bytes still count", long_help = None)]
         no_cascade: bool,
         /// Force re-materialize EVERY asset in the task's cone (nothing comes from cache)
         #[arg(long)]
@@ -1340,7 +1336,7 @@ pub(crate) enum Cli {
         #[command(flatten)]
         server: ServerFlags,
     },
-    /// Pause assets on a barca server: scheduled runs skip them until resumed (experimental)
+    /// Pause a graph, asset, sink or schedule on a barca server (experimental)
     ///
     /// TARGET is a node, named as for `barca get`, or a file (`pipeline.py`: every node of it).
     /// A scheduled tick does not compute a paused node: a paused target is a skipped step with
@@ -1380,14 +1376,14 @@ pub(crate) enum Cli {
         #[command(flatten)]
         server: ServerFlags,
     },
-    /// Resume paused assets on a barca server (experimental)
+    /// Resume a graph, asset, sink or schedule on a barca server (experimental)
     ///
     /// The next scheduled tick computes them again; the ticks they skipped are not caught up.
     #[command(after_help = quick_help("resume", RESUME_HELP), after_long_help = RESUME_HELP, long_about = None)]
     Resume {
         /// The node or file to resume
         #[arg(required_unless_present_any = ["all", "schedule"], conflicts_with = "all")]
-        #[arg(help = "Node or file.py to resume", long_help = None)]
+        #[arg(help = "Node, file.py, sink=PATH or '*' for the whole graph", long_help = None)]
         target: Option<String>,
         /// Resume one paused schedule instead: the scheduled NODE fires again from its next tick
         #[arg(long, value_name = "NODE", conflicts_with_all = ["target", "downstream", "all"])]

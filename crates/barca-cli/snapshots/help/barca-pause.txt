@@ -1,4 +1,4 @@
-Pause assets on a barca server: scheduled runs skip them until resumed (experimental)
+Pause a graph, asset, sink or schedule on a barca server (experimental)
 
 Usage: barca pause [OPTIONS] [TARGET]
 

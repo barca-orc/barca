@@ -41,8 +41,9 @@ the branch after this change. Proposed rules and unanswered questions are eviden
 - **P-7, K-5, K-6** — automatic cache limits, static pruning and scratch reclamation
   exist. Keys contribute to cache identity. Status has no orphan label.
 - **P-8** — checked manual and example snapshots for direct file, HTTP and table
-  reads. Scheduling and partition examples use sensors. The CSV example violated
-  A-2 and was corrected. The search does not establish purity of arbitrary helpers.
+  reads. Scheduling and partition examples use sensors. The CSV, warehouse and batched partition examples now pass sensor observations
+  into assets. Retry examples use tasks to write attempt logs. The site API, configuration,
+  scheduler and refresh examples now describe the new defaults. The search does not establish purity of arbitrary helpers.
 - **S-6, R-2, Q-1–Q-2** — Barca tracks paths and formats for sinks. Tasks are
   opaque. `get` can publish, including in a notebook. Standalone declarations and a server-only condition are implementation choices.
 - **T-4, E-4** — data-edge errors name both endpoints before work. There was no

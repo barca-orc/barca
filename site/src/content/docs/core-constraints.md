@@ -31,7 +31,7 @@ $ barca list cyc.py
 ```
 
 The exit code is 2. The same check rejects an input that names an unknown node, a sensor with
-inputs, and a task used as an input to an asset or a sensor.
+inputs, and any edge that reads a task result. An underscore input can order two tasks.
 
 ## Python interpreter resolution
 
@@ -99,9 +99,9 @@ to read costs nothing. Deleting all of `.barca/` removes the cache and the histo
 - `Always` nodes are brought up to date at each tick of a scheduled node above them, and at
   each tick that polls an unscheduled sensor above them: an asset
   when it has no cached result for its current run hash, a task when its inputs changed since
-  its last successful run. The walk down stops at a node with its own `Schedule`. A node
-  that is neither below a scheduled node nor below an unscheduled sensor some tick polls is
-  never run by a tick.
+  its last successful run. The walk down stops at a node with its own `Schedule`. With scheduling enabled,
+  the server also checks uncovered `Always` assets and eligible sinks every minute.
+  That automatic check never targets tasks.
 - `Manual` assets and tasks pin themselves. A tick never runs one, and `barca get` or
   `barca run` of something below it reads its latest successful result, even when stale, and
   says so on stderr. Only naming it in `--refresh` (or `--refresh-all`) recomputes

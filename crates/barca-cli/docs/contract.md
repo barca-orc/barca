@@ -292,8 +292,8 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca serve` | `[<FILES>...]` | experimental: the HTTP API and scheduler are young: opt-in project tokens, routes may change; the older trigger routes remain deprecated aliases for Python Client compatibility, with no scheduled removal; a removal migrates Client first and lands in a minor release; runs share identical in-flight asset steps (new in 0.39.4, #654), with cancellation survival still open | Manage runs, schedules and results on a server |
 | `barca cancel` | `<RUN_ID>` | experimental: Cancel a queued or running server run; the response follows DELETE /runs/{id} | Cancel a queued or running server run |
 | `barca queue` | `[<ACTION>]` | experimental: new in 0.29.4: the run queue's JSON shape, its table and the pause's scope may change after field use | Show a barca server's run queue, or pause or resume it (experimental) |
-| `barca pause` | `[<TARGET>]` | experimental: new in 0.41: pausing assets for scheduled runs; the JSON shape, the table and what a pause covers may change after field use | Pause assets on a barca server: scheduled runs skip them until resumed (experimental) |
-| `barca resume` | `[<TARGET>]` | experimental: new in 0.41: resuming paused assets; the JSON shape and the table may change after field use | Resume paused assets on a barca server (experimental) |
+| `barca pause` | `[<TARGET>]` | experimental: new in 0.41: pausing assets for scheduled runs; the JSON shape, the table and what a pause covers may change after field use | Pause a graph, asset, sink or schedule on a barca server (experimental) |
+| `barca resume` | `[<TARGET>]` | experimental: new in 0.41: resuming paused assets; the JSON shape and the table may change after field use | Resume a graph, asset, sink or schedule on a barca server (experimental) |
 | `barca list` | `[<FILES>...]` | stable | List all discovered definitions (assets, tasks, sensors) with their deps |
 | `barca status` | `[<ARGS>...]` | stable | Show every node's cache state, last materialization and artifact shape (read-only) |
 | `barca sql` | `[<QUERY>] [<FILES>...]` | experimental: new in 0.13: the view naming and the JSON result shape may change after field use | Query cached results with SQL (DuckDB) — each asset is a named view |
@@ -372,8 +372,8 @@ default, and any aliases.
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
 | `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
-| `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
-| `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
+| `--refresh` | comma-separated names | - | stable | Recompute named assets or keys and check downstream inputs: --refresh a,b |
+| `--no-cascade` | - | default `false` | stable | Disable forced refresh of consumers. Changed input bytes still count |
 | `--refresh-all` | - | default `false` | stable | Recompute every asset needed by the target |
 | `--dry-run` | - | default `false` | stable | Preview cached and planned work; execute nothing and record no run |
 | `--poll-sensors` | - | default `false` | experimental: new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use | With --dry-run: run the sensors and predict with their values; record nothing (experimental) |
@@ -393,8 +393,8 @@ default, and any aliases.
 |---|---|---|---|---|
 | `--ledger` | - | default `false` | experimental: Compute locally against a shared ledger and store | Compute here using the configured server's shared ledger (experimental) |
 | `<ARGS>...` | - | required | stable | Target(s), then optional files/directories; omit files to discover the project |
-| `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
-| `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
+| `--refresh` | comma-separated names | - | stable | Recompute named assets or keys and check downstream inputs: --refresh a,b |
+| `--no-cascade` | - | default `false` | stable | Disable forced refresh of consumers. Changed input bytes still count |
 | `--refresh-all` | - | default `false` | stable | Recompute every asset needed by the target |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
 | `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): as `get --with-upstream` | With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental |
@@ -626,7 +626,7 @@ default, and any aliases.
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
-| `<TARGET>` | - | - | experimental (with the command) | Node or file.py to resume |
+| `<TARGET>` | - | - | experimental (with the command) | Node, file.py, sink=PATH or '*' for the whole graph |
 | `--schedule` | `NODE` | - | experimental (with the command) | Resume the schedule of this scheduled node instead of nodes |
 | `--downstream` | - | default `false` | experimental (with the command) | Also resume the nodes below the target that its pause holds |
 | `--all` | - | default `false` | experimental (with the command) | Resume every paused node |

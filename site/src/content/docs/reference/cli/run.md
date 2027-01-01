@@ -19,7 +19,7 @@ barca run <task[,task...]> [file.py|dir/ ...] [--refresh a,b [--no-cascade] | --
 ```
 $ barca run notify pipeline.py
 [barca] 1/3 steps | done in 0.0s
-Run 14f1e316840c | ran 'notify' in 0.074s (1 step, 1 phase)
+Run 14f1e316840c | ran 'notify' in 0.074s (1 step, 2 phases)
 
 Value:
 {
@@ -28,7 +28,7 @@ Value:
 ```
 
 ```bash
-barca run deploy pipeline.py --refresh fetch,transform  # recompute these and everything downstream of them
+barca run deploy pipeline.py --refresh fetch,transform  # refresh these and check downstream inputs
 barca run deploy pipeline.py --dry-run --refresh fetch  # preview the cascade
 ```
 
