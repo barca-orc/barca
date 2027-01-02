@@ -74,8 +74,10 @@ pub use barca_model::model;
 pub use barca_model::model::{CronExpr, Freshness, NodeKind, StepId};
 pub use barca_model::packs;
 pub use barca_model::process;
+pub use barca_model::python_content::return_type as python_return_type;
 pub use barca_model::run_explain;
 pub use barca_model::run_scope;
+pub use barca_model::safe_node_id;
 pub use barca_model::sinks_mode;
 #[cfg(test)]
 use barca_model::source_scan;

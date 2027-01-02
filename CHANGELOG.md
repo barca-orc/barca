@@ -2,17 +2,18 @@
 
 Release notes for barca, newest first: each `## <version> (<date>)` section is published as that
 version's [GitHub release](https://github.com/barca-orc/barca/releases) body, and changes not
-released yet collect under `## Pending
-
-- Store graph revisions across server restarts and report them at `GET /project/version`.
-  Trusted operators can publish local JSON results on a managed host with
-  `python -m barca.deploy publish` without activating code or changing pins.
-- Run batches and publish local Parquet datasets in DuckDB graph documents without
-  starting Python, including publication from cached artifacts.`. Releases 0.1.2 to 0.23.x have their notes only on
+released yet collect under `## Pending`. Releases 0.1.2 to 0.23.x have their notes only on
 GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; the "0.1.2 to
 0.8.0" summary below lists what the earlier of them shipped.
 
 ## Pending
+
+- Store graph revisions across server restarts and report them at `GET /project/version`.
+  Trusted operators can publish selected partitions of JSON, Parquet, CSV or pickle
+  results on a managed host with `python -m barca.deploy publish` without activating
+  code or changing pins.
+- Run batches and publish local Parquet datasets in DuckDB graph documents without
+  starting Python, including publication from cached artifacts.
 
 - Allow `evaluate` to compute assets that have sinks. Evaluation keeps publication off
   for both newly computed and cached results, locally and on a server.

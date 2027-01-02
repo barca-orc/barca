@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '43'
-  description: 'Normative current wire contract; specification version 43 is independent of package versions.
+  version: '44'
+  description: 'Normative current wire contract; specification version 44 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -410,7 +410,7 @@ paths:
   /publish:
     post:
       operationId: publish_operator_result
-      summary: Publish a trusted JSON value through a managed host's owner-only socket
+      summary: Publish trusted asset results through a managed host's owner-only socket
       description: TCP requests are refused. The active deployment supplies every destination.
       requestBody:
         required: true
@@ -419,11 +419,26 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [deployment, node_id, value, imports]
+              required: [deployment, node_id, imports]
+              oneOf:
+                - required: [value]
+                - required: [artifacts]
               properties:
                 deployment: {type: string}
                 node_id: {type: string}
                 value: {}
+                artifacts:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [key, format, data, sha256]
+                    properties:
+                      key: {type: [string, 'null'], description: Canonical partition key or null for an unpartitioned asset}
+                      format: {enum: [json, parquet, csv, pickle]}
+                      data: {type: string, contentEncoding: base64}
+                      sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
                 imports:
                   type: object
                   additionalProperties: {type: string}

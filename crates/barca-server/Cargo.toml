@@ -4,6 +4,7 @@ version = "0.65.0"
 edition = "2024"
 
 [dependencies]
+base64 = { workspace = true }
 barca-service = { path = "../barca-service" }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "time", "sync", "fs"] }

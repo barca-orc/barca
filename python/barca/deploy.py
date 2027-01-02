@@ -7,6 +7,7 @@ A bundle is executable code. Review it before applying it, just like a checkout.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -117,13 +118,79 @@ def _run(root: Path, *args: str) -> dict:
     return json.loads(run.stdout)
 
 
-def _result(root: Path, target: str, mode: str = "off") -> dict:
+def _result(root: Path, target: str, mode: str = "off", partition: str | None = None) -> dict:
+    """Capture artifact bytes before the temporary build directory goes away."""
+    from barca import _packs
+
     if not target or target.startswith("-"):
         raise ValueError("expected an asset target")
-    run = _run(root, "get", target, "--sinks", mode, "-o", "value")
-    versions = {step["id"]: step["run_hash"] for step in run["steps"]}
-    value = run["final_output"]
-    return {"inputs_and_definitions": versions, "value": value, "content": _digest(value)}
+    selection = ["--partition", partition] if partition else []
+    run = _run(root, "get", target, "--sinks", mode, *selection)
+    output = run["final_output"]
+    if not output:
+        raise ValueError("no result to publish")
+    if any("run_hash" not in step for step in run["steps"]):
+        # The execution summary collapses partitioned steps. The run's key
+        # ledger includes the exact hashes and packed paths, even for cache hits.
+        history = subprocess.run(
+            [_find_binary(), "history", run["run_id"], "--keys", "--local", "--json"],
+            cwd=root,
+            env=_environment(),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if history.returncode:
+            raise ValueError(history.stderr.strip())
+        versions = {}
+        refs = []
+        for line in history.stdout.splitlines():
+            row = json.loads(line)
+            if row["type"] != "key":
+                continue
+            versions[row["node_id"]] = row["run_hash"]
+            if target in (row["node"], row["node"].rsplit(":", 1)[-1]):
+                refs.append(
+                    (
+                        row.get("partition") or None,
+                        {
+                            "path": row["artifact"],
+                            "format": row["format"],
+                            "size_bytes": row["size_bytes"],
+                        },
+                    )
+                )
+        if not refs:
+            raise ValueError(f"no recorded artifacts for {target}")
+        refs.sort(key=lambda pair: pair[0] or "")
+    else:
+        versions = {step["id"]: step["run_hash"] for step in run["steps"]}
+        refs = [(None, output["_barca_artifact"])]
+    artifacts = []
+    size = 0
+    for key, meta in refs:
+        path = root / meta["path"]
+        size += meta["size_bytes"]
+        if size > LIMIT:
+            raise ValueError("results exceed 32 MiB. Select fewer keys with --partition")
+        raw = _packs.read_any(path)
+        if key is None and meta["format"] == "json":
+            value = json.loads(raw)
+            return {"inputs_and_definitions": versions, "value": value, "content": _digest(value)}
+        artifacts.append(
+            {
+                "key": key,
+                "format": meta["format"],
+                "data": base64.b64encode(raw).decode("ascii"),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+    return {
+        "inputs_and_definitions": versions,
+        "artifacts": artifacts,
+        "partition": partition,
+        "content": _digest(artifacts),
+    }
 
 
 def _import_input(work: Path, server: str, name: str) -> dict:
@@ -168,6 +235,7 @@ def build(
     server: str | None = None,
     inputs: list[str] | None = None,
     publish_local: Path | None = None,
+    partition: str | None = None,
 ) -> dict:
     """Capture the exact sources before computing, isolated from checkout edits."""
     files = _sources(root)
@@ -182,7 +250,7 @@ def build(
             raise ValueError("--input requires --server and --target")
         imported = {name: _import_input(work, server, name) for name in inputs or [] if server}
         mode = f"local:{publish_local.resolve()}" if publish_local else "off"
-        results = {target: _result(work, target, mode) for target in targets}
+        results = {target: _result(work, target, mode, partition) for target in targets}
         for record in imported.values():
             used = False
             for result in results.values():
@@ -281,8 +349,11 @@ def _verify_results(work: Path, bundle: dict) -> None:
             ):
                 raise ValueError(f"upstream {name} changed. Pull current and recompute")
         for target, claimed in bundle["results"].items():
-            observed = _result(work, target)
-            checked = _result(replay, target) if bundle["imports"] else observed
+            selection = claimed.get("partition")
+            observed = _result(work, target, partition=selection)
+            checked = (
+                _result(replay, target, partition=selection) if bundle["imports"] else observed
+            )
             if _encode(checked) != _encode(claimed) or observed["content"] != claimed["content"]:
                 raise ValueError(
                     f"result or inputs changed for {target}. Pull current and recompute"
@@ -438,15 +509,24 @@ def publish(store: Path, bundle: dict) -> dict:
     requests = []
     for target, result in bundle["results"].items():
         matches = [n for n in assets if target in (n, n.rsplit(":", 1)[-1])]
-        if len(matches) != 1 or matches[0] not in result["inputs_and_definitions"]:
+        if len(matches) != 1:
             raise ValueError(f"expected a single deployed asset for {target}")
-        if _digest(result["value"]) != result["content"]:
+        node = matches[0]
+        if ("value" in result) == ("artifacts" in result):
+            raise ValueError(f"expected one result representation for {target}")
+        field = "artifacts" if "artifacts" in result else "value"
+        if _digest(result[field]) != result["content"]:
             raise ValueError(f"result digest mismatch for {target}")
+        keys = [a["key"] for a in result["artifacts"]] if field == "artifacts" else [None]
+        for key in keys:
+            step = node if key is None else f"{node}[{key}]"
+            if step not in result["inputs_and_definitions"]:
+                raise ValueError(f"missing computation for {step}")
         requests.append(
             {
-                "node_id": matches[0],
+                "node_id": node,
                 "deployment": _identity(head, manifest),
-                "value": result["value"],
+                field: result[field],
                 "imports": versions,
             }
         )
@@ -585,6 +665,7 @@ def main() -> None:
             cmd.add_argument("--server")
             cmd.add_argument("--input", action="append", default=[])
             cmd.add_argument("--publish-local", type=Path)
+            cmd.add_argument("--partition", help="select result keys as in barca get --partition")
         if name in {"patch", "publish"}:
             cmd.add_argument("bundle")
         if name == "serve":
@@ -607,6 +688,7 @@ def main() -> None:
                 server=a.server,
                 inputs=a.input,
                 publish_local=a.publish_local,
+                partition=a.partition,
             )
         elif a.action == "release":
             if a.store.resolve().is_relative_to(a.directory.resolve()):

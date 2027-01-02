@@ -1476,6 +1476,8 @@ def republish(request: dict) -> dict:
             # A sink in the artifact's format is a copy of the cached bytes (#1005); the value is
             # read only when some sink is written in another format, or as a dataset.
             needs_value = source is None or not all(copies_artifact(s, fmt) for s in sinks)
+            if needs_value and item.get("copy_only"):
+                raise SinkError("a handed-off pickle can only be copied to a pickle file")
             value = _cached_value(item) if needs_value else None
         except Exception as exc:
             why = _storage.safe_error(

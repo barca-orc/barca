@@ -40,7 +40,7 @@ pub(crate) const CREATE: &str = "CREATE TABLE IF NOT EXISTS sink_publications (
 /// before writing so even a partial failure cannot certify obsolete bytes.
 pub async fn begin_handoff(
     db_path: &str,
-    node: &str,
+    nodes: &[String],
     imports: &BTreeMap<String, String>,
 ) -> Result<bool, BarcaError> {
     let _g = db::db_guard_for(db_path).await;
@@ -66,9 +66,11 @@ pub async fn begin_handoff(
         conn.execute(CREATE, ())
             .await
             .map_err(failed("creating publication table"))?;
-        db::sink_publications::invalidate_for_handoff(&conn, node)
-            .await
-            .map_err(failed("invalidating old publications"))?;
+        for node in nodes {
+            db::sink_publications::invalidate_for_handoff(&conn, node)
+                .await
+                .map_err(failed("invalidating old publications"))?;
+        }
         // A fresh proof can skip the publication check on a cached result.
         db::pins::forget_proofs(&conn).await?;
         Ok(true)

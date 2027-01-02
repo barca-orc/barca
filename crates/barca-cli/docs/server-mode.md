@@ -1120,10 +1120,15 @@ python -m barca.deploy publish /srv/store result.json --host production
 
 The SSH command sends the parent, imported versions and computed results. The
 host uses its owner-only project socket. HTTP tokens cannot authorize this write.
-The host trusts the operator's JSON result and checks its digest, deployment,
+The host trusts the operator's result and checks its digest, deployment,
 imported run hashes and pauses. The server supplies the destinations, including
-server-only sinks. This operation supports unpartitioned assets with declared
-destinations. It leaves pins, deployed code and cached asset values unchanged.
+server-only sinks. Build includes every result key by default. Add
+`--partition region=eu` to the build command to update only that selection.
+The host checks each key against the deployed partition dimensions and static
+values before writing. JSON, Parquet and CSV use the regular file and dataset
+writers. Pickle artifacts can only be copied to matching files. The host never
+unpickles them. The 32 MiB bundle limit includes base64 encoding and source.
+Publication leaves pins, deployed code and cached asset values unchanged.
 An ordinary get can publish the deployed result again. Targets and destinations
 are written separately, so a failure can leave some destinations updated.
 

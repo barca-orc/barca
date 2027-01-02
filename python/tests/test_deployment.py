@@ -1,5 +1,6 @@
 """Trusted single-host deployment and publication from an asset version."""
 
+import contextlib
 import copy
 import json
 import subprocess
@@ -122,25 +123,26 @@ def test_activation_preserves_pins_and_rejects_removal(project):
     assert deploy.current(store) == head
 
 
+def _ready(url):
+    try:
+        with urllib.request.urlopen(url + "/health", timeout=1) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
 def test_versioned_server_owns_lock_refuses_legacy_writers_and_refreshes(project):
     repo, store, base = project
     port = free_port()
     root = store / base["directory"]
     url = f"http://127.0.0.1:{port}"
 
-    def ready():
-        try:
-            with urllib.request.urlopen(url + "/health", timeout=1) as response:
-                return response.status == 200
-        except OSError:
-            return False
-
     proc = subprocess.Popen(
         [sys.executable, "-m", "barca.deploy", "serve", str(store), "--port", str(port)],
         env=clean_env(),
     )
     try:
-        wait_until(ready, proc=proc)
+        wait_until(lambda: _ready(url), proc=proc)
         with pytest.raises(ValueError, match="Drain"):
             deploy.promote(store, deploy.build(repo, base, []), "patch", "while running")
         for route in ["/dynamic", "/ledger/runs", "/ledger/refresh"]:
@@ -158,7 +160,7 @@ def test_versioned_server_owns_lock_refuses_legacy_writers_and_refreshes(project
         (repo / "helper.py").write_text("def value(): return 41\n")
         candidate = deploy.build(repo, base, ["report"])
         receipt = deploy.promote(store, candidate, "patch", "hotfix", restart=True)
-        wait_until(ready, proc=proc)
+        wait_until(lambda: _ready(url), proc=proc)
         result = barca(repo, "get", "report", "--server", url, "-o", "value")
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == 42
@@ -318,9 +320,8 @@ def test_ordinary_server_graph_versions_survive_restart(project):
         assert reverted["digest"] == first["digest"]
 
 
-def test_publish_local_computation_on_managed_host_without_patching(project, tmp_path, monkeypatch):
-    repo, store, head = project
-    root = store / head["directory"]
+@contextlib.contextmanager
+def _managed_host(store, root):
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(
@@ -338,6 +339,17 @@ def test_publish_local_computation_on_managed_host_without_patching(project, tmp
     )
     try:
         wait_until((root / ".barca/serve.sock").exists, "operator socket", proc=proc)
+        wait_until(lambda: _ready(url), "HTTP listener", proc=proc)
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+def test_publish_local_computation_on_managed_host_without_patching(project, tmp_path, monkeypatch):
+    repo, store, head = project
+    root = store / head["directory"]
+    with _managed_host(store, root) as url:
         pipeline = repo / "pipeline.py"
         pipeline.write_text(PIPELINE.replace("return n + 1", "return n + 4"))
         bundle = deploy.build(repo, head, ["report"], server=url, inputs=["source"])
@@ -396,6 +408,104 @@ def test_publish_local_computation_on_managed_host_without_patching(project, tmp
         report = barca(repo, "get", "report", "--server", url, "-o", "value")
         assert json.loads(report.stdout) == 6
         assert json.loads((root / "served.json").read_text()) == 6
-    finally:
-        proc.terminate()
-        proc.wait(timeout=30)
+
+
+def test_publish_selected_keys_and_typed_artifacts(project):
+    import base64
+
+    import pandas as pd
+
+    repo, store, base = project
+    pipeline = repo / "pipeline.py"
+    pipeline.write_text("""
+import pandas as pd
+from barca import asset, partitions, sink
+
+@asset(partitions={"region": partitions(["eu", "uk"])})
+def report(region):
+    return {"name": region}
+
+@asset(partitions={"region": partitions(["eu", "uk"])})
+def sales(region) -> pd.DataFrame:
+    return pd.DataFrame({"market": [region], "amount": [12]})
+
+@asset(serializer="csv")
+def summary() -> pd.DataFrame:
+    return pd.DataFrame({"total": [24]})
+
+@asset(partitions={"region": partitions(["eu west", "eu_west"])})
+def ambiguous(region):
+    return region
+
+@asset(serializer="pickle")
+def pair():
+    return (1, 2)
+
+sink("report.json", asset=report, server_only=True)
+sink("sales/", asset=sales, server_only=True)
+sink("sales.parquet", asset=sales)
+sink("summary.csv", asset=summary)
+sink("pair.pkl", asset=pair)
+sink("ambiguous.json", asset=ambiguous)
+""")
+    head = deploy.promote(store, deploy.build(repo, base, []), "release", "tables")
+    root = store / head["directory"]
+    bundle = deploy.build(repo, head, ["report", "sales", "summary", "pair"])
+    with _managed_host(store, root):
+        collisions = deploy.build(repo, head, ["ambiguous"])
+        with pytest.raises(ValueError, match="conflicting file destination"):
+            deploy.publish(store, collisions)
+        assert not list(root.glob("ambiguous*.json"))
+        for problem in ("duplicate", "unknown", "digest"):
+            bad = copy.deepcopy(bundle)
+            result = bad["results"]["report"]
+            items = result["artifacts"]
+            if problem == "duplicate":
+                items.append(items[0])
+            elif problem == "unknown":
+                items[1]["key"] = "region=missing"
+                result["inputs_and_definitions"]["pipeline.py:report[region=missing]"] = "hash"
+            else:
+                items[1]["data"] = "e30="
+            result["content"] = deploy._digest(items)
+            with pytest.raises(
+                ValueError, match="duplicate deployment key|artifact digest mismatch"
+            ):
+                deploy.publish(store, bad)
+            assert not list(root.glob("report*.json"))
+        answers = deploy.publish(store, bundle)["results"]
+        assert [r["published"] for r in answers] == [2, 4, 1, 1]
+        for target, filename in [("summary", "summary.csv"), ("pair", "pair.pkl")]:
+            artifact = bundle["results"][target]["artifacts"][0]
+            assert (root / filename).read_bytes() == base64.b64decode(artifact["data"])
+        for region in ("eu", "uk"):
+            file = root / f"sales/region={region}/part-0.parquet"
+            assert pd.read_parquet(file).to_dict("list") == {"market": [region], "amount": [12]}
+        pipeline.write_text(
+            pipeline.read_text().replace('"name": region', '"name": region.upper()')
+        )
+        selected = deploy.build(repo, head, ["report"], partition="region=eu")
+        assert deploy.publish(store, selected)["results"][0]["published"] == 1
+        assert sorted(json.loads(f.read_text())["name"] for f in root.glob("report*.json")) == [
+            "EU",
+            "uk",
+        ]
+        assert deploy.current(store) == head
+    # Replay must use the same partition selection when a reviewed patch follows.
+    assert deploy.promote(store, selected, "patch", "selected")["number"] == head["number"] + 1
+
+
+def test_handed_off_pickle_is_never_loaded(tmp_path, monkeypatch):
+    from barca import _sinks
+
+    monkeypatch.setattr(_sinks, "_cached_value", lambda _: pytest.fail("loaded pickle"))
+    item = {
+        "node_id": "pipeline.py:report",
+        "path": str(tmp_path / "input.pkl"),
+        "format": "pickle",
+        "copy_only": True,
+        "sinks": [{"path": str(tmp_path / "out.json")}],
+    }
+    answer = _sinks.republish({"items": [item]})
+    assert "only be copied" in answer["items"][0]["sinks"][0]["error"]
+    assert not (tmp_path / "out.json").exists()
