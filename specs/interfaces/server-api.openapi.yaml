@@ -6962,7 +6962,7 @@ components:
     SinksMode:
       type: object
       additionalProperties: false
-      description: Where runs write their @sink destinations when not at the declared paths
+      description: Where runs write their sink destinations when not at the declared paths
         (BARCA_SINKS, or sinks under [env.<name>] in the server's barca.toml, read when the
         server starts; #1389). Absent wherever sinks are written as declared. Experimental.
       required:

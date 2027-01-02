@@ -70,7 +70,7 @@ Options:
           Use a separate cache and history for this environment
 
       --sinks <off|local:<dir>|declared>
-          Write no @sink (off) or all under a directory (local:<dir>) (experimental)
+          Choose sink publication: off, local:<dir> or declared (experimental)
 
       --allow-paused
           Run a target even though it is paused (experimental)
@@ -126,7 +126,7 @@ Examples:
   barca get total pipeline.py -o url --expires 7d   # a link that works for 7 days (the maximum)
   barca get sales pipeline.py -o url --partition region=emea --expires 30m   # one key's link
   barca get sales pipeline.py              # a partitioned target: one path per key
-  barca get scored pipeline.py             # with @sink("exports/scored/"): writes the keys that ran as a Hive dataset (barca docs sinks)
+  barca get scored pipeline.py --sinks declared   # publish declared sinks, including datasets (barca docs sinks)
   barca get sales pipeline.py --partition region=emea,amer   # only these keys: computed and returned
   barca get margin pipeline.py --partition region=apac   # upstream partitioned assets compute apac only
   barca get sales pipeline.py --partition region=emea --refresh sales   # recompute only that key
@@ -150,8 +150,8 @@ Examples:
   barca get total --local                  # run in this process: not on this project's barca serve, nothing sent to a configured server
   barca get total pipeline.py --allow-paused   # run it even though it is paused (barca docs incidents)
   barca get daily_report --ledger  # compute locally with a shared store and ledger
-  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no @sink is written (barca docs sinks)
-  barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
+  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no sink is written (barca docs sinks)
+  barca get pipeline.py --sinks local:out/experiment   # every sink is written under out/experiment/ instead of its declared path
   BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
   barca get validated --server --queue first            # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)

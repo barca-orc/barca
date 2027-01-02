@@ -336,7 +336,7 @@ every database from before 0.29.2 (#629):
   to say why its steps ran), not a read of its history. Opening an older database builds it,
   about 80 ms for 300k rows; older binaries ignore it.
 - `materializations.sink_seconds` (REAL, nullable, 0.45, #1004): the seconds a successful step
-  spent writing its `@sink`s, after its own duration (`elapsed_seconds`, which excludes them) was
+  spent writing its sinks, after its own duration (`elapsed_seconds`, which excludes them) was
   taken. Each sink's own time is `seconds` in that row's `sinks_json`. NULL for a step without
   sinks, on failed rows and on older rows. Read by `barca history RUN_ID` and `GET /runs/{run_id}`;
   never part of a cache key. Opening an older database adds it; older binaries ignore it.
@@ -391,7 +391,7 @@ every database from before 0.29.2 (#629):
   a row with such an entry does not stand in for a declared path's missing record. A step
   computed with sinks off or redirected records each declared path as owed.
 - `runs.sinks_mode` (TEXT, nullable, 0.64.0, #1389, experimental): `off` or `local:<absolute
-  directory>` on a run that wrote no `@sink` at its declared destination; NULL on a run that
+  directory>` on a run that wrote no sink at its declared destination; NULL on a run that
   wrote them as declared, on a run recorded without executing and on older rows. Additive
   column; older binaries ignore it. Read by `barca history` as `sinks_mode` `{mode, dir}`.
 - `asset_pins (node_id, run_hash, pinned_at, pinned_by, reason)` (0.41.0, `barca docs pins`),

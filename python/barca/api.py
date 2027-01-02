@@ -343,7 +343,8 @@ def get(
     locally.
 
     By default a configured server runs the command. Pass ``server=False`` for local execution.
-    ``sinks="off"`` disables publication for this run.
+    Local get defaults to sinks off. Use ``sinks="declared"`` to publish locally.
+    A long-running server publishes by default. Explicit settings take precedence.
 
     ``server=True`` runs it on the configured barca server (``BARCA_SERVER`` or
     ``[server] url``), ``server="https://..."`` on that one (``barca get --server``); files
@@ -607,16 +608,16 @@ def signed_url(uri: str, expires: "int | float | datetime.timedelta" = 3600) -> 
 
 
 def sink_path(declared: str) -> "str | None":
-    """Where the current run writes the ``@sink`` declared at ``declared``. Experimental.
+    """Where the current run writes the ``sink`` declared at ``declared``. Experimental.
 
     For code that reads a sink's file itself (a sensor that watches it, a step that opens
-    it): call this with the path as written in ``@sink(...)`` instead of repeating the
+    it): call this with the path as written in ``sink(...)`` instead of repeating the
     literal, and the code follows a run whose sinks are redirected. Returns ``declared``
     unchanged in a run that writes sinks where they are declared (and outside a run), the
     path under the directory of ``--sinks local:<dir>`` (``barca docs sinks`` has the
     mapping), and ``None`` in a run with ``--sinks off``, which writes no sink.
 
-    The path is the one given to ``@sink``: for a partitioned asset's file sink the key is
+    The path is the one given to ``sink``: for a partitioned asset's file sink the key is
     still inserted before the extension, and a dataset sink (a path ending in ``/``) is a
     directory. It says where the file is written, not that it exists: a sink is published
     after its step, so declare the asset as an input when the order matters.

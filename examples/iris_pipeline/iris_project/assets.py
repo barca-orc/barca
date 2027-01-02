@@ -5,7 +5,7 @@ train → evaluate) are cacheable ``@asset`` nodes, while the workflow-managemen
 tail (deploy the model, notify the team) are ``@task`` nodes — they always
 re-run, are never cached, and consume upstream outputs.
 
-- ``@sink`` on evaluation writes a JSON report to ``tmp/iris_eval.json``.
+- The sink for evaluation writes a JSON report to ``tmp/iris_eval.json``.
 - ``deploy_model`` is a ``@task`` consuming the ``evaluation`` *asset* (as ``eval_result``).
 - ``notify_team`` runs after the ``deploy_model`` task as a
   nested task. Targeting it (``barca run notify_team ...``) scopes the run to
@@ -84,11 +84,10 @@ def trained_model(split: dict) -> dict:
 
 
 @asset(inputs={"model": trained_model, "split": train_test_split})
-@sink("tmp/iris_eval.json", serializer="json")
 def evaluation(model: dict, split: dict) -> dict:
     """Evaluate the trained model on test data.
 
-    The ``@sink`` decorator writes this asset's output to
+    The declared sink writes this asset's output to
     ``tmp/iris_eval.json`` every time it materialises successfully.
     """
     from sklearn.metrics import accuracy_score, classification_report
@@ -108,6 +107,9 @@ def evaluation(model: dict, split: dict) -> dict:
         ),
         "classification_report": report,
     }
+
+
+sink("tmp/iris_eval.json", serializer="json", asset=evaluation)
 
 
 # ---------------------------------------------------------------------------

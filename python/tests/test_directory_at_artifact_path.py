@@ -279,9 +279,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("./exports/out.json")
 def exported() -> dict:
     return {"v": 1}
+sink("./exports/out.json", asset=exported)
 """
 
 
@@ -301,7 +301,7 @@ def test_a_directory_at_a_sink_path_leaves_the_sink_owed_and_is_never_moved(tmp_
     (out / "inner" / "x").write_text("mine")
     (root / "pipeline.py").write_text(SINK_PIPELINE)
 
-    proc = cli(root, "get", "exported", "-o", "value", "--json")
+    proc = cli(root, "get", "exported", "--sinks", "declared", "-o", "value", "--json")
 
     assert "IsADirectoryError" in sink_owed(proc)
     assert sorted(p.name for p in out.parent.iterdir()) == ["out.json"]
@@ -319,7 +319,7 @@ def test_a_symlink_at_a_sink_path_is_written_through_and_stays_a_link(tmp_path):
     link.symlink_to(target)
     (root / "pipeline.py").write_text(SINK_PIPELINE)
 
-    proc = cli(root, "get", "exported", "-o", "value", "--json")
+    proc = cli(root, "get", "exported", "--sinks", "declared", "-o", "value", "--json")
 
     assert ok(proc)["final_output"] == {"v": 1}
     assert "SinkError" not in proc.stderr, proc.stderr
@@ -337,7 +337,7 @@ def test_a_symlink_to_a_directory_at_a_sink_path_leaves_the_sink_owed_and_stays(
     link.symlink_to(target, target_is_directory=True)
     (root / "pipeline.py").write_text(SINK_PIPELINE)
 
-    proc = cli(root, "get", "exported", "-o", "value", "--json")
+    proc = cli(root, "get", "exported", "--sinks", "declared", "-o", "value", "--json")
 
     sink_owed(proc)
     assert link.is_symlink() and sorted(p.name for p in target.iterdir()) == ["theirs"]

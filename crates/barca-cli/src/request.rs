@@ -81,7 +81,7 @@ pub(crate) struct RunSpec {
     pub(crate) allow_paused: bool,
     /// `--queue`: where the run joins the server's run queue.
     pub(crate) queue: barca_service::outcome::QueuePlace,
-    /// `--sinks`, as typed: where this run writes its `@sink`s. A run on a server is refused
+    /// `--sinks`, as typed: where this run writes its sinks. A run on a server is refused
     /// when the server's mode is another (`client::runs`).
     pub(crate) sinks: Option<String>,
 }

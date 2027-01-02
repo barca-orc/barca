@@ -7,7 +7,7 @@ Run a task and what it depends on. The task always runs; it is never cached. The
 upstream of it are served from cache when unchanged, as with `barca get`. `run` takes the same
 flags as `get`, `--sinks off|local:<dir>|declared` included
 ([Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run), experimental): the task
-and its cone run with no `@sink` written, or with each written under `<dir>`. In a terminal it
+and its cone run with no sink written, or with each written under `<dir>`. In a terminal it
 prints the task's value under the summary; `-o value` prints only the value.
 
 ## Usage

@@ -442,7 +442,7 @@ per key, not what your functions cost.
   alone refreshes all its keys.
 - **Up to 0.18, editing a literal key list re-ran every key** (above). From 0.19 a new key
   runs alone wherever the keys are written, and editing `description=`, `tags=` or `retries=`
-  on a partitioned asset re-runs nothing. Changing `serializer=`, `inputs=`, a `@sink` or the
+  on a partitioned asset re-runs nothing. Changing a sink republishes cached results. Changing `serializer=`, `inputs=` or the
   dimension name re-runs every key.
 - **Any change to the function's code, or to an unpartitioned input or sensor it reads,
   re-runs every key.**
@@ -455,8 +455,8 @@ per key, not what your functions cost.
 - **`--partition` skips fan-ins.** A `collect()` over a narrowed asset, and what is below it, is
   not run under a selection (reason `partition_selection`); a partitioned asset on another
   dimension keeps every key. Up to 0.29.2 `--partition` narrowed only the target.
-- With `@sink("out.parquet")`, each key writes its own file; with a path ending in `/`,
-  `@sink("out/")` writes one Hive-partitioned dataset with a `retailer=r1/` directory per key:
+- With `sink("out.parquet", asset=scored)`, each key writes its own file; with a path ending in `/`,
+  `sink("out/", asset=scored)` writes one Hive-partitioned dataset with a `retailer=r1/` directory per key:
   [Sinks](/reference/sinks/).
 - To fan work out at run time from inside a task, without caching, see
   [Parallel Tasks](/recipes/parallel-tasks/).

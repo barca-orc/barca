@@ -43,8 +43,8 @@ def keyed(k): return k
 def fan_in(raw, parts): return 1
 
 @asset(inputs={"raw": raw})
-@sink("out.json")
 def exported(raw): return raw
+sink("out.json", asset=exported)
 
 @asset(inputs={"raw": raw}, deterministic=False)
 def snapshot(raw): return raw

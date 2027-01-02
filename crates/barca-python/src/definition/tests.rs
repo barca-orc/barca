@@ -420,7 +420,10 @@ fn the_manual_lists_exactly_these_rules() {
     let expected: Vec<Vec<String>> = RULES
         .iter()
         .map(|rule| {
-            let part = if rule.part.starts_with('@') || rule.part.starts_with("any ") {
+            let part = if rule.part == super::SINK
+                || rule.part.starts_with('@')
+                || rule.part.starts_with("any ")
+            {
                 rule.part.to_string()
             } else {
                 format!("{}=", rule.part)

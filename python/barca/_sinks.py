@@ -1,4 +1,4 @@
-"""Dataset sinks: ``@sink("exports/scored/")`` writes a Hive-partitioned dataset.
+"""Dataset sinks: ``sink("exports/scored/", asset=scored)`` writes a Hive-partitioned dataset.
 
 A sink path ending in ``/`` is a dataset prefix. Each run of one of the asset's keys writes the
 key's own directory (``retailer=r1/``, one level per partition dimension of the asset, in
@@ -1091,7 +1091,7 @@ def write_sink(
     primary_fmt: str,
     source: str | None = None,
 ) -> dict:
-    """Write one `@sink` of a step: a dataset (`write`) or one file at the sink's path.
+    """Write one `sink` of a step: a dataset (`write`) or one file at the sink's path.
 
     `source` is a local file holding this step's artifact bytes (in `primary_fmt`). A file
     sink in that format is a copy of it; any other sink encodes `result`. Without `source`
@@ -1148,7 +1148,7 @@ def _note_redirect(outcome: dict, sink: dict) -> dict:
 def write_sinks(
     result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None = None
 ) -> list[dict]:
-    """Write each @sink declared on the step (`write_sink`).
+    """Write each sink declared on the step (`write_sink`).
 
     Every sink is attempted. If any failed, the step fails with a `SinkError` naming each
     failed sink: a missing export must not pass unnoticed in automation.
@@ -1219,7 +1219,7 @@ def prepare_sink(
     source: str | None,
     root: Path,
 ) -> dict:
-    """Reduce one `@sink` of a step to local files that only need to be moved to the sink's
+    """Reduce one `sink` of a step to local files that only need to be moved to the sink's
     path: the outcome says where they are (`status: "prepared"`, `publish`), and the publisher
     does the rest (`publish_one`, which takes `publish` with the outcome's `sink`, `path` and
     `size_bytes` beside it).
@@ -1299,7 +1299,7 @@ def discard_prepared(outcome: dict) -> None:
 def prepare_sinks(
     result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None, root: Path
 ) -> list[dict]:
-    """Prepare each @sink declared on the step (`prepare_sink`).
+    """Prepare each sink declared on the step (`prepare_sink`).
 
     Every sink is attempted. If any cannot be prepared, the step fails with a `SinkError`
     naming each, and nothing of the step is published.

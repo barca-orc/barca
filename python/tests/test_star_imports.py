@@ -656,9 +656,9 @@ HELPERS = {
     "Manual": ("@asset(freshness=Manual)\ndef kept():\n    return 1\n", "=Manual", "kept"),
     "Always": ("@asset(freshness=Always)\ndef kept():\n    return 1\n", "=Always", "kept"),
     "sink": (
-        '@sink("out/x.json")\n@asset\ndef exported():\n    return {"a": 1}\n',
-        "@sink",
-        "exported",
+        '@asset\ndef exported():\n    return {"a": 1}\n\nsink("out/x.json", asset=exported)\n',
+        "sink(",
+        "sink",
     ),
     "unsafe": ("@unsafe\n@asset\ndef risky():\n    return 1\n", "@unsafe", "risky"),
     "parallel": (
@@ -1101,7 +1101,7 @@ def test_what_python_is_certain_of_and_barca_reports_as_in_doubt(tmp_path, layou
     assert python_keeps(root, name) is kept
     if named is None:
         # No node uses the name here; with `@sink(...)` on a node Python fails the import.
-        a = a.replace("RESULT = sink\n\n\n@asset", '@sink("out/")\n@asset')
+        a += '\nsink("out/", asset=rows)\n'
         (root / "a.py").write_text(a)
         named = "`sink` is also a submodule of that package (shared/sink.py)"
     failed = error(run(root, "list", "a.py", "--json", code=2))

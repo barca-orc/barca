@@ -2,6 +2,8 @@
 capacity : integer
 command : string
 dry_run : boolean
+sinks_mode : object
+sinks_mode.mode : string
 steps : array
 steps[] : object
 steps[].action : string

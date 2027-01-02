@@ -158,11 +158,11 @@ barca.duckdb_connection().execute("SET threads = 4")   # runs once per worker pr
 
 Use `@asset(serializer="csv")`, `@sensor(serializer="csv")` or
 `@task(serializer="csv")` for a DataFrame, Arrow table or DuckDB relation.
-`@sink("exports/orders.csv")` infers CSV from the extension; `serializer="csv"`
+`sink("exports/orders.csv", asset=orders)` infers CSV from the extension; `serializer="csv"`
 also works on a sink. CSV writes a header without a pandas index column. The default
 format for frames remains Parquet.
 
-A dataset sink (`@sink("exports/orders/", partition_by=["order_date"])`, a path ending in
+A dataset sink (`sink("exports/orders/", asset=orders, partition_by=["order_date"])`, a path ending in
 `/`) is written by the library that made the returned value: DuckDB writes a relation
 (streaming, nothing loaded into Python; `rows_per_file=` and json stream Arrow batches to
 pyarrow), polars writes a polars frame, and pyarrow writes a pandas frame or an Arrow table. All
@@ -181,9 +181,9 @@ from barca import asset, sink
 
 
 @asset(serializer="csv")
-@sink("exports/orders.csv")
 def orders() -> pd.DataFrame:
     return pd.DataFrame({"id": [1, 2], "amount": [9.5, 12.0]})
+sink("exports/orders.csv", asset=orders)
 ```
 
 The CSV boundary is specified in `specs/interfaces/artifact-formats.md`.

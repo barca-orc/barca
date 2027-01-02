@@ -184,7 +184,7 @@ directory yourself, and run the command again.
 This applies only inside barca's own artifact directory (`.barca/artifacts/`). Barca moves,
 renames and replaces nothing anywhere else:
 
-- a `@sink` file path is yours. Barca writes the file there and changes nothing else: a
+- a `sink` file path is yours. Barca writes the file there and changes nothing else: a
   directory at the path leaves the sink owed (a warning naming `IsADirectoryError`; the step
   succeeds, `barca docs sinks`), and is left as it is, and a symlink is written through (the file it
   points to is written, the link stays). A dataset sink (a path ending in `/`) owns its prefix

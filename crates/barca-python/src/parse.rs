@@ -19,7 +19,7 @@ use crate::extracted::{DeclaredInput, ExtractedNode, ParallelCall};
 use crate::file_names::{FileNames, dotted_expr};
 use crate::syntax_problem::SyntaxProblem;
 use barca_model::model::{
-    CronExpr, Freshness, NodeKind, NodeRef, PartitionSpec, PartitionValue, SinkDecl, ValueType,
+    CronExpr, Freshness, NodeKind, NodeRef, PartitionSpec, PartitionValue, ValueType,
 };
 
 /// Error from parsing a Python source file.
@@ -442,6 +442,17 @@ fn attach_sinks(
         let Expr::Call(call) = statement.value.as_ref() else {
             continue;
         };
+        if let Some(shadowed) = names.barca.shadowed_by_star(&call.func)
+            && shadowed.export == "sink"
+        {
+            return Err(star_doubt(
+                file,
+                "sink",
+                source,
+                call.func.range().start().to_usize(),
+                &shadowed,
+            ));
+        }
         if names.barca.recognized(&call.func) != Some("sink") {
             continue;
         }
@@ -456,20 +467,26 @@ fn attach_sinks(
             fix: "Use sink(\"out.json\", asset=report) after defining the asset in this file."
                 .into(),
         };
+        let signature = crate::decorator_args::Signature::named("sink").unwrap();
+        if let Some(problem) = crate::decorator_args::check_call(call, signature) {
+            return Err(ParseError::InvalidArguments {
+                file: file.into(),
+                function: "sink".into(),
+                line: source[..problem.offset].matches('\n').count() + 1,
+                message: problem.message,
+                fix: problem.fix,
+            });
+        }
         let mut input = None;
         let mut seen = std::collections::HashSet::new();
         for kw in &call.arguments.keywords {
             if !seen.insert(kw.arg.as_deref()) {
                 return Err(fail("duplicate sink argument"));
             }
-            match kw.arg.as_deref() {
-                Some("asset") => {
-                    if let Expr::Name(name) = &kw.value {
-                        input = Some(name.id.as_str())
-                    }
-                }
-                Some("serializer" | "server_only" | "partition_by" | "rows_per_file") => (),
-                _ => return Err(fail("unknown sink argument")),
+            if kw.arg.as_deref() == Some("asset")
+                && let Expr::Name(name) = &kw.value
+            {
+                input = Some(name.id.as_str());
             }
         }
         let name = input.ok_or_else(|| fail("sink requires asset=NAME"))?;
@@ -477,9 +494,6 @@ fn attach_sinks(
             .iter_mut()
             .find(|n| n.kind == NodeKind::Asset && n.function_name == name)
             .ok_or_else(|| fail("a sink must read an asset defined in this file"))?;
-        if call.arguments.args.len() != 1 {
-            return Err(fail("a sink requires one path"));
-        }
         let mut sink = try_extract_sink(&statement.value, &names.barca)
             .ok_or_else(|| fail("a sink requires a literal path"))?;
         let dims = body
@@ -497,7 +511,13 @@ fn attach_sinks(
             })
             .ok_or_else(|| fail("define the asset before declaring its sink"))?;
         if let Some(problem) = crate::sink_args::check_call(call, &dims, source) {
-            return Err(fail(&problem.message));
+            return Err(ParseError::InvalidArguments {
+                file: file.into(),
+                function: name.into(),
+                line: source[..problem.offset].matches('\n').count() + 1,
+                message: problem.message,
+                fix: problem.fix,
+            });
         }
         if sink.is_dataset() {
             sink.dims = dims
@@ -518,19 +538,12 @@ fn try_extract_function(
 ) -> Result<Option<ExtractedNode>, ParseError> {
     let mut kind = None;
     let mut keywords: Vec<&Keyword> = Vec::new();
-    let mut sinks: SmallVec<[SinkDecl; 2]> = SmallVec::new();
     let mut is_unsafe = false;
 
     for decorator in &func.decorator_list {
         // Check for @unsafe
         if is_unsafe_decorator(&decorator.expression, &names.barca) {
             is_unsafe = true;
-            continue;
-        }
-
-        // Check for @sink(...)
-        if let Some(sink) = try_extract_sink(&decorator.expression, &names.barca) {
-            sinks.push(sink);
             continue;
         }
 
@@ -549,6 +562,17 @@ fn try_extract_function(
         star_doubt(file_path, func.name.as_str(), source, offset, &shadowed)
     };
     let Some(kind) = kind else {
+        if let Some(problem) =
+            crate::sink_args::check(&func.decorator_list, &names.barca, &[], source)
+        {
+            return Err(ParseError::InvalidArguments {
+                file: file_path.to_string(),
+                function: func.name.to_string(),
+                line: source[..problem.offset].matches('\n').count() + 1,
+                message: problem.message,
+                fix: problem.fix,
+            });
+        }
         if let Some((decorator, shadowed)) = func.decorator_list.iter().find_map(|d| {
             let shadowed = names.barca.node_decorator_shadowed_by_star(&d.expression)?;
             Some((d, shadowed))
@@ -630,9 +654,6 @@ fn try_extract_function(
             message: problem.message,
             fix: problem.fix,
         });
-    }
-    for sink in sinks.iter_mut().filter(|s| s.is_dataset()) {
-        sink.dims = dims.clone();
     }
     let explicit_name = optional_string(&keywords, "name", source).map_err(rejected)?;
     let description = optional_string(&keywords, "description", source).map_err(rejected)?;
@@ -763,7 +784,7 @@ fn try_extract_function(
         schedule_timeout,
         inputs,
         partitions,
-        sinks,
+        sinks: SmallVec::new(),
         timeout_seconds,
         retries,
         weight,

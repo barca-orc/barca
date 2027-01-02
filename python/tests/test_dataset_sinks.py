@@ -44,7 +44,9 @@ def run(cwd: Path, *args: str, env: dict | None = None, check: bool = True):
 
 
 def get(cwd: Path, target: str, env: dict | None = None, check: bool = True):
-    return run(cwd, "get", target, "pipeline.py", "--json", env=env, check=check)
+    return run(
+        cwd, "get", target, "pipeline.py", "--sinks", "declared", "--json", env=env, check=check
+    )
 
 
 def owed(proc) -> dict:
@@ -133,8 +135,8 @@ def writer_assets(sink_args: str, partitioned: bool) -> str:
         else:
             decorator, signature, call = "@asset()", "", '"r1"'
         out.append(
-            f'{decorator}\n@sink("out/{writer}/"{sink_args})\n'
-            f"def {writer}_out({signature}):\n    return frame({writer!r}, {call})\n"
+            f"{decorator}\n"
+            f'def {writer}_out({signature}):\n    return frame({writer!r}, {call})\nsink("out/{writer}/"{sink_args}, asset={writer}_out)\n'
         )
     return "\n\n".join(out)
 
@@ -234,9 +236,9 @@ def test_a_column_named_like_the_dimension_is_left_out_of_the_files(tmp_path):
 
 
             @asset(partitions={"retailer": partitions(["r1"])})
-            @sink("out/")
             def scored(retailer: str) -> pd.DataFrame:
                 return pd.DataFrame({"retailer": [retailer], "n": [1]})
+            sink("out/", asset=scored)
             """
         )
     )
@@ -263,12 +265,12 @@ def retailer_version(retailer: str) -> int:
 
 
 @asset(inputs={{"version": retailer_version}}, partitions={{"retailer": partitions({keys})}})
-@sink("exports/scored/", partition_by=["order_date"])
 def scored(retailer: str, version: int) -> pd.DataFrame:
     return pd.DataFrame({{
         "order_date": ["2026-10-21", "2026-10-22"],
         "amount": [1.0 * version, 2.0 * version],
     }})
+sink("exports/scored/", partition_by=["order_date"], asset=scored)
 """
 
 
@@ -398,9 +400,9 @@ def test_an_unpartitioned_dataset_is_replaced_whole(tmp_path):
 
 
             @asset(inputs={"dates": dates})
-            @sink("out/orders/", partition_by=["order_date"])
             def orders(dates: list) -> pa.Table:
                 return pa.table({"order_date": dates, "n": list(range(len(dates)))})
+            sink("out/orders/", partition_by=["order_date"], asset=orders)
             """
         )
     )
@@ -424,9 +426,9 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"retailer": partitions(["r1"])})
-@sink("out/")
 def scored(retailer: str) -> pd.DataFrame:
     return pd.DataFrame({"n": [1]})
+sink("out/", asset=scored)
 """
 
 
@@ -450,9 +452,9 @@ def test_two_assets_cannot_share_a_prefix(tmp_path):
             """
 
             @asset()
-            @sink("out/")
             def other() -> pd.DataFrame:
                 return pd.DataFrame({"n": [2]})
+            sink("out/", asset=other)
             """
         )
     )
@@ -472,9 +474,9 @@ with open("value.txt") as f:
 
 
 @asset(partitions={"retailer": partitions(["r1"])})
-@sink("out/")
 def scored(retailer: str) -> pd.DataFrame:
     return pd.DataFrame({"n": [VALUE]})
+sink("out/", asset=scored)
 """
 
 
@@ -527,8 +529,8 @@ def test_a_crash_between_staging_and_the_swap_leaves_the_old_data(tmp_path):
 )
 def test_a_failed_sink_fails_the_step(tmp_path, sink, body, message):
     (tmp_path / "pipeline.py").write_text(
-        f"import pandas as pd\nfrom barca import asset, sink\n\n\n@asset()\n@sink({sink})\n"
-        f"def exported():\n    {body}\n"
+        f"import pandas as pd\nfrom barca import asset, sink\n\n\n@asset()\n"
+        f"def exported():\n    {body}\nsink({sink}, asset=exported)\n"
     )
     proc = get(tmp_path, "exported", check=False)
     assert proc.returncode == 1, proc.stderr
@@ -544,7 +546,7 @@ def test_a_failed_sink_fails_the_step(tmp_path, sink, body, message):
 def test_dataset_arguments_on_a_file_sink_are_a_usage_error(tmp_path):
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, sink\n\n\n@asset()\n"
-        '@sink("out.parquet", partition_by=["d"])\ndef exported():\n    return 1\n'
+        'def exported():\n    return 1\nsink("out.parquet", partition_by=["d"], asset=exported)\n'
     )
     proc = get(tmp_path, "exported", check=False)
     assert proc.returncode == 2, proc.stderr
@@ -563,21 +565,21 @@ def test_size_warnings(tmp_path):
 
 
             @asset()
-            @sink("out/by_id/", partition_by=["id"])
             def by_id() -> pa.Table:
                 return pa.table({"id": list(range(1001)), "n": [1] * 1001})
+            sink("out/by_id/", partition_by=["id"], asset=by_id)
 
 
             @asset()
-            @sink("out/tiny/", rows_per_file=1)
             def tiny() -> pa.Table:
                 return pa.table({"n": list(range(120))})
+            sink("out/tiny/", rows_per_file=1, asset=tiny)
 
 
             @asset()
-            @sink("out/fine/", partition_by=["g"])
             def fine() -> pa.Table:
                 return pa.table({"g": [1, 2], "n": [1, 2]})
+            sink("out/fine/", partition_by=["g"], asset=fine)
             """
         )
     )
@@ -697,12 +699,12 @@ def retailer_version(retailer: str) -> int:
     partitions={{"retailer": partitions({keys})}},
     batch=25,
 )
-@sink("{uri}/scored/")
 def scored(retailer: list[str], version: dict[str, int]) -> pd.DataFrame:
     return pd.DataFrame({{
         "retailer": retailer,
         "amount": [1.0 * version[r] for r in retailer],
     }})
+sink("{uri}/scored/", asset=scored)
 """
 
 
@@ -849,10 +851,10 @@ def test_recomputed_equal_bytes_leave_file_and_dataset_in_place(tmp_path, cutoff
 from barca import asset, sink
 
 @asset(cutoff={cutoff})
-@sink("out.json")
-@sink("published/", serializer="json")
 def report() -> dict:
     return {{"n": {expr}}}
+sink("out.json", asset=report)
+sink("published/", serializer="json", asset=report)
 """)
         get(tmp_path, "report")
         files = [tmp_path / "out.json", tmp_path / "published" / "part-0.jsonl"]
@@ -875,9 +877,9 @@ def keys():
     return {keys!r}
 
 @asset(partitions={{"k": partitions_from(keys)}})
-@sink("published/", serializer="json")
 def report(k):
     return {{"key":k}}
+sink("published/", serializer="json", asset=report)
 """)
         get(tmp_path, "report")
         assert json.loads((tmp_path / "published/k=two/part-0.jsonl").read_text()) == {"key": "two"}

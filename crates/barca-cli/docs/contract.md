@@ -181,7 +181,7 @@ stability; the row adds the keys and routes that go with it.
 | `cutoff=` on `@asset`, the dry-run and status reason `cutoff_pending` | new in 0.31.0 (#628): what is hashed (the serialized bytes), where a `--refresh` cascade stops and how a dry run predicts the consumers may change after field use |
 | `barca gc` and its JSON, `[cache] max_size`, `BARCA_CACHE_MAX_SIZE`, `[cache] metadata_max_size` and `BARCA_CACHE_METADATA_MAX_SIZE` (#1082), the `cache` key of `get`/`run` results, the step and status reason `evicted`, the `cache_size` doctor check | new in 0.25 (RFC-0012): the low watermark, the eviction order and the JSON shapes may change after field use |
 | packed results: `[cache] pack_small`, `BARCA_CACHE_PACK_SMALL`, `packs` in `barca gc`'s JSON, the `[barca] packed ...` stderr line, a recorded artifact place of the form `<pack>#<offset>+<length><ext>` in `status`, `history` and `barca.materializations`, and `.barca/sql-cache/unpacked/` | new in 0.57 (#1218, `barca docs disk`, "Small results are packed"), on by default from 0.59 (`pack_small = false` turns it off): which results are packed (the size, the formats, the count that starts a pass), the pack file's format, the keys of `packs` and where a packed result is written out may change after field use. With an artifact store (new in 0.60) it packs this machine's confirmed local copies; recorded paths stay the store's objects, and whether packs become store objects may change |
-| dataset sinks: `@sink("prefix/")`, its `partition_by=` and `rows_per_file=`, the `_barca_sink.json` marker, the deletion of removed keys and the size warnings | new in 0.30.0 (#621): the marker's keys, the warning thresholds and how a key is swapped in on an object store may change after field use |
+| dataset sinks: `sink("prefix/", asset=report)`, its `partition_by=` and `rows_per_file=`, the `_barca_sink.json` marker, the deletion of removed keys and the size warnings | new in 0.30.0 (#621): the marker's keys, the warning thresholds and how a key is swapped in on an object store may change after field use |
 | `require_env` in `barca.toml`, `BARCA_REQUIRE_ENV` and the `[barca] note: no --env given, ...` line | new in 0.31 (#627): which commands count as touching an environment, and when the note is printed, may change after field use |
 | `@asset(deterministic=False)` | new in 0.31 (#627): may be extended to other decorators |
 | `max_rss_bytes` and `median_max_rss_bytes` in `barca stats`, `steps[].max_rss_bytes` and `steps[].output_tail` in `barca history RUN_ID` | new in 0.31 (#627): what the peak covers (the worker's baseline is included) and how many lines the tail keeps may change |
@@ -380,7 +380,7 @@ default, and any aliases.
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
+| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Choose sink publication: off, local:<dir> or declared (experimental) |
 | `--allow-paused` | - | default `false` | experimental: new in 0.41: runs a paused target by hand; which requests need it may change after field use | Run a target even though it is paused (experimental) |
 | `--queue` | `next\|last\|first` | - | experimental: new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use; `first` (#1434), the setting that allows it and its headroom are newer still | On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) |
 | `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
@@ -407,7 +407,7 @@ default, and any aliases.
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
+| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Choose sink publication: off, local:<dir> or declared (experimental) |
 | `--allow-paused` | - | default `false` | experimental: new in 0.41: runs a paused target by hand; which requests need it may change after field use | Run a target even though it is paused (experimental) |
 | `--queue` | `next\|last\|first` | - | experimental: new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use; `first` (#1434), the setting that allows it and its headroom are newer still | On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) |
 | `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
@@ -859,7 +859,7 @@ value of its first key only.
 | `BARCA_CACHE_MAX_SIZE` | size limit for `.barca/` (`[cache] max_size`): `20GB`, `500MB`, `20GiB`, bytes, `10%` of the filesystem or `off`; default 10% of the filesystem; an invalid value is a usage error (exit 2) | experimental |
 | `BARCA_CACHE_PACK_SMALL` | whether the small results of a partitioned asset's keys are packed into pack files (`[cache] pack_small`): `true` or `false` (also `1`/`0`, `on`/`off`, `yes`/`no`); default `true` (from 0.59; `false` in 0.57 and 0.58); anything else is a usage error (exit 2) (`barca docs disk`, "Small results are packed") | experimental |
 | `BARCA_CACHE_METADATA_MAX_SIZE` | the metadata database's share of the size limit (`[cache] metadata_max_size`): the values of `BARCA_CACHE_MAX_SIZE`; default 10% of the limit, at most 1 GiB; `off`: no share, never trimmed for its size; an invalid value is a usage error (exit 2) (`barca docs disk`) | experimental |
-| `BARCA_SINKS` | what this run does with every `@sink`: `off` writes none, `local:<dir>` writes each under `<dir>` and never to its declared destination, `declared` (or unset, or empty) writes them as declared. Beats `sinks` under `[env.<name>]` in `barca.toml`; `--sinks` of `get` and `run` beats both. Anything else is a usage error (exit 2), and so is a value other than `declared` with `--server`. Barca sets it, resolved, for its workers and sink helpers, which refuse a sink write outside it (`barca docs sinks`) | experimental |
+| `BARCA_SINKS` | what this run does with every `sink`: `off` writes none, `local:<dir>` writes each under `<dir>` and never to its declared destination, `declared` publishes to declared paths. With no setting, local `get` defaults to `off`, servers and `run` to `declared`. Beats `sinks` under `[env.<name>]` in `barca.toml`; `--sinks` of `get` and `run` beats both. Anything else is a usage error (exit 2), and so is a value other than `declared` with `--server`. Barca sets it, resolved, for its workers and sink helpers, which refuse a sink write outside it (`barca docs sinks`) | experimental |
 | `BARCA_SINK_STAGING_MAX_SIZE` | how many bytes of prepared sinks may wait on local disk to be published before a step publishes its own inside its slot (`[execution] sink_staging_max_size`): the values of `BARCA_CACHE_MAX_SIZE`, `off` for no limit; default 8 GiB; an invalid value is a usage error (exit 2) (`barca docs sinks`) | experimental |
 | `BARCA_CAPACITY` | the most the `weight=` of the steps running at once may add up to (beats `[execution] capacity` in `barca.toml`; default: the pool size); a whole number of at least 1, anything else is a usage error (exit 2) | experimental |
 | `BARCA_PROCESS_MEMORY_BUDGET` | soft process RSS threshold for spilling completed references and dropping worker caches. Overrides `[execution] process_memory_budget`. Accepts a byte count, a size such as `2GB`, or `off`. Defaults to `2GB` (`barca docs assets`). | experimental |
@@ -931,7 +931,7 @@ Each error `kind` has exactly one exit code (stable):
 | 130 | `cancelled` | stable |
 <!-- END GENERATED exit-codes -->
 
-`step_failed`: one of your steps raised (fix the code), or one of its `@sink`s could not be prepared (a value its format cannot hold; the error is a `SinkError` naming the sink). A sink whose destination refuses it is not a failure: the run exits 0 with a `sinks` object (0.48.0; see "get and run: sinks that were not published"). `usage`: bad arguments, unknown target,
+`step_failed`: one of your steps raised (fix the code), or one of its `sink`s could not be prepared (a value its format cannot hold; the error is a `SinkError` naming the sink). A sink whose destination refuses it is not a failure: the run exits 0 with a `sinks` object (0.48.0; see "get and run: sinks that were not published"). `usage`: bad arguments, unknown target,
 task/asset misuse, a `.py` file that does not parse, a decorator called with an argument it does
 not define (`@asset(after=x)`, `input=` for `inputs=`, `@asset(**options)`; `barca docs assets`,
 "Accepted arguments"), or with a value barca cannot read from the source (`tags=TAGS`,
@@ -1135,6 +1135,8 @@ may grow.
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1217,6 +1219,8 @@ avoid depending on CI machine speed. `barca docs status` explains the timing sco
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1242,7 +1246,7 @@ avoid depending on CI machine speed. `barca docs status` explains the timing sco
 | `warnings` | array | always |
 <!-- END GENERATED schema get_timing_retry -->
 
-A step whose asset declares `@sink`s adds `sink_seconds` (stable, 0.45.0): the seconds its sinks
+A step whose asset declares `sink`s adds `sink_seconds` (stable, 0.45.0): the seconds its sinks
 took to write, summed over the keys that ran. They are written after the step's own work and are
 not part of its `elapsed_seconds`, which stays the time of the step itself; a step's time with its
 sinks is the sum of the two. Cached steps, dry runs and steps without sinks omit it. `barca history
@@ -1430,6 +1434,8 @@ objects):
 | `final_output` | `<user value>` | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1466,6 +1472,8 @@ A parquet or pickle artifact has the same pointer as a json one:
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1509,6 +1517,8 @@ A partitioned step carries `partitions` (counted in keys; `will_run_keys` lists 
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1554,6 +1564,8 @@ partition key, each a pointer (past 1000 keys, the `_barca_partitions` summary a
 | `final_output.<key>._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1598,6 +1610,8 @@ With `--partition k=a -o value --json`, only the selected keys, each its value:
 | `partition_selection.skipped_nodes` | array | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1648,6 +1662,8 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `partition_selection.skipped_nodes[]` | string | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1695,6 +1711,8 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `partition_selection.selection.k[]` | string | always |
 | `partition_selection.skipped_nodes` | array | always |
 | `partition_selection.skipped_nodes[]` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -1748,6 +1766,8 @@ fan-in and the node it collects). The key is absent when there are none. The run
 | `partition_selection.upstream_nodes[]` | string | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1798,6 +1818,8 @@ and its dry run:
 | `partition_selection.skipped_nodes` | array | always |
 | `partition_selection.upstream_nodes` | array | always |
 | `partition_selection.upstream_nodes[]` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2078,6 +2100,8 @@ entries:
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -2174,7 +2198,7 @@ A run of `barca serve` has two more (0.51.2, #951), absent for a run no server h
 
 ### get and run: sinks that were not published
 
-A run whose steps all succeeded and that could not publish one of their `@sink`s (#1006) is a
+A run whose steps all succeeded and that could not publish one of their `sink`s (#1006) is a
 success: exit 0, the usual result, one `[barca] warning: <n> sink(s) not published (<step> ->
 <sink>, ...): <why>; ...` line on stderr, and a `sinks` object (experimental, new in 0.48.0: its
 keys may change after field use). `sinks.owed` counts the sinks, `sinks.error` is the first
@@ -2229,10 +2253,10 @@ be prepared still does (`barca docs sinks`).
 
 `--sinks off` and `--sinks local:<dir>` of `get` and `run`, `BARCA_SINKS` and `sinks` under
 `[env.<name>]` in `barca.toml` (experimental, new in 0.64.0, #1389) decide what a run on this
-machine does with every `@sink`: write none, or write each under `<dir>` and never to its
-declared destination. The flag beats the variable, which beats the file; `declared` is the
-default and overrides a lower setting. Such a run prints one `[barca] sinks: <off|redirected to
-<dir>/> for this run (<--sinks|BARCA_SINKS|sinks in barca.toml>); no @sink writes its declared
+machine does with every `sink`: write none, or write each under `<dir>` and never to its
+declared destination. The flag beats the variable, which beats the file. Local `get` defaults to
+`off`. A server and `run` default to `declared`. Such a run prints one `[barca] sinks: <off|redirected to
+<dir>/> for this run (<the default|--sinks|BARCA_SINKS|sinks in barca.toml>); no sink writes its declared
 destination` line on stderr and adds `sinks_mode` to its JSON: `mode` is `off` or `local`, and
 `dir` is the absolute directory of `local`. The object is absent when sinks are written as
 declared. `history --json` has the same object on each such run and in `history RUN_ID --json`,
@@ -2333,6 +2357,8 @@ same `sinks_mode`, and nothing is written):
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -2542,6 +2568,8 @@ same `sinks_mode`, and nothing is written):
 | `capacity` | integer | always |
 | `command` | string | always |
 | `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2590,6 +2618,8 @@ failed, and the exit code is then 1. Steps skipped because an upstream failed ha
 | `elapsed_seconds` | number | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -2689,6 +2719,8 @@ document has `target` (a name, or `null` for a whole file):
 | `capacity` | integer | always |
 | `command` | string | always |
 | `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2773,6 +2805,8 @@ sensor). A dry run answered by a server has `values: "recorded"`: it starts no p
 | `sensors.nodes[].observed_at` | string | always |
 | `sensors.nodes[].value` | string | always |
 | `sensors.values` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2819,6 +2853,8 @@ envelope naming the sensor. With a server the flag is a usage error (exit 2).
 | `sensors.nodes[].value` | string | always |
 | `sensors.seconds` | number | always |
 | `sensors.values` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -4184,6 +4220,8 @@ and `barca get total pipeline.py --dry-run --json`:
 | `capacity` | integer | always |
 | `command` | string | always |
 | `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -5032,6 +5070,8 @@ there is no store copy, even if the source no longer lists that key. Explicit
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -5354,7 +5394,7 @@ set, in the order a step goes through them:
 | `user_code` | the step's own code: importing its module, calling its function, checking what it returned (a sensor's change signal, a `partitions_from` source's keys) | your code's frames (barca's removed), or `null` |
 | `split_output` | barca dividing a batched call's result into its keys (a key with no result included) | every frame |
 | `write_output` | barca writing the result to its artifact (an unpicklable return value included) | every frame |
-| `sink` | barca preparing the step's `@sink` files (publishing them happens after the step and fails nothing) | every frame |
+| `sink` | barca preparing the step's `sink` files (publishing them happens after the step and fails nothing) | every frame |
 
 `phase` is `null` when no worker reported one: a worker that died (`worker for ... exited with
 ...`), a step barca failed without running it (its `partitions_from` source could not be read).
@@ -5488,6 +5528,8 @@ runs) prints the same warning and sets the same flag. Server-post semantics rema
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |

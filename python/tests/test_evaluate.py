@@ -94,9 +94,9 @@ def gathered(parts: dict) -> int:
 
 
 @asset(inputs={"raw_form": raw_form})
-@sink("out/form.json")
 def exported(raw_form: dict) -> dict:
     return raw_form
+sink("out/form.json", asset=exported)
 
 
 @asset(inputs={"raw_form": raw_form}, deterministic=False)
@@ -557,17 +557,17 @@ def a() -> int:
 
 
 @asset()
-@sink("out/side.json")
 def side() -> dict:
     return {"side": time.time()}
+sink("out/side.json", asset=side)
 
 
 @asset()
-@sink("out/dataset/")
 def table():
     import pyarrow as pa
 
     return pa.table({"n": [1, 2]})
+sink("out/dataset/", asset=table)
 
 
 @asset(inputs={"a": a, "side": side})
@@ -581,9 +581,9 @@ def rows(a: int, table) -> int:
 
 
 @asset(inputs={"a": a})
-@sink("out/slice.json")
 def sunk(a: int) -> dict:
     return {"a": a}
+sink("out/slice.json", asset=sunk)
 
 
 @asset(inputs={"secret": a})
@@ -615,7 +615,7 @@ def test_a_sink_of_a_given_input_is_never_written(tmp_path: Path):
     pytest.importorskip("pyarrow")
     (tmp_path / "pipeline.py").write_text(SIDE)
     for target in ("d", "rows"):
-        assert barca(tmp_path, "get", target).returncode == 0
+        assert barca(tmp_path, "get", target, "--sinks", "declared").returncode == 0
     # The sinks are changed by hand after the pipeline wrote them: an evaluation that
     # published a sink again would put the recorded result back.
     file_sink = tmp_path / "out" / "side.json"

@@ -106,7 +106,7 @@ def test_reject_inconsistent_candidate_and_reused_request(project):
 def test_activation_preserves_pins_and_rejects_removal(project):
     repo, store, base = project
     root = store / base["directory"]
-    assert barca(root, "get", "report").returncode == 0
+    assert barca(root, "get", "report", "--sinks", "declared").returncode == 0
     published = (root / "local.json").read_bytes()
     (root / "override.json").write_text("10")
     pin = barca(root, "pin", "source", "--from-file", "override.json", "--json")
@@ -179,15 +179,31 @@ def test_versioned_server_owns_lock_refuses_legacy_writers_and_refreshes(project
         proc.wait(timeout=30)
 
 
+def test_python_local_get_requires_explicit_publication(project, monkeypatch):
+    import barca as api
+
+    repo, _, _ = project
+    monkeypatch.chdir(repo)
+    with pytest.raises(TypeError, match="asset"):
+        api.sink("local.json")
+    assert api.get("report", server=False) == 6
+    assert not (repo / "local.json").exists()
+    assert api.get("report", server=False, sinks="declared") == 6
+    assert json.loads((repo / "local.json").read_text()) == 6
+    assert not (repo / "served.json").exists()
+
+
 def test_new_and_conditional_sink_publish_without_recomputing(project):
     repo, _, _ = project
     first = barca(repo, "get", "report", "--json")
     assert first.returncode == 0, first.stderr
-    assert (repo / "local.json").exists() and not (repo / "served.json").exists()
+    assert not (repo / "local.json").exists() and not (repo / "served.json").exists()
+    assert json.loads(first.stdout)["sinks_mode"]["mode"] == "off"
     (repo / "pipeline.py").write_text(PIPELINE + '\nsink("more.json", asset=report)\n')
-    second = barca(repo, "get", "report", "--json")
+    second = barca(repo, "get", "report", "--json", "--sinks", "declared")
     assert json.loads(second.stdout)["steps_executed"] == 0
     assert (repo / "more.json").read_text() == "6"
+    assert (repo / "local.json").exists() and not (repo / "served.json").exists()
     (repo / "helper.py").write_text("def value(): return 2+3\n")
     changed = barca(repo, "get", "report", "--json")
     assert json.loads(changed.stdout)["steps_executed"] == 1

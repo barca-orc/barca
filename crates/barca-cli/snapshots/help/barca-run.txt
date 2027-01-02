@@ -37,7 +37,7 @@ Options:
       --env <ENV>
           Use a separate cache and history for this environment
       --sinks <off|local:<dir>|declared>
-          Write no @sink (off) or all under a directory (local:<dir>) (experimental)
+          Choose sink publication: off, local:<dir> or declared (experimental)
       --allow-paused
           Run a target even though it is paused (experimental)
       --queue <PLACE>

@@ -1,6 +1,6 @@
 ---
 title: Helpers API
-description: partitions, partitions_from, collect, asset_ref, @sink, parallel and parallel_map, qualified imports, and the other names barca exports.
+description: partitions, partitions_from, collect, asset_ref, sink, parallel and parallel_map, qualified imports, and the other names barca exports.
 ---
 
 The helpers that go with the decorators on [Decorators API](/reference/api/decorators/): fanning
@@ -144,14 +144,14 @@ def process(data: dict) -> dict:
     return data
 ```
 
-## @sink
+## sink
 
 ```python
 sink(
     path: str,
     /,
     *,
-    asset: Callable | None = None,
+    asset: Callable,
     server_only: bool = False,
     serializer: str | None = None,
     partition_by: list[str] | tuple[str, ...] | None = None,
@@ -161,12 +161,11 @@ sink(
 
 A sink is a terminal publication from an asset. Declare it after the asset with
 `sink("out.json", asset=report)`. Use `server_only=True` to skip local publication.
-The stacked form is shorthand. Adding or changing a sink leaves the computation cached.
+Local `get` requires explicit publication. Servers publish by default. Adding or changing a sink leaves the computation cached.
 Paths are local or any fsspec URI (`abfss://`,
 `s3://`, `gs://`); remote schemes need the matching extra (see
-[Remote storage](/reference/remote-storage/)). Several `@sink` decorators may be stacked on
-one asset. The path is a string literal: a constant, an f-string or a concatenation
-(`@sink(EXPORT_PATH)`) is an error when the file is read, exit 2 ([Decorators API: Values barca reads](/reference/api/decorators/#values-barca-reads)).
+[Remote storage](/reference/remote-storage/)). Several sinks can read one asset. The path is a string literal: a constant, an f-string or a concatenation
+(`sink(EXPORT_PATH)`) is an error when the file is read, exit 2 ([Decorators API: Values barca reads](/reference/api/decorators/#values-barca-reads)).
 Up to 0.33.1 such a sink was dropped without a message and never written.
 
 ```python
@@ -191,7 +190,7 @@ sink('s3://exports/banana.json', asset=banana, server_only=True)
   an owed sink in its JSON. A later eligible run retries publication from cache.
   See [Computed and published](/reference/sinks/#computed-and-published).
 - On a partitioned asset each key writes its own file, with the key inserted before the
-  extension: `@sink("./exports/sales.json")` on keys `region=emea` and `region=amer` wrote
+  extension: `sink("./exports/sales.json", asset=sales)` on keys `region=emea` and `region=amer` wrote
   `exports/sales_region_emea.json` and `exports/sales_region_amer.json`.
 - Barca tracks publication per destination and key. A cache hit can republish a changed
   destination from the stored artifact. A recomputation that produces identical encoded
@@ -209,9 +208,9 @@ import pandas as pd
 from barca import asset, partitions, sink
 
 @asset(partitions={"retailer": partitions(["r1", "r2"])})
-@sink("s3://bucket/exports/scored/", partition_by=["order_date"])
 def scored(retailer: str) -> pd.DataFrame:
     ...
+sink("s3://bucket/exports/scored/", asset=scored, partition_by=["order_date"])
 # s3://bucket/exports/scored/retailer=r1/order_date=2026-10-22/part-0.parquet
 ```
 
@@ -344,7 +343,7 @@ runtime side effects or dynamically imported dependencies.
 ### CSV outputs
 
 `@asset(serializer="csv")`, `@sensor(serializer="csv")` and `@task(serializer="csv")`
-write frames as CSV. `@sink("exports/orders.csv")` infers CSV from the extension.
+write frames as CSV. `sink("exports/orders.csv", asset=orders)` infers CSV from the extension.
 Pandas, Polars (including LazyFrame), Arrow tables and DuckDB relations are supported.
 Writers include column headers and omit the pandas index. Parameter annotations select
 pandas (the default), Polars, Arrow or DuckDB readers. Readers infer types; CSV does not

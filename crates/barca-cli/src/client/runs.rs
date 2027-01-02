@@ -267,7 +267,7 @@ async fn print_dry_run(
     // Where the server's run would write its sinks, as a local dry run says first (#1389).
     if let Some(mode) = &result.sinks_mode {
         barca_service::errln!(
-            "[barca] sinks: {} for this run (the server's setting); no @sink writes its declared \
+            "[barca] sinks: {} for this run (the server's setting); no sink writes its declared \
              destination",
             barca_service::sinks_mode::SinksMode::of_report(mode).describe()
         );

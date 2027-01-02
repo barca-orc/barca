@@ -100,7 +100,17 @@ def ran(result: dict) -> dict[str, list[str] | bool]:
 
 def get(project: Path, target: str = "report") -> dict:
     proc = subprocess.run(
-        [_find_binary(), "get", target, "pipeline.py", "-o", "value", "--json"],
+        [
+            _find_binary(),
+            "get",
+            "--sinks",
+            "declared",
+            target,
+            "pipeline.py",
+            "-o",
+            "value",
+            "--json",
+        ],
         cwd=project,
         capture_output=True,
         text=True,
@@ -286,6 +296,8 @@ def end(x) -> dict:
 
 
 def chain(middle_decorators: str, prelude: str = "") -> str:
+    middle_decorators, _, publication = middle_decorators.partition("\nsink(")
+    publication = "sink(" + publication if publication else ""
     return (
         "import functools\n\nfrom barca import asset, sink\n\n"
         f"{prelude}\n\n"
@@ -293,17 +305,20 @@ def chain(middle_decorators: str, prelude: str = "") -> str:
         "@asset()\ndef b() -> int:\n    return 2\n\n\n"
         f"{middle_decorators}\n"
         "def middle(x: int = 0) -> dict:\n    return {'x': x}\n"
-        f"{CHAIN}"
+        f"{publication}\n{CHAIN}"
     )
 
 
 CHANGES_THE_RESULT = {
     "serializer": ('@asset(inputs={"x": a})', '@asset(inputs={"x": a}, serializer="pickle")'),
     "inputs_upstream": ('@asset(inputs={"x": a})', '@asset(inputs={"x": b})'),
-    "sink_added": ('@asset(inputs={"x": a})', '@asset(inputs={"x": a})\n@sink("out/middle.json")'),
+    "sink_added": (
+        '@asset(inputs={"x": a})',
+        '@asset(inputs={"x": a})\nsink("out/middle.json", asset=middle)',
+    ),
     "sink_edited": (
-        '@asset(inputs={"x": a})\n@sink("out/middle.json")',
-        '@asset(inputs={"x": a})\n@sink("out/other.json")',
+        '@asset(inputs={"x": a})\nsink("out/middle.json", asset=middle)',
+        '@asset(inputs={"x": a})\nsink("out/other.json", asset=middle)',
     ),
     "other_decorator": ('@asset(inputs={"x": a})', '@asset(inputs={"x": a})\n@functools.cache'),
     "other_decorator_argument": (
@@ -364,7 +379,7 @@ def test_an_unknown_argument_edit_is_rejected_before_using_the_cache(project):
 def test_a_new_sink_is_written(project):
     write(project, chain('@asset(inputs={"x": a})'))
     get(project, "end")
-    write(project, chain('@asset(inputs={"x": a})\n@sink("out/middle.json")'))
+    write(project, chain('@asset(inputs={"x": a})\nsink("out/middle.json", asset=middle)'))
     get(project, "end")
     assert json.loads((project / "out" / "middle.json").read_text()) == {"x": 1}
 

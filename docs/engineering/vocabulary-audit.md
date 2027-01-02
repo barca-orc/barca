@@ -11,10 +11,10 @@ the branch after this change. Proposed rules and unanswered questions are eviden
 | P-1, P-2, A-1 | README now introduces a cached Python function and `get` first, including notebook use. `python/barca/__init__.py` leaves the callable intact. Default cache decisions live in `barca-decide/src/cache.rs`. |
 | P-3–P-5, A-2, SE-1–SE-2 | Purity is a convention. Corrected the external CSV example to pass the observation itself. `@unsafe` is parsed, with no I/O warning to suppress. Graph validation rejects sensor inputs. A sensor may still be selected directly for observation. |
 | P-6, P-9, D-4–D-6 | The graph and runtime interfaces are separate. Local graph documents can now run DuckDB assets directly with the DuckDB CLI and no Python worker. It supports keyed Parquet inputs, collection, ordering, batched calls and local file and Hive dataset sinks. A SQL batch executes the query per key in one process and caches each output independently. Submitted graphs may reference approved deployment SQL files. Remote storage can require Python helpers. The separate `sql` inspection command still uses Python. |
-| A-3, S-1, S-3 | Terminal `SinkNode` declarations read producers and have their own publication identity. Python accepts `sink("out.json", asset=report)` and the stacked shorthand. A graph document accepts top-level `sinks`. A local graph accepts a terminal `sink=PATH` target independently of sibling publications. The executor can fuse the write with computation or publish a cached artifact. A sink returns no data. |
+| A-3, S-1, S-3 | Terminal `SinkNode` declarations read producers and have their own publication identity. Python accepts `sink("out.json", asset=report)`. Stacked declarations are rejected. A graph document accepts top-level `sinks`. A local graph accepts a terminal `sink=PATH` target independently of sibling publications. The executor can fuse the write with computation or publish a cached artifact. A sink returns no data. |
 | S-2 | `python/barca/_sinks.py` compares staged bytes with the destination across changes of run hash, including datasets. Comparison adds read traffic. Write-only destinations can reuse a local receipt for the last confirmed upload. This cannot detect external changes. Tests cover both settings of `cutoff` and changed bytes. The ledger stores a hash of the run and destination settings. |
 | S-4, F-1–F-3 | With scheduling enabled, the server checks automatic assets outside explicit schedule coverage every minute. Pauses, in-flight runs and manual boundaries constrain refresh. Only explicit schedules start tasks. Eligible sinks follow fresh or cached producers. |
-| S-5, G-5 | `server_only=True` restricts a destination to server execution. Ordinary declarations keep their publication default. Python `sinks=`, CLI flags, configuration and the environment control run-wide publication. Q-1 remains open. |
+| S-5, G-5 | `server_only=True` restricts a destination to server execution. Local `get` defaults to sinks off. Servers publish by default. Python `sinks=`, CLI flags, configuration and the environment control run-wide publication. Q-1 and Q-2 were resolved after the draft. |
 | T-1–T-3, R-1 | `check_data_edge` now rejects reading a task from another task as well as an asset or sensor. An underscore edge only sequences effects and passes `None`. A standalone task can run without inputs. No task result is cached for a subsequent invocation. |
 | G-1–G-3 | `get` resolves targets, computes stale inputs and respects freshness. Assets default to `Always`. Scheduled observations can be reused on the server. Explicit `--cached-only` remains an exception. |
 | E-1–E-3, E-5 | `barca-service/src/evaluate.rs` checks every slice input before execution. The CLI, Python and HTTP paths reject missing inputs even with fresh, stale or pinned records. The manual covers validation and fuzzing. The existing scratch cache, pin and serializer checks, and server run history remain. This is not literally zero persistence. |
@@ -58,7 +58,7 @@ the branch after this change. Proposed rules and unanswered questions are eviden
   into assets. Retry examples use tasks to write attempt logs. The site API, configuration,
   scheduler and refresh examples now describe the new defaults. The search does not establish purity of arbitrary helpers.
 - **S-6, R-2, Q-1–Q-2** — Barca tracks paths and formats for sinks. Tasks are
-  opaque. `get` can publish, including in a notebook. Standalone declarations and a server-only condition are implementation choices.
+  opaque. Only a served `get` publishes by default. Explicit local publication is available. Python sinks require standalone declarations.
 - **T-4, E-4** — data-edge errors name both endpoints before work. There was no
   explicit fetch-missing option. The default no longer supplies recorded values.
 - **F-9–F-11, U-4–U-6, Q-3, Q-9** — queue and pause operations need a server.
@@ -68,7 +68,7 @@ the branch after this change. Proposed rules and unanswered questions are eviden
   approved server functions. Deployment authority, packaging and isolation are
   separate design questions. A submitted graph is not an ephemeral patch.
 - **V-5, V-8, V-9** — package upgrades do not by themselves affect Python source
-  fingerprints. Deployment numbers are scoped to the managed store. Dependency identity remains open.
+  fingerprints. Deployment numbers are scoped to the managed store. Installed dependencies do not participate in project version identity.
 - **O-4–O-6, N-6–N-8, Q-10** — `current` reports the patch and its baseline. No replacement notification exists. The pin command, upload provenance and a `pinned` step reason exist.
   Value-only output has no universal warning. Override naming is unsettled.
 - **Z-2, Q-6** — pause and resume already exist on the CLI. The new graph hold

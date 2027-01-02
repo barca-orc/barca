@@ -8,6 +8,14 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+### Breaking
+
+- Move stacked `@sink("out.json")` below the function as
+  `sink("out.json", asset=report)`. Stacked declarations now fail.
+- Local `get` defaults to sinks off. Use `--sinks declared` or
+  `barca.get("report", sinks="declared")` for local publication.
+  Servers and `run` still publish by default.
+
 - Keep the last available result of each upstream partition key during
   automatic cache cleanup, even after the key disappears. Explicit `barca gc`
   can still reclaim these results.

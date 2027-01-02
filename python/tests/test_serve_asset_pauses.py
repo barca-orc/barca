@@ -262,10 +262,10 @@ def test_sink_hold_suppresses_one_destination_and_resume_catches_up(tmp_path):
     source.write_text("""
 from barca import asset,sink
 @asset()
-@sink("held.json")
-@sink("live.json")
 def report():
     return {"n":1}
+sink("held.json", asset=report)
+sink("live.json", asset=report)
 """)
     (tmp_path / "barca.toml").write_text("")
 

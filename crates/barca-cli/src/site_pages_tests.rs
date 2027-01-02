@@ -221,7 +221,7 @@ const SITE_PAGES: &[SitePage] = &[
         file: "sinks.md",
         slug: "reference/sinks",
         title: "Sinks",
-        description: "@sink exports results to local or remote paths, as one file or a \
+        description: "A sink exports results to local or remote paths, as one file or a \
                       partitioned dataset.",
     },
     SitePage {

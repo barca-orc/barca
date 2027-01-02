@@ -15,7 +15,7 @@ topic index (`--json` for machine-readable discovery). Load only the topic you n
 - `@asset` — a cached function. Same code + same inputs → served from cache.
 - `@task` — a step that always runs (deploy, notify, migrate). Never cached.
 - `@sensor` — a root that observes external state and returns data or a change signal.
-- `@sink` — publishes an asset to a tracked destination.
+- `sink` — publishes an asset to a tracked destination.
 - Dependencies are declared with `inputs={"param": upstream_fn}`. The parameter receives
   the upstream function's output.
 - Every step's output is fully materialized to a file under `.barca/artifacts/` (json,

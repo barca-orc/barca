@@ -136,7 +136,7 @@ pub(crate) const SIGNATURES: &[Signature] = &[
     },
     Signature {
         name: "sink",
-        decorator: true,
+        decorator: false,
         positional: &["path"],
         keywords: &[
             "asset",
@@ -146,7 +146,7 @@ pub(crate) const SIGNATURES: &[Signature] = &[
             "rows_per_file",
         ],
         deferred: &[],
-        usage: "@sink(\"path/to/file.json\", serializer=\"json\")",
+        usage: "sink(\"path/to/file.json\", asset=report, serializer=\"json\")",
         topic: "sinks",
     },
     Signature {
@@ -319,9 +319,9 @@ pub(crate) fn check_call(call: &ast::ExprCall, sig: &Signature) -> Option<Proble
     let args = &call.arguments.args;
     let starred = args.iter().find(|a| matches!(a, Expr::Starred(_)));
 
-    if sig.decorator
-        && let Some(star) = starred
-    {
+    // Both node decorators and standalone sink declarations are resolved statically.
+    let static_args = sig.decorator || sig.name == "sink";
+    if static_args && let Some(star) = starred {
         return Some(Problem {
             offset: star.range().start().to_usize(),
             message: format!(
@@ -402,7 +402,7 @@ pub(crate) fn check_call(call: &ast::ExprCall, sig: &Signature) -> Option<Proble
     for kw in call.arguments.keywords.iter() {
         let offset = kw.range().start().to_usize();
         let Some(name) = kw.arg.as_ref().map(|a| a.as_str()) else {
-            if !sig.decorator {
+            if !static_args {
                 continue; // a helper's `**options`: not in the source, left alone
             }
             return Some(Problem {
@@ -2499,7 +2499,7 @@ pub(crate) fn check_decorators(
         let Some(sig) = barca
             .resolve(&call.func)
             .and_then(Signature::named)
-            .filter(|s| s.decorator)
+            .filter(|s| s.decorator || s.name == "sink")
         else {
             continue;
         };

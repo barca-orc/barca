@@ -952,7 +952,7 @@ def test_sinks_topic_example(binary, topics, tmp_path):
     assert remote in code
     # Same pipeline, with the remote sink pointed at a local path.
     (tmp_path / "pipeline.py").write_text(code.replace(remote, "./remote/orders.parquet"))
-    result(barca(binary, tmp_path, "get", "pipeline.py"))
+    result(barca(binary, tmp_path, "get", "--sinks", "declared", "pipeline.py"))
     expected = [{"id": 1, "amount": 9.5}, {"id": 2, "amount": 20.0}]
     for path in ("exports/orders.parquet", "remote/orders.parquet"):
         assert pd.read_parquet(tmp_path / path).to_dict("records") == expected, path
@@ -966,7 +966,7 @@ def test_sinks_topic_dataset_example(binary, topics, tmp_path):
     body = topics["sinks"]
     code = next(b for b in blocks(body, "python") if "partition_by=" in b)
     (tmp_path / "pipeline.py").write_text(code)
-    result(barca(binary, tmp_path, "get", "scored", "pipeline.py"))
+    result(barca(binary, tmp_path, "get", "--sinks", "declared", "scored", "pipeline.py"))
     shown = next(b for b in blocks(body, "") if b.startswith("exports/scored/_barca_sink.json"))
     written = sorted(
         p.relative_to(tmp_path).as_posix() for p in (tmp_path / "exports").rglob("*") if p.is_file()
@@ -996,10 +996,10 @@ def sink_failure(run: subprocess.CompletedProcess) -> dict:
 def test_a_parquet_sink_of_a_non_frame_fails_the_step(binary, tmp_path):
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, sink\n\n\n"
-        "@asset()\n@sink('./exports/banana.parquet')\n"
-        "def banana() -> dict:\n    return {'a': 1}\n"
+        "@asset()\n"
+        "def banana() -> dict:\n    return {'a': 1}\nsink('./exports/banana.parquet', asset=banana)\n"
     )
-    run = barca(binary, tmp_path, "get", "banana", "pipeline.py")
+    run = barca(binary, tmp_path, "get", "--sinks", "declared", "banana", "pipeline.py")
     assert "cannot be written as parquet" in sink_failure(run)["error"]
     assert not (tmp_path / "exports" / "banana.parquet").exists()
 
@@ -1009,10 +1009,10 @@ def test_a_sink_whose_destination_refuses_it_is_owed(binary, tmp_path):
     JSON has `sinks`, a warning names the step and the sink."""
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, sink\n\n\n"
-        "@asset()\n@sink('nosuchscheme://bucket/x.json')\n"
-        "def banana() -> dict:\n    return {'a': 1}\n"
+        "@asset()\n"
+        "def banana() -> dict:\n    return {'a': 1}\nsink('nosuchscheme://bucket/x.json', asset=banana)\n"
     )
-    run = barca(binary, tmp_path, "get", "banana", "pipeline.py")
+    run = barca(binary, tmp_path, "get", "--sinks", "declared", "banana", "pipeline.py")
     owed = result(run)["sinks"]
     assert owed["owed"] == 1 and owed["nodes"] == ["pipeline.py:banana"], owed
     assert "nosuchscheme" in owed["error"], owed
@@ -1026,10 +1026,10 @@ def test_partitioned_sinks_insert_the_key_before_the_extension(binary, tmp_path)
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, partitions, sink\n\n\n"
         "@asset(partitions={'region': partitions(['emea', 'amer'])})\n"
-        "@sink('./out/out.json')\n"
-        "def per_region(region: str) -> dict:\n    return {'region': region}\n"
+        ""
+        "def per_region(region: str) -> dict:\n    return {'region': region}\nsink('./out/out.json', asset=per_region)\n"
     )
-    result(barca(binary, tmp_path, "get", "per_region", "pipeline.py"))
+    result(barca(binary, tmp_path, "get", "--sinks", "declared", "per_region", "pipeline.py"))
     written = sorted(p.name for p in (tmp_path / "out").iterdir())
     assert written == ["out_region_amer.json", "out_region_emea.json"]
 

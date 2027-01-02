@@ -1,6 +1,6 @@
 ---
 title: Decorators API
-description: Arguments and behavior of @asset, @sensor, @task, @sink and @unsafe, the freshness markers, partitions, parallel() and the other names barca exports.
+description: Arguments and behavior of @asset, @sensor, @task, sink and @unsafe, the freshness markers, partitions, parallel() and the other names barca exports.
 ---
 
 Everything here is imported from `barca`. The decorators return the function unchanged: the
@@ -13,7 +13,7 @@ exits 2 naming the argument ("Values barca reads" below).
 | [`@asset`](#asset) | A function whose result is cached and reused until its code or inputs change |
 | [`@sensor`](#sensor) | A function that checks something outside (a file, a table) on every run; what reads it reruns when its value changes |
 | [`@task`](#task) | A function that does something (deploy, notify) and runs every time |
-| [`@sink`](/reference/api/helpers/#sink) | Also write an asset's result to a path you choose, local or in a bucket |
+| [`sink`](/reference/api/helpers/#sink) | Also write an asset's result to a path you choose, local or in a bucket |
 | [`partitions`, `partitions_from`, `collect`](/reference/api/helpers/#partitions) | Run one function per key, and gather the keys back |
 | [`Schedule`, `Manual`, `Always`](#schedule) | When `barca serve` runs an asset (`freshness=`) |
 | [`parallel`, `parallel_map`](/reference/api/helpers/#parallel) | Inside a task, run other tasks at the same time |
@@ -33,7 +33,7 @@ check in the binary equal), so a type checker and an IDE know them too.
 | `@asset` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `deterministic`, `cutoff`, `batch`, `extra_keys`, `sort_by` |
 | `@sensor` | none | `name`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight` |
 | `@task` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `batch`, `extra_keys`, `sort_by` |
-| `@sink` | one | `asset`, `server_only`, `serializer`, `partition_by`, `rows_per_file` |
+| `sink()` | one | `asset`, `server_only`, `serializer`, `partition_by`, `rows_per_file` |
 | `partitions()` | one | none |
 | `partitions_from()` | one | none |
 | `batches()` | one | `strict` |
@@ -59,10 +59,10 @@ Rename `input` to `inputs`, or remove it. See `barca docs assets`.
 - Every argument in the table has an effect on each decorator it is listed for, and only
   arguments that had none are rejected. On `@task` and `@sensor`, `partitions=` runs the
   function once per key and `serializer=` forces the stored format, as on `@asset`.
-- The helpers and `@sink` take exactly one argument, by position: `partitions(values=[...])`,
-  `collect(asset_fn=x)`, `Schedule(cron="...")` and `@sink(path="...")` are errors that say to
-  pass the value as the first argument; `@sink()`, `partitions(a, b)` and
-  `@sink("out.txt", "json")` are errors too.
+- The helpers and `sink` take exactly one argument, by position: `partitions(values=[...])`,
+  `collect(asset_fn=x)`, `Schedule(cron="...")` and `sink(path="...")` are errors that say to
+  pass the value as the first argument; `sink()`, `partitions(a, b)` and
+  `sink("out.txt", "json")` are errors too.
 - `@asset(**options)`, `@asset(*args)` and `@asset("x")` are errors: barca reads the arguments
   from the source and cannot see what a `**` or `*` holds.
 - The check is made per file, like the check for a syntax error. Every command that reads the
@@ -84,15 +84,15 @@ Each value has to be written in a form barca reads from the source. Any other va
 error when barca reads the file (exit 2, `kind` `usage`), naming the argument, the file and
 line, and the form to write. Up to 0.33.1 most were read as if the argument were not written:
 `inputs=make_inputs()` declared no inputs, `tags=TAGS` no tags, `timeout_seconds=LIMIT` the
-default 300, `@sink(EXPORT_PATH)` no sink.
+default 300, `sink(EXPORT_PATH)` no sink.
 
 | Argument | Form |
 |---|---|
 | `name=`, `description=` | a string literal |
-| the path of `@sink` | a string literal (`@sink("exports/report.parquet")`) |
+| the path of `sink` | a string literal (`sink("exports/report.parquet", asset=report)`) |
 | `inputs=` | a dict literal: keys are string literals, each value names a step (`upstream`, `module.upstream`, `collect(upstream)`, `asset_ref("file.py:upstream")`) |
 | `partitions=` | a dict literal: keys are string literals, each value is `partitions(<keys>)` or `partitions_from(upstream)`; the keys inside `partitions(...)` may be any expression |
-| `serializer=` | a string literal: `"json"`, `"pickle"`, `"parquet"` or `"csv"` (on `@sink` too) |
+| `serializer=` | a string literal: `"json"`, `"pickle"`, `"parquet"` or `"csv"` (on `sink` too) |
 | `freshness=` | `Always`, `Manual` or `Schedule("<cron>", ...)`, written in the decorator |
 | `timeout_seconds=`, `retries=` | a whole-number literal |
 | `retry_backoff=` | a number literal (`2` or `2.0`) |
@@ -194,7 +194,7 @@ What the star import does to a name imported from barca depends on how `shared` 
   submodule's file), exit 2. barca reads a name in a node decorator (`@asset`, `@sensor`,
   `@task`), anywhere in a node decorator's arguments (`partitions(...)`, `partitions_from`,
   `collect`, `asset_ref`, `batches`, `batches_by`, `Schedule`, `Always`, `Manual`), in a
-  decorator stacked on a node (`@sink`, `@unsafe`), in a `group(...)` declaration and in a
+  decorator stacked on a node (`@unsafe`), in a `group(...)` declaration and in a
   `parallel()` or `parallel_map()` call in a node's body. Import the name from barca again
   below the star import, or under another name (`from barca import partitions as
   barca_partitions`) and use that. A name the file uses in none of those places is not
@@ -668,5 +668,5 @@ other keyword, `cron=` included, is an error when the file is read (exit 2).
 The cron has 5 fields (`minute hour day-of-month month day-of-week`) or 6 with a leading
 seconds field. There is no year field. See [Scheduling](/scheduling/) for what a tick does.
 
-The helpers (`partitions`, `collect`, `asset_ref`, `@sink`, `parallel`) and the other names barca
+The helpers (`partitions`, `collect`, `asset_ref`, `sink`, `parallel`) and the other names barca
 exports are on [Helpers API](/reference/api/helpers/).

@@ -275,10 +275,10 @@ fn test_sink_stacking() {
 from barca import asset, sink
 
 @asset()
-@sink("tmp/out.json", serializer="json")
-@sink("s3://bucket/out.txt", serializer="text")
 def my_asset() -> dict:
     return {}
+sink("tmp/out.json", serializer="json", asset=my_asset)
+sink("s3://bucket/out.txt", serializer="text", asset=my_asset)
 "#;
     let nodes = extract_nodes(src, "test.py").unwrap();
     assert_eq!(nodes.len(), 1);
@@ -396,9 +396,8 @@ fn qualified_and_aliased_nodes_helpers_are_extracted_consistently() {
             }
         };
         let source = format!(
-            "{imports}\n@{}()\ndef up(): return 1\n@{}(\"out.json\")\n@{}\n@{}(inputs={{\"x\": {}(up), \"y\": {}(\"other.py:ref\")}}, partitions={{\"key\": {}([\"a\"]), \"derived\": {}(up)}}, freshness={}(\"0 5 * * *\"))\ndef rows(x, y, key, derived): return x\n@{}()\ndef finish(): pass\n",
+            "{imports}\n@{}()\ndef up(): return 1\n@{}\n@{}(inputs={{\"x\": {}(up), \"y\": {}(\"other.py:ref\")}}, partitions={{\"key\": {}([\"a\"]), \"derived\": {}(up)}}, freshness={}(\"0 5 * * *\"))\ndef rows(x, y, key, derived): return x\n{}(\"out.json\", asset=rows)\n@{}()\ndef finish(): pass\n",
             name("sensor", "s"),
-            name("sink", "sk"),
             name("unsafe", "u"),
             name("asset", "a"),
             name("collect", "c"),
@@ -406,6 +405,7 @@ fn qualified_and_aliased_nodes_helpers_are_extracted_consistently() {
             name("partitions", "p"),
             name("partitions_from", "pf"),
             name("Schedule", "S"),
+            name("sink", "sk"),
             name("task", "t")
         );
         let nodes = extract_nodes(&source, "pipeline.py").unwrap();

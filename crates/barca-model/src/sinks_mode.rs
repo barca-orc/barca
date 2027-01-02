@@ -1,4 +1,4 @@
-//! Where a run writes its `@sink`s (#1389): at the paths the code declares, nowhere (`off`),
+//! Where a run writes its sinks (#1389): at the paths the code declares, nowhere (`off`),
 //! or under one local directory (`local:<dir>`), without editing the code.
 //!
 //! The mode is one setting of a run: `--sinks`, else `BARCA_SINKS`, else `sinks` under
@@ -170,7 +170,7 @@ impl SinksMode {
             return None;
         }
         Some(format!(
-            "[barca] sinks: {} for this run ({}); no @sink writes its declared destination",
+            "[barca] sinks: {} for this run ({}); no sink writes its declared destination",
             self.describe(),
             source.describe()
         ))
@@ -233,7 +233,7 @@ impl SinksMode {
                     "it would take the place of that sink's file"
                 };
                 return refuse(format!(
-                    "the directory is at or inside the declared @sink(\"{sink}\") of {node}; \
+                    "the directory is at or inside the declared sink(\"{sink}\") of {node}; \
                      {what}. Name a directory outside every declared sink"
                 ));
             }
@@ -441,14 +441,14 @@ mod tests {
             "exports/one.json/x",
         ] {
             assert!(
-                refused(dir).contains("at or inside the declared @sink"),
+                refused(dir).contains("at or inside the declared sink"),
                 "{dir}"
             );
         }
         // A symlink to the dataset is the dataset.
         std::fs::create_dir_all(root.join("exports/ds")).unwrap();
         std::os::unix::fs::symlink(root.join("exports/ds"), root.join("alias")).unwrap();
-        assert!(refused("alias/x").contains("at or inside the declared @sink"));
+        assert!(refused("alias/x").contains("at or inside the declared sink"));
         // Beside the sinks, above them, and under a remote sink's name are other places.
         for dir in [
             "out",

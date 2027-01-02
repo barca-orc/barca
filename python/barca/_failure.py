@@ -18,7 +18,7 @@ USER_CODE = "user_code"  # importing the module, calling the function, checking 
 LOAD_INPUTS = "load_inputs"  # reading the step's input artifacts (collect() fan-in included)
 SPLIT_OUTPUT = "split_output"  # dividing a batched call's result into its keys
 WRITE_OUTPUT = "write_output"  # writing the result to its artifact
-SINK = "sink"  # writing the step's @sink files
+SINK = "sink"  # writing the step's sink files
 PHASES = (USER_CODE, LOAD_INPUTS, SPLIT_OUTPUT, WRITE_OUTPUT, SINK)
 
 

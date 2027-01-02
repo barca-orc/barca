@@ -241,7 +241,7 @@ Examples:
   barca get total pipeline.py -o url --expires 7d   # a link that works for 7 days (the maximum)
   barca get sales pipeline.py -o url --partition region=emea --expires 30m   # one key's link
   barca get sales pipeline.py              # a partitioned target: one path per key
-  barca get scored pipeline.py             # with @sink(\"exports/scored/\"): writes the keys that ran as a Hive dataset (barca docs sinks)
+  barca get scored pipeline.py --sinks declared   # publish declared sinks, including datasets (barca docs sinks)
   barca get sales pipeline.py --partition region=emea,amer   # only these keys: computed and returned
   barca get margin pipeline.py --partition region=apac   # upstream partitioned assets compute apac only
   barca get sales pipeline.py --partition region=emea --refresh sales   # recompute only that key
@@ -265,8 +265,8 @@ Examples:
   barca get total --local                  # run in this process: not on this project's barca serve, nothing sent to a configured server
   barca get total pipeline.py --allow-paused   # run it even though it is paused (barca docs incidents)
   barca get daily_report --ledger  # compute locally with a shared store and ledger
-  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no @sink is written (barca docs sinks)
-  barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
+  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no sink is written (barca docs sinks)
+  barca get pipeline.py --sinks local:out/experiment   # every sink is written under out/experiment/ instead of its declared path
   BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
   barca get validated --server --queue first            # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
@@ -300,8 +300,8 @@ Examples:
   barca run deploy pipeline.py --local                 # run in this process: not on this project's barca serve, nothing posted to a configured server
   barca run deploy pipeline.py --allow-paused          # run it even though it is paused (barca docs incidents)
   barca run deploy --ledger  # compute locally with a shared store and ledger
-  barca run deploy pipeline.py --sinks off             # the task and its cone, with no @sink written (barca docs sinks)
-  barca run deploy pipeline.py --sinks local:out/experiment   # every @sink of the cone under out/experiment/ instead of its declared path
+  barca run deploy pipeline.py --sinks off             # the task and its cone, with no sink written (barca docs sinks)
+  barca run deploy pipeline.py --sinks local:out/experiment   # every sink of the cone under out/experiment/ instead of its declared path
   barca run deploy --server --queue last               # behind the server's waiting runs, scheduled ones included (barca docs serve-ops)
   barca run hotfix --server --queue first              # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
   barca list pipeline.py                               # not sure of the name? list assets and tasks first
@@ -801,13 +801,13 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Use a separate cache and history for this environment", long_help = None)]
         env: Option<String>,
-        /// Where this run writes its `@sink`s: `off` (nowhere), `local:<dir>` (under that
+        /// Where this run writes its sinks: `off` (nowhere), `local:<dir>` (under that
         /// directory, at a path made from each declared one) or `declared`. No sink writes
         /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
         /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
         /// server whose own mode is another. Experimental
         #[arg(long, value_name = "off|local:<dir>|declared")]
-        #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
+        #[arg(help = "Choose sink publication: off, local:<dir> or declared (experimental)", long_help = None)]
         sinks: Option<String>,
         /// Run a target that is paused (`barca pause`); without it, naming a paused node is a
         /// usage error. Experimental
@@ -898,13 +898,13 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Use a separate cache and history for this environment", long_help = None)]
         env: Option<String>,
-        /// Where this run writes its `@sink`s: `off` (nowhere), `local:<dir>` (under that
+        /// Where this run writes its sinks: `off` (nowhere), `local:<dir>` (under that
         /// directory, at a path made from each declared one) or `declared`. No sink writes
         /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
         /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
         /// server whose own mode is another. Experimental
         #[arg(long, value_name = "off|local:<dir>|declared")]
-        #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
+        #[arg(help = "Choose sink publication: off, local:<dir> or declared (experimental)", long_help = None)]
         sinks: Option<String>,
         /// Run a target that is paused (`barca pause`); without it, naming a paused node is a
         /// usage error. Experimental

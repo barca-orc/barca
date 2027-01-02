@@ -1,4 +1,4 @@
-# barca get exported pipeline.py --json  (stdout, exit 0)
+# barca get exported pipeline.py --sinks declared --json  (stdout, exit 0)
 elapsed_seconds : number
 final_output : object
 final_output._barca_artifact : object

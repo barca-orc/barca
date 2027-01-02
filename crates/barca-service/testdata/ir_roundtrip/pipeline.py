@@ -107,10 +107,12 @@ def grid(region: list, tier: list) -> dict:
 
 
 @asset(inputs={"margins": collect(margin), "etag": inbox, "unused": tickers})
-@sink("exports/report.json")
-@sink("exports/report.parquet", serializer="parquet")
 def report(margins: list, etag: dict, unused: list) -> dict:
     return {"margins": margins, "etag": etag}
+
+
+sink("exports/report.json", asset=report)
+sink("exports/report.parquet", serializer="parquet", asset=report)
 
 
 @asset(
@@ -118,9 +120,11 @@ def report(margins: list, etag: dict, unused: list) -> dict:
     freshness=Schedule("0 6 * * *", batch="all"),
     name="daily_scores",
 )
-@sink("exports/scores/", partition_by=["region"], rows_per_file=1000)
 def scores(scores: list) -> list:
     return scores
+
+
+sink("exports/scores/", partition_by=["region"], rows_per_file=1000, asset=scores)
 
 
 @task(inputs={"report": report, "scores": scores})

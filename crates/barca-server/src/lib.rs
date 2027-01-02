@@ -553,7 +553,7 @@ const TAKE_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 fn sinks_line(cfg: &barca_service::config::ResolvedConfig) -> Option<String> {
     (!cfg.sinks.is_declared()).then(|| {
         format!(
-            "[barca] sinks: {} for every run of this server ({}); no @sink writes its declared \
+            "[barca] sinks: {} for every run of this server ({}); no sink writes its declared \
              destination. The setting is read now: after a change the server starts no run \
              until it is restarted",
             cfg.sinks.describe(),

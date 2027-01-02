@@ -1226,7 +1226,7 @@ pub fn render_run_detail(
     if let Some(mode) = &r.sinks_mode {
         line!(
             rendered,
-            "sinks {}: no @sink was written at its declared destination",
+            "sinks {}: no sink was written at its declared destination",
             crate::sinks_mode::SinksMode::of_report(mode).describe()
         );
     }

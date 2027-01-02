@@ -50,8 +50,8 @@ pub(crate) struct Rule {
     pub reason: &'static str,
 }
 
-/// A stacked `@sink(...)` decorator.
-pub(crate) const SINK: &str = "@sink(...)";
+/// A separate terminal publication.
+pub(crate) const SINK: &str = "sink(...)";
 /// A decorator that is not one of barca's (`@functools.cache`, a wrapper of your own).
 pub(crate) const OTHER_DECORATOR: &str = "any other decorator";
 /// A keyword argument of `@asset` / `@sensor` / `@task` that is not in the list, a positional

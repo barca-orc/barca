@@ -34,7 +34,7 @@ def run(cwd: Path, *args: str, env: dict | None = None):
 
 
 def get(cwd: Path, target: str, env: dict | None = None) -> tuple[dict, str]:
-    proc = run(cwd, "get", target, "pipeline.py", "--json", env=env)
+    proc = run(cwd, "get", target, "pipeline.py", "--sinks", "declared", "--json", env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return json.loads(proc.stdout), proc.stderr
 
@@ -75,9 +75,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("exports/first.json")
 def first() -> dict:
     return {"n": 1}
+sink("exports/first.json", asset=first)
 
 
 @asset(inputs={"first": first})
@@ -113,9 +113,9 @@ KEYS = [f"r{{i:02d}}" for i in range(40)]
 
 
 @asset(partitions={{"retailer": partitions(KEYS)}}{batch})
-@sink("exports/scored/")
 def scored(retailer: {annotation}) -> pd.DataFrame:
     {body}
+sink("exports/scored/", asset=scored)
 """
 
 
@@ -153,9 +153,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("exports/report.json")
 def report() -> dict:
     return {"rows": 3}
+sink("exports/report.json", asset=report)
 """
 
 
@@ -203,7 +203,7 @@ def test_an_owed_sink_is_reported_and_published_by_the_next_run(tmp_path):
 def test_a_sink_that_cannot_be_prepared_still_fails_its_step(tmp_path):
     (tmp_path / "pipeline.py").write_text(OWED.replace("report.json", "report.parquet"))
 
-    proc = run(tmp_path, "get", "report", "pipeline.py", "--json")
+    proc = run(tmp_path, "get", "report", "pipeline.py", "--sinks", "declared", "--json")
 
     assert proc.returncode == 1, proc.stderr
     envelope = json.loads([line for line in proc.stderr.splitlines() if line.startswith("{")][-1])

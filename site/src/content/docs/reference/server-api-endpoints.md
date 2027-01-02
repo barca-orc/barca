@@ -135,7 +135,7 @@ store the server writes to (`null` when artifacts stay on its machine), so a cli
 a mismatched `[remote]`.
 
 `sinks_mode` (from 0.64.0, experimental) is the mode every run of this server writes its
-`@sink`s in when that is not as declared: `{"mode": "off"}` or `{"mode": "local", "dir":
+sinks in when that is not as declared: `{"mode": "off"}` or `{"mode": "local", "dir":
 "/srv/app/out"}`, from `BARCA_SINKS` or `sinks` under `[env.<name>]` in the server's
 barca.toml, read when it starts. It is absent when sinks are written as declared. The CLI
 compares it with the mode set on the client's machine and sends no `get` or `run` when they

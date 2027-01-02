@@ -419,11 +419,16 @@ UPSTREAM_CASES: list[tuple[str, list[str], str, int]] = [
 PARTITION_RUN_CASE = ("run_partitioned", ["run", "per_key", "pipeline.py", "--json"], "stdout", 0)
 # An asset with a `@sink` (#1004): its step reports `sink_seconds` in the run and in history.
 SINK_CASES: list[tuple[str, list[str], str, int]] = [
-    ("get_sink", ["get", "exported", "pipeline.py", "--json"], "stdout", 0),
+    ("get_sink", ["get", "exported", "pipeline.py", "--sinks", "declared", "--json"], "stdout", 0),
     ("history_sink", ["history", "RUN_ID", "--json"], "stdout", 0),
 ]
 # An asset whose `@sink` cannot be published (#1006): the run succeeds and reports it owed.
-SINK_OWED_CASE = ("get_sinks_owed", ["get", "exported", "pipeline.py", "--json"], "stdout", 0)
+SINK_OWED_CASE = (
+    "get_sinks_owed",
+    ["get", "exported", "pipeline.py", "--sinks", "declared", "--json"],
+    "stdout",
+    0,
+)
 # A run whose sinks are redirected (#1389): the run reports `sinks_mode`.
 SINKS_MODE_CASE = (
     "get_sinks_mode",
@@ -905,7 +910,7 @@ def runs(tmp_path_factory) -> dict:
     sink_case = tmp_path_factory.mktemp("contract_sink")
     (sink_case / "pipeline.py").write_text(
         "from barca import asset, sink\n"
-        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+        "@asset()\ndef exported() -> dict:\n    return {'x': 1}\nsink('out.json', asset=exported)\n"
     )
     sink_run = None
     for case, argv, stream, code in SINK_CASES:
@@ -924,7 +929,7 @@ def runs(tmp_path_factory) -> dict:
     owed_case = tmp_path_factory.mktemp("contract_sink_owed")
     (owed_case / "pipeline.py").write_text(
         "from barca import asset, sink\n"
-        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+        "@asset()\ndef exported() -> dict:\n    return {'x': 1}\nsink('out.json', asset=exported)\n"
     )
     # A directory at the sink's path: the sink cannot be published.
     (owed_case / "out.json" / "theirs").mkdir(parents=True)
@@ -941,7 +946,7 @@ def runs(tmp_path_factory) -> dict:
     mode_case = tmp_path_factory.mktemp("contract_sinks_mode")
     (mode_case / "pipeline.py").write_text(
         "from barca import asset, sink\n"
-        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+        "@asset()\ndef exported() -> dict:\n    return {'x': 1}\nsink('out.json', asset=exported)\n"
     )
     case, argv, stream, code = SINKS_MODE_CASE
     proc = subprocess.run(

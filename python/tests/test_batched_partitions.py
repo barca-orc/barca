@@ -879,10 +879,10 @@ def test_cutoff_sinks_and_collect_stay_per_key(keys5):
             _called("downstream", retailer)
             return {r: stable[r]["retailer"] for r in retailer}
 
-        @sink("out/")
         @asset(partitions={"retailer": partitions_from(cleaned)}, batch="all")
         def table(retailer: list[str], cleaned: dict) -> pd.DataFrame:
             return pd.DataFrame({"retailer": retailer, "x": [1] * len(retailer)})
+        sink("out/", asset=table)
 
         @asset(inputs={"all_rows": collect(downstream)})
         def summary(all_rows: list) -> list:
@@ -892,7 +892,7 @@ def test_cutoff_sinks_and_collect_stay_per_key(keys5):
     assert value(keys5, "summary") == ["r1", "r2", "r3", "r4", "r5"]
     calls(keys5)
     # A dataset sink writes one directory per key.
-    get(keys5, "table")
+    get(keys5, "table", "--sinks", "declared")
     assert sorted(p.name for p in (keys5 / "out").iterdir() if p.is_dir()) == [
         f"retailer=r{i}" for i in range(1, 6)
     ]

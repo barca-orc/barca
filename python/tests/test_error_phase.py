@@ -40,9 +40,9 @@ def unwritable():
 
 
 @asset()
-@sink("exports/sinky.parquet")
 def sinky() -> dict:
     return {"x": 1}
+sink("exports/sinky.parquet", asset=sinky)
 
 
 @asset(partitions={"k": partitions(["a", "b"])}, batch=2)
@@ -109,7 +109,7 @@ def test_a_failure_writing_the_result_keeps_barcas_frames(project):
 def test_a_sink_that_cannot_be_prepared_is_phase_sink(project):
     # A dict is not a table: its parquet sink fails in the step, while it is prepared. (A
     # sink whose destination refuses it is owed, and fails nothing: #1006.)
-    env = envelope(barca(project, "get", "sinky", "pipeline.py", "--json"))
+    env = envelope(barca(project, "get", "sinky", "--sinks", "declared", "pipeline.py", "--json"))
     assert env["phase"] == "sink", env
     assert "SinkError" in env["error"]
     assert env["traceback"] and "File" in env["traceback"]

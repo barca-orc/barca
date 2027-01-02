@@ -169,7 +169,12 @@ fn server_mode_without_python() {
         vec!["stats", "total", "pipeline.py", "--json"],
         vec!["status", "total", "pipeline.py", "--json"],
     ] {
-        let here = barca(&local, &args);
+        let mut local_args = args.clone();
+        // Align the publication policy for output comparisons. Local get defaults to off.
+        if args[0] == "get" {
+            local_args.extend(["--sinks", "declared"]);
+        }
+        let here = barca(&local, &local_args);
         let mut remote_args = args.clone();
         remote_args.extend(["--server", url.as_str()]);
         let there = barca(&local, &remote_args);

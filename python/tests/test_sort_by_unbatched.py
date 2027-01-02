@@ -23,7 +23,7 @@ def barca(project: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def get(project: Path, *args: str) -> dict:
-    proc = barca(project, "get", "pipeline.py", "--json", *args)
+    proc = barca(project, "get", "pipeline.py", "--sinks", "declared", "--json", *args)
     assert proc.returncode == 0, proc.stderr
     return {**json.loads(proc.stdout), "stderr": proc.stderr}
 
@@ -76,10 +76,10 @@ def unsorted():
 '''
 
 DECLARED = """
-@sink("out/KIND.parquet")
 @asset(sort_by=["id"], cutoff=True)
 def sorted_KIND():
     return rows("KIND")
+sink("out/KIND.parquet", asset=sorted_KIND)
 
 
 @asset(inputs={"table": sorted_KIND})
@@ -222,12 +222,12 @@ def as_returned():
     return duckdb.sql(QUERY + " ORDER BY m DESC, n DESC")
 
 
-@sink("out/declared.csv")
-@sink("out/declared.parquet")
-@sink("out/by_day/", partition_by=["day"])
 @asset(sort_by=["m", "n"])
 def declared():
     return duckdb.sql(QUERY + " ORDER BY m DESC, n DESC")
+sink("out/declared.csv", asset=declared)
+sink("out/declared.parquet", asset=declared)
+sink("out/by_day/", partition_by=["day"], asset=declared)
 
 
 @asset(sort_by=["n"])
@@ -319,7 +319,7 @@ def test_a_column_the_table_does_not_have_fails_the_step(tmp_path, returns, said
         "import duckdb\nfrom barca import asset\n\n\n"
         f'@asset(sort_by=["nope"])\ndef rows():\n    return {returns}\n'
     )
-    proc = barca(tmp_path, "get", "pipeline.py", "--json")
+    proc = barca(tmp_path, "get", "pipeline.py", "--sinks", "declared", "--json")
     assert proc.returncode == 1, proc.stderr
     assert said in proc.stderr and "(its columns: a)" in proc.stderr, proc.stderr
     assert not list((tmp_path / ".barca/artifacts").rglob("*.parquet"))
@@ -331,6 +331,6 @@ def test_an_arrow_column_arrow_cannot_sort_fails_the_step_and_says_which(tmp_pat
         "import pyarrow as pa\nfrom barca import asset\n\n\n"
         '@asset(sort_by=["l"])\ndef rows():\n    return pa.table({"l": [[2], [1]]})\n'
     )
-    proc = barca(tmp_path, "get", "pipeline.py", "--json")
+    proc = barca(tmp_path, "get", "pipeline.py", "--sinks", "declared", "--json")
     assert proc.returncode == 1, proc.stderr
     assert "sort_by= cannot sort this pyarrow table by l" in proc.stderr, proc.stderr

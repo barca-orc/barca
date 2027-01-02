@@ -374,13 +374,15 @@ const A: &str = "def a():\n    return 1\n";
 fn definition_hash_is_stable_when_sink_added() {
     assert_eq!(
         definition_hash_of(&format!("@asset()\n{A}")),
-        definition_hash_of(&format!("@asset()\n@sink(\"exports/a.parquet\")\n{A}")),
+        definition_hash_of(&format!(
+            "@asset()\n{A}sink(\"exports/a.parquet\", asset=a)"
+        )),
     );
 }
 
 #[test]
 fn definition_hash_is_stable_when_sink_edited() {
-    let hash = |sink: &str| definition_hash_of(&format!("@asset()\n@sink({sink})\n{A}"));
+    let hash = |sink: &str| definition_hash_of(&format!("@asset()\n{A}sink({sink}, asset=a)"));
     assert_eq!(
         hash("\"exports/a.parquet\""),
         hash("\"exports/a.parquet\", serializer=\"pickle\""),
@@ -449,7 +451,6 @@ fn definition_hash_covers_the_result_and_nothing_else() {
         "@asset(partitions={{\"region\": partitions([\"us\", \"eu\"])}})\n{A}"
     ));
     for same in [
-        "@asset(partitions={\"region\": partitions([\"us\", \"eu\"])})\n@sink(\"a.json\")\n",
         "@asset(partitions={\"region\": partitions([\"us\", \"eu\", \"apac\"])})\n",
         "@asset(partitions={\"region\": partitions([\"eu\"])})\n",
         "@asset(partitions={\"region\": partitions([\"eu\", \"us\"])})\n",

@@ -436,7 +436,7 @@ pub(crate) fn render_status_table(result: &crate::status::StatusResult) -> Strin
         let mode = crate::sinks_mode::SinksMode::of_report(mode);
         writeln!(
             &mut rendered,
-            "Sinks: {} in this environment (barca docs sinks); no @sink writes its declared \
+            "Sinks: {} in this environment (barca docs sinks); no sink writes its declared \
              destination",
             mode.describe()
         )

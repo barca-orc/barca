@@ -72,7 +72,7 @@ __all__ = [
 
 # A decorated step function: every decorator returns it unchanged.
 F = TypeVar("F", bound=Callable[..., Any])
-# What `serializer=` accepts, on the decorators and on `@sink`.
+# What `serializer=` accepts, on the decorators and on `sink`.
 Serializer = Literal["json", "pickle", "parquet", "csv"]
 # What `batch=` accepts: a size, `"all"`, `batches([...])` (the groups) or `batches_by(fn)`
 # (the function).
@@ -373,14 +373,14 @@ def sink(
     path: str,
     /,
     *,
-    asset: Callable[..., Any] | None = None,
+    asset: Callable[..., Any],
     server_only: bool = False,
     serializer: Serializer | None = None,
     partition_by: list[str] | tuple[str, ...] | None = None,
     rows_per_file: int | None = None,
-) -> Callable[[F], F]:
+) -> None:
     """Declare a publication from an asset. Use sink("out.json", asset=report)
-    after defining report, or stack @sink("out.json") on the asset.
+    after defining report. Local get requires explicit publication.
     server_only=True suppresses publication in local runs.
 
     path may be local or a remote URI (abfss://, s3://, gs://). serializer
@@ -392,11 +392,6 @@ def sink(
     ``partition_by`` column of the returned table. ``rows_per_file`` caps the rows
     of each parquet file. See ``barca docs sinks``.
     """
-
-    def decorator(f: F) -> F:
-        return f
-
-    return decorator
 
 
 def unsafe[F: Callable[..., Any]](fn: F) -> F:

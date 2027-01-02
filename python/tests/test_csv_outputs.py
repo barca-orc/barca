@@ -91,9 +91,9 @@ import polars as pl
 from barca import asset, sink
 
 @asset(serializer="csv")
-@sink("export.csv")
 def orders():
     return pd.DataFrame({"id": [1, 2], "amount": [9.5, 12.0]})
+sink("export.csv", asset=orders)
 
 @asset(inputs={"orders": orders})
 def total(orders: pl.LazyFrame):
@@ -112,7 +112,7 @@ def total(orders: pl.LazyFrame):
 
     plan = cli("plan", "pipeline.py")
     assert plan["total_steps"] == 2
-    result = cli("get", "orders", "pipeline.py", "--json")
+    result = cli("get", "orders", "pipeline.py", "--sinks", "declared", "--json")
     ref = result["final_output"]["_barca_artifact"]
     assert ref["format"] == "csv" and ref["path"].endswith(".csv")
     assert (tmp_path / "export.csv").read_text().startswith("id,amount\n")

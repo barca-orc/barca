@@ -52,17 +52,20 @@ pub(crate) fn check(
         .iter()
         .find_map(|decorator| match &decorator.expression {
             Expr::Call(call) if barca.recognized(&call.func) == Some("sink") => {
-                if let Some(kw) = keyword(call, "asset") {
-                    return Some(Problem {
-                        offset: kw.value.range().start().to_usize(),
-                        message: "a stacked sink already has an asset".into(),
-                        fix: "Move sink(path, asset=name) after the function.".into(),
-                    });
-                }
-                check_call(call, dims, source)
+                check_call(call, dims, source).or_else(|| Some(stacked(decorator)))
             }
+            expr if barca.recognized(expr) == Some("sink") => Some(stacked(decorator)),
             _ => None,
         })
+}
+
+fn stacked(decorator: &ast::Decorator) -> Problem {
+    Problem {
+        offset: decorator.range().start().to_usize(),
+        message: "stacked @sink declarations are no longer supported".into(),
+        fix: "Declare the sink after the asset, for example sink(\"out.json\", asset=report)."
+            .into(),
+    }
 }
 
 pub(crate) fn check_call(call: &ast::ExprCall, dims: &[String], source: &str) -> Option<Problem> {
@@ -83,12 +86,12 @@ pub(crate) fn check_call(call: &ast::ExprCall, dims: &[String], source: &str) ->
             return Some(Problem {
                 offset: other.range().start().to_usize(),
                 message: format!(
-                    "the path of @sink must be a string literal, got `{}`{}",
+                    "the path of sink() must be a string literal, got `{}`{}",
                     crate::arg_values::snippet(source, other),
                     crate::arg_values::not_run(other)
                 ),
                 fix: format!(
-                    "Write the path as a string literal, like `@sink(\"exports/report.parquet\")`. \
+                    "Write the path as a string literal, like `sink(\"exports/report.parquet\", asset=report)`. \
                      {SEE}"
                 ),
             });
@@ -152,7 +155,7 @@ pub(crate) fn check_call(call: &ast::ExprCall, dims: &[String], source: &str) ->
                      file sink"
                 ),
                 format!(
-                    "End the path with `/` to write a partitioned dataset (`@sink(\"{}/\", \
+                    "End the path with `/` to write a partitioned dataset (`sink(\"{}/\", asset=report, \
                      {name}=...)`), or remove `{name}=`.",
                     path.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&path)
                 ),
@@ -271,9 +274,11 @@ mod tests {
     use barca_model::model::SinkDecl;
 
     fn parse(decorators: &str) -> Result<Vec<SinkDecl>, String> {
+        let (decorators, sink) = decorators.split_once("\n@sink(").unwrap();
+        let sink = sink.strip_suffix(')').unwrap();
         let source = format!(
             "from barca import asset, sink, partitions\n\n{decorators}\ndef scored(retailer=None, region=None):\n    \
-             return 1\n"
+             return 1\nsink({sink}, asset=scored)\n"
         );
         crate::parse::extract_nodes(&source, "pipeline.py")
             .map(|nodes| nodes[0].sinks.to_vec())
@@ -315,7 +320,7 @@ mod tests {
         for args in ["partition_by=[\"d\"]", "rows_per_file=10"] {
             let err = parse(&format!("@asset()\n@sink(\"out.parquet\", {args})")).unwrap_err();
             assert!(err.contains("applies to a dataset sink"), "{err}");
-            assert!(err.contains("@sink(\"out/\""), "{err}");
+            assert!(err.contains("sink(\"out/\""), "{err}");
         }
     }
 

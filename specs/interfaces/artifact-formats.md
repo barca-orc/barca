@@ -150,7 +150,7 @@ the `with_a_store_*` tests of `crates/barca-store/src/gc/tests/packs.rs`,
 
 ## File sinks
 
-Version 5. A file sink (a `@sink` path not ending in `/`) is written in its format: its
+Version 5. A file sink (a sink path not ending in `/`) is written in its format: its
 `serializer=`, else the format its path's extension names in the table above, else the artifact's.
 
 - **In the artifact's format, a file sink holds the artifact's bytes.** The worker copies the bytes
@@ -285,7 +285,7 @@ Conformance: [the sinks setting](../../python/tests/test_sinks_mode.py).
 
 ## Dataset sinks
 
-A `@sink` path ending in `/` is a dataset prefix, written as a Hive-partitioned dataset:
+A sink path ending in `/` is a dataset prefix, written as a Hive-partitioned dataset:
 
 - One directory level `dim=value` per partition dimension of the asset, in declared order,
   then one per `partition_by=` column of the returned table. Values are percent-encoded as

@@ -56,7 +56,7 @@ re-run, never a stale result.
 | `inputs=` | yes | decides which upstream feeds which parameter |
 | `serializer=` | yes | changes the bytes that are stored |
 | `partitions=` | the shape, not the keys | the dimension names and a `partitions_from` source decide how the function is called; the keys do not count, because each key is part of its own run hash |
-| `@sink(...)` | no | a sink reads the cached result and has its own publication identity |
+| `sink(...)` | no | a sink reads the cached result and has its own publication identity |
 | any other decorator | yes | it wraps the function and can change what it returns |
 | any other argument | yes | conservative fallback for unvalidated calls; recognized barca calls reject it |
 | `env=` | no | the declared names and their values are already part of the run hash |

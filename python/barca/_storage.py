@@ -416,7 +416,7 @@ def make_way(dest: "str | Path") -> "Path | None":
     """Clear a directory that sits where barca is about to put the artifact file ``dest``.
 
     Call this only for paths inside barca's own artifact directory, never for a path the
-    user chose (a ``@sink``). An artifact is always one file, so a directory at its path is
+    user chose (a ``sink``). An artifact is always one file, so a directory at its path is
     something barca did not make and cannot read. Nothing in it is ever deleted:
 
     - an empty directory is removed (there is nothing to lose);
