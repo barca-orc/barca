@@ -39,3 +39,16 @@ impl UpsertPublication {
             .await
     }
 }
+
+/// An operator handed off bytes outside a run. The next ordinary get must
+/// compare each destination with its cached artifact again.
+pub(crate) async fn invalidate_for_handoff(
+    conn: &Connection,
+    node: &str,
+) -> Result<u64, libsql::Error> {
+    conn.execute(
+        "UPDATE sink_publications SET run_hash=?1, run_id=NULL WHERE node_id=?2",
+        ["operator-handoff", node],
+    )
+    .await
+}

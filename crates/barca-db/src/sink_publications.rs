@@ -66,12 +66,9 @@ pub async fn begin_handoff(
         conn.execute(CREATE, ())
             .await
             .map_err(failed("creating publication table"))?;
-        conn.execute(
-            "UPDATE sink_publications SET run_hash=?1, run_id=NULL WHERE node_id=?2",
-            ["operator-handoff", node],
-        )
-        .await
-        .map_err(failed("invalidating old publications"))?;
+        db::sink_publications::invalidate_for_handoff(&conn, node)
+            .await
+            .map_err(failed("invalidating old publications"))?;
         // A fresh proof can skip the publication check on a cached result.
         db::pins::forget_proofs(&conn).await?;
         Ok(true)
