@@ -35,7 +35,7 @@ fn build_dag_with(specs: &[(&str, &[&str])], sensors: &[&str], manual: &[&str]) 
                 },
                 function_name: name.to_string(),
                 explicit_name: None,
-                freshness: if sensor || manual.contains(name) {
+                freshness: if manual.contains(name) {
                     Freshness::Manual
                 } else {
                     Freshness::Always

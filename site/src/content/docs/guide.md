@@ -419,9 +419,9 @@ barca serve job.py --timezone utc     # scheduler, HTTP API and web UI on 127.0.
 A scheduled task runs on every tick. A scheduled asset is brought up to date on every tick,
 so it runs only if it is not cached: outside data still has to come in through a sensor
 (section 4). The same tick also brings up to date every `Always` node below the scheduled
-one (`Always` is the default for assets and tasks; sensors default to `Manual` and are polled by
-every run that needs them), so a schedule on a sensor keeps what reads it current. A `Manual`
-node is refreshed by hand only: ticks skip it, and what reads it uses its last result.
+one. All three node kinds default to `Always`, so a schedule on a sensor keeps what reads
+it current. Ticks skip `Manual` assets and tasks, and readers use their last result.
+Even an explicitly `Manual` sensor is polled when needed.
 
 [Scheduling](/scheduling/) covers what a tick does, `Always` and `Manual`, and failed ticks, and
 [Deploying](/deploying/) covers running the server.

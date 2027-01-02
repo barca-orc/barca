@@ -10,9 +10,9 @@ Every `@asset`, `@sensor` and `@task` takes a `freshness=` argument: `Always`, `
 
 - `Schedule("<cron>")` makes `barca serve` start a run on each cron tick. It has no effect on
   `barca get` or `barca run`.
-- `Always` (the default for assets and tasks) nodes below a scheduled node are brought up to
+- `Always` (the default) nodes below a scheduled node are brought up to
   date in that node's ticks.
-- `Manual` (the default for sensors) assets and tasks are refreshed by hand only. A tick never
+- `Manual` assets and tasks are refreshed by hand only. A tick never
   runs one, and a command that reads one reads its last result.
 
 This is RFC-0008. Before it, `Always` and `Manual` were recorded and shown and changed nothing;
@@ -142,8 +142,8 @@ another run, such as `barca get report pipeline.py` after a fix. See
 
 | Freshness | `barca get` / `barca run` | `barca serve` tick |
 |---|---|---|
-| `Always` (default for assets and tasks) | computed when the target needs it and it has no cached result | below a scheduled node: an asset is computed if it has no cached result; a task runs if its inputs changed since its last successful run. Outside schedule coverage the server checks assets every minute and leaves tasks alone. |
-| `Manual` (default for sensors) | an asset or task upstream is read as it is, even when stale; recomputed only when named | never run by a tick; nodes below read its last result |
+| `Always` (default) | computed when the target needs it and it has no cached result | below a scheduled node: an asset is computed if it has no cached result; a task runs if its inputs changed since its last successful run. Outside schedule coverage the server checks assets every minute and leaves tasks alone. |
+| `Manual` | an asset or task upstream is read as it is, even when stale; recomputed only when named | never run by a tick; nodes below read its last result |
 | `Schedule("<cron>")` | no effect | sensor: polled. Asset: checked, computed if no cached result. Task: runs. |
 
 ## Upgrading

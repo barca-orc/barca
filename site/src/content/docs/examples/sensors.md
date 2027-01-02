@@ -314,12 +314,11 @@ ticks coincide may both compute a shared upstream.
 - A sensor cannot have inputs. `@sensor(inputs={...})` is a usage error (exit 2):
   `DAG error: sensor 'pipeline.py:s' cannot have inputs`.
 - Assets and tasks may read sensors. No node may read a task result.
-- A sensor's default freshness is `Manual`. `@sensor(freshness=Always)` is accepted without an
-  error. A sensor is never pinned: it is polled whenever a run needs it, whatever its freshness.
-  `Schedule(...)` makes `barca serve` poll it on a cron.
-- A sensor is never served from cache. Keep it cheap: it runs on every command that includes it.
-- Only assets that read the sensor directly have its value in their run hash. Assets further
-  downstream change because their upstream's run hash changed.
+- Sensors default to `Always`. A run polls a sensor on demand, even with explicit `Manual`.
+  `Schedule(...)` makes `barca serve` poll it on a cron. A server request can reuse the latest
+  scheduled observation of an unpartitioned sensor when it is still current.
+- An asset that reads a sensor includes the observation in its run hash. By default, assets
+  further downstream reuse their results when their direct inputs have identical bytes.
 - A partitioned asset that reads a sensor re-runs every key when the value changes
   ([The Cache](/reference/cache/)).
 - One value is kept per sensor: each run overwrites the previous one. `barca history` lists the

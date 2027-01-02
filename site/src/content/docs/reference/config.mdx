@@ -270,11 +270,15 @@ over the limit warns, and `barca gc --json` and `/health` report protected bytes
 
 It never deletes what the command produced, read or returned; results a run in flight holds;
 anything but leftovers and superseded results while another run is in progress on this
-`.barca/`; the current result of a `freshness=Manual` node the store does not hold; an unnamed
+`.barca/`; the current result of a sensor or `freshness=Manual` node the store does not hold; an unnamed
 artifact file while a run is in progress or in the minute after it was written; the metadata
 databases, their backups and the copies reset and restore moved aside; or anything outside
 `.barca/`. The remote store is never touched: bound it with your
 bucket's lifecycle rules.
+
+Automatic cleanup also preserves the latest result per `partitions_from` key
+without a confirmed store copy. A missing key may never return. Explicit
+`barca gc` can reclaim these results.
 
 When something was evicted, stderr says so in one line, and `--json` results gain
 `cache: {size_bytes, limit_bytes, evicted_files, evicted_bytes}`. An evicted result that a

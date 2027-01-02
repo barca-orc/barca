@@ -42,7 +42,7 @@ pub(super) fn cache_check_inputs(
             .dag
             .graph
             .node_weights()
-            .filter(|n| n.decl.freshness == barca_model::model::Freshness::Manual)
+            .filter(|n| n.decl.freshness.retain_current_result(n.kind()))
             .map(|n| n.id.clone())
             .collect(),
         wrote_nothing: session.state.steps_executed == 0 && session.store.is_none(),

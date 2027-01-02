@@ -90,7 +90,7 @@ it was paused are not caught up after `barca resume`. That is separate from paus
 
 ## `Always` and `Manual`
 
-`Always` (the default for assets and tasks) and `Manual` (the default for sensors) say how a
+`Always` (the default) and `Manual` say how a
 node follows the schedules above it.
 
 | Freshness | Meaning |

@@ -18,8 +18,8 @@ Freshness says when each node is updated. Under `barca serve` (RFC-0008):
 | Freshness | Meaning |
 |---|---|
 | `Schedule("<cron>")` | Fires on a cron schedule while `barca serve` is running. |
-| `Always` (default for assets/tasks) | Brought up to date at each tick of a scheduled node above it, and at each tick that polls an unscheduled sensor above it, in that tick's run. |
-| `Manual` (default for sensors) | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: a run that needs its value polls it, whatever its freshness (on a server, a request reads what the scheduler polled: see "A request reads what the scheduler polled"). |
+| `Always` (default) | Brought up to date at each tick of a scheduled node above it, and at each tick that polls an unscheduled sensor above it, in that tick's run. |
+| `Manual` | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: a run that needs its value polls it, whatever its freshness (on a server, a request reads what the scheduler polled: see "A request reads what the scheduler polled"). |
 
 ```python
 from pathlib import Path
@@ -130,9 +130,9 @@ poll is the only step that runs: `fast` and `side` are cache hits.
   node that is not fresh also says why (`cause`) and what explains it (`root`): a chain no
   schedule reaches reads `no_refresh_path` with the root `no_schedule` at its topmost node,
   which is where a `Schedule` would have to go.
-- **`Manual` on a sensor** (the default) means no tick is started for it: it is polled only
+- **`Always` on a sensor** (the default) means no tick is started for it: it is polled only
   when a run needs its value, and each tick that polls it brings the `Always` nodes below it up
-  to date. `Always` on a sensor behaves the same way.
+  to date. Explicit `Manual` on a sensor behaves the same way.
 - **A sensor with a `Schedule` of its own is the exception.** Its ticks bring the `Always`
   nodes below it up to date, and a tick of another node that reads it polls it without
   targeting them. So when the sensor's schedule is slower than a tick that reads it, a node
@@ -446,10 +446,10 @@ A named zone's rules come from the copy of the database inside the binary (relea
 every machine; `local` asks the machine. A zone whose rules change after that release follows
 them when barca ships the newer database.
 
-`barca list` talks to no server and does not know its `--timezone`. Its next fire times (the
-`NEXT FIRE (LOCAL TIME)` column, `next_fire` in JSON) are the next match of the cron expression
-in the local time of the machine `list` runs on. For a server started with another zone, ask the
-server: `GET /schedule` returns `next_fire` as RFC 3339 UTC, computed in the server's zone.
+The `NEXT FIRE (LOCAL TIME)` column of `barca list` (`next_fire` in JSON) uses the server
+machine’s local time when listing deployed nodes and this machine’s local time with
+`--local`. To account for the server’s `--timezone`, use `GET /schedule`. It returns
+`next_fire` as RFC 3339 UTC, computed in the server’s zone.
 
 ```bash
 curl -s http://127.0.0.1:8274/schedule         # [{"id": ..., "next_fire": "2026-10-09T05:00:00Z", "failures": 0, "failing": false, ...}]

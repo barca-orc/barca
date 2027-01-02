@@ -50,11 +50,16 @@ pub enum Freshness {
 }
 
 impl Freshness {
+    /// A sensor may report no change without returning its prior observation.
+    /// Like a Manual result, that observation cannot be reconstructed on demand.
+    pub fn retain_current_result(&self, kind: NodeKind) -> bool {
+        kind == NodeKind::Sensor || *self == Self::Manual
+    }
+
     /// Default freshness for a given node kind.
     pub fn default_for(kind: NodeKind) -> Self {
         match kind {
-            NodeKind::Asset | NodeKind::Task => Freshness::Always,
-            NodeKind::Sensor => Freshness::Manual,
+            NodeKind::Asset | NodeKind::Task | NodeKind::Sensor => Freshness::Always,
         }
     }
 }

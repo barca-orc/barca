@@ -88,7 +88,7 @@ to read costs nothing. Deleting all of `.barca/` removes the cache and the histo
 ## Freshness declarations
 
 **Rule.** Every asset, sensor and task declares how it is kept up to date with `freshness=`:
-`Always` (the default for assets and tasks), `Manual` (the default for sensors) or
+`Always` (the default), `Manual` or
 `Schedule("<cron>")`.
 
 **Status.** All three act under `barca serve` (RFC-0008).

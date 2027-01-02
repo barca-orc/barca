@@ -88,6 +88,8 @@ against its inputs as they are then
 
 ### Freshness policy
 
+Assets, sensors and tasks default to `Always` when freshness is omitted.
+
 | Context | Meaning |
 | --- | --- |
 | Explicit `get` / `run` | Resolve the requested dependency cone; reuse matching asset results; run requested tasks and required sensors |

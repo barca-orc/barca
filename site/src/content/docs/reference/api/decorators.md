@@ -328,8 +328,8 @@ shows it (the `freshness` key in its JSON). Freshness is not part of the definit
 
 - `Schedule("<cron>")`: `barca serve` starts a run on each cron tick (see [Schedule](#schedule)).
 - `Always`: brought up to date at each tick of a scheduled node above it, and at each tick
-  that polls an unscheduled sensor above it, in that tick's run. A node that is neither below
-  a scheduled node nor below an unscheduled sensor some tick polls is never run by a tick.
+  that polls an unscheduled sensor above it. With scheduling enabled, the server checks
+  uncovered `Always` assets and their eligible sinks every minute. This check leaves tasks alone.
 - `Manual`: refreshed by hand only. A tick never runs it, and `barca get` or `barca run` of
   something below it reads its latest successful result, even when stale, with a note on
   stderr. Only `--refresh <name>` or `--refresh-all` recomputes it, also when it is the
@@ -503,7 +503,7 @@ versions, server mode, sinks, and when to disable cutoff.
     name: str | None = None,
     partitions: dict[str, PartitionSpecLike] | None = None,
     serializer: SerializerKind | None = None,
-    freshness: Freshness = Manual,
+    freshness: Freshness = Always,
     timeout_seconds: int = 300,
     retries: int = 1,
     retry_backoff: float = 0.0,
@@ -560,13 +560,13 @@ last recorded value and say so in `detail`; before the sensor has ever run, its 
 **Running one.** `barca get inbox_files pipeline.py` runs one sensor and prints its value.
 `barca get pipeline.py` with no target runs every sensor, including one nothing depends on.
 
-**Freshness.** The default is `Manual`. A sensor is never pinned: it is polled whenever a run
-needs it, whatever its freshness. `Schedule("<cron>")` makes `barca serve` poll it on that cron;
+**Freshness.** The default is `Always`. Sensors poll on demand even with explicit
+`Manual`. `Schedule("<cron>")` makes `barca serve` poll it on that cron;
 the same tick brings up to date the `Always` assets and tasks below it, so when its value
 changes they are recomputed or fired in that run. `Manual` on a sensor means that no tick is
 started for it: every tick that polls it, because one of its targets reads it, brings the
-`Always` assets and tasks below it up to date instead. `@sensor(freshness=Always)` is accepted
-without an error.
+`Always` assets and tasks below it up to date instead. A server request can reuse a current
+scheduled observation of an unpartitioned sensor.
 
 See [Sensors and External Observations](/examples/sensors/) for
 a walk-through, and [Assets, Sensors and Inputs: Sensors](/reference/assets/#sensors).

@@ -471,7 +471,7 @@ fn refresh_of_the_manual_node_recomputes_it_and_its_cone() {
 
 #[test]
 fn sensors_are_never_pinned() {
-    // Sensors default to Manual; a run that needs one polls it.
+    // Even an explicitly Manual sensor is polled when needed.
     let d = dag(&[
         node("poll", 's', "manual", &[]),
         node("use", 'a', "always", &["poll"]),

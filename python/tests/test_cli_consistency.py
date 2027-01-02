@@ -102,6 +102,15 @@ def test_list_freshness_is_a_lowercase_string_like_kind(project):
     assert {k for n in trimmed["nodes"] for k in n} <= {"id", "schedule"}
 
 
+def test_sensor_default_matches_python_and_cli(project):
+    import inspect
+
+    assert inspect.signature(barca.sensor).parameters["freshness"].default is barca.Always
+    (project / "pipeline.py").write_text(PIPELINE.replace("@sensor(freshness=Manual)", "@sensor"))
+    nodes = ok(barca_cli(project, "list", "pipeline.py", "--json"))["nodes"]
+    assert next(n for n in nodes if n["kind"] == "sensor")["freshness"] == "always"
+
+
 def test_stats_names_the_node_id(project):
     ok(barca_cli(project, "get", "total", "pipeline.py", "--json"))
     stats = ok(barca_cli(project, "stats", "total", "pipeline.py", "--json"))

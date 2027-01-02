@@ -1,5 +1,5 @@
 //! The cache size limit (`barca-store`'s `gc`) as the hosts call it. Eviction keeps the
-//! current result of a `freshness=Manual` node, and `barca-store` does not read Python: the two
+//! current result of a sensor or `freshness=Manual` node, and `barca-store` does not read Python: the two
 //! entry points the hosts call that evict are here, handing gc the frontend's reader. The rest
 //! is `barca_store::gc` as it is.
 

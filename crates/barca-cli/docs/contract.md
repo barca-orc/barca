@@ -2935,11 +2935,12 @@ Truncated (`--limit 1`):
 <!-- END GENERATED schema list_truncated -->
 
 `nodes[].kind` is `asset`, `task` or `sensor`; `nodes[].freshness` is `always`, `manual` or
-`schedule`, lowercase like `kind`. A scheduled node also has `schedule` (the cron expression) and
-`next_fire` (string, `YYYY-MM-DD HH:MM:SS`): the next match of the cron expression in the local
-time of the machine `list` runs on. `list` talks to no server, so the value does not follow a
-server's `--timezone`; `GET /schedule` on the running server does (`barca docs scheduling`).
-`list` reads no state, so it takes no `--env`.
+`schedule`, lowercase like `kind`. All three kinds default to `always`. A scheduled node
+also has `schedule` (the cron expression) and `next_fire` (string, `YYYY-MM-DD HH:MM:SS`).
+The next match uses the local time of the machine serving the list. A configured server
+returns its deployed nodes by default. Use `--local` for this machine’s files.
+For times in the server’s configured `--timezone`, use `GET /schedule`
+(`barca docs scheduling`). `list` takes no `--env`.
 
 ### sql (experimental)
 

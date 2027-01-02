@@ -65,7 +65,7 @@ Normative owners: [execution](../../specs/behavior/execution.md), [task results]
 
 ## Freshness and scheduling
 
-`Always` is the default for assets/tasks; sensors default to `Manual` but are polled whenever
+Assets, tasks and sensors default to `Always`. Sensors are polled whenever
 required by a run. A scheduled tick reconciles its node and reachable `Always` descendants,
 stopping at a separate schedule. The schedule is an automatic trigger under `serve`; an
 explicit request does not need to wait for the next cron tick to compute ordinary stale work.

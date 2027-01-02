@@ -1036,8 +1036,8 @@ turns the warning off.
 ## Sensors
 
 `@sensor` observes external state and has no inputs. It is polled whenever a run needs
-it, including with its default `Manual` freshness. Use `Schedule(...)` for its own ticks
-under `barca serve`. `Always` is also accepted; sensors are polled either way. Under `barca
+it, including with its default `Always` freshness. Use `Schedule(...)` for its own ticks
+under `barca serve`. Explicit `Manual` also polls on demand. Under `barca
 serve` with the scheduler running, a request reads a sensor the scheduler polled since its last
 tick was due instead of polling it again (`barca docs scheduling`, "A request reads what the
 scheduler polled").

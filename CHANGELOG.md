@@ -8,6 +8,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Sensors now default to `Always` in Python and graph documents. This changes
+  the freshness reported by `barca list` for sensors without an explicit policy.
+  On-demand polling and explicit schedules are unchanged. Cache cleanup keeps
+  the last sensor observation when the store has no copy so an unchanged
+  poll can return it.
+
 ### Breaking
 
 - Move stacked `@sink("out.json")` below the function as

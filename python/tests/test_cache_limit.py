@@ -623,3 +623,23 @@ def other():
     assert retained in {
         row["path"] for row in gc(tmp_path, "--max-size", "1", "--dry-run")["evicted"]
     }
+
+
+def test_automatic_cleanup_keeps_last_sensor_observation(tmp_path):
+    (tmp_path / "pipeline.py").write_text("""
+from pathlib import Path
+from barca import asset, sensor
+
+@sensor()
+def observation():
+    return False if Path("unchanged").exists() else (True, "first")
+
+@asset()
+def other():
+    return 42
+""")
+    barca(tmp_path, "get", "observation", "--json", BARCA_CACHE_MAX_SIZE="off")
+    (tmp_path / "unchanged").touch()
+    barca(tmp_path, "get", "other", "--json", BARCA_CACHE_MAX_SIZE="1")
+    result = barca(tmp_path, "get", "observation", "-o", "value")
+    assert json.loads(result.stdout) == "first"

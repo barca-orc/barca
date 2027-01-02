@@ -250,7 +250,7 @@ def sensor(
     name: str | None = None,
     partitions: dict[str, Any] | None = None,
     serializer: Serializer | None = None,
-    freshness: Freshness = Manual,
+    freshness: Freshness = Always,
     timeout_seconds: int = 300,
     retries: int = 1,
     retry_backoff: float = 0.0,
@@ -266,7 +266,7 @@ def sensor[F: Callable[..., Any]](
     name: str | None = None,
     partitions: dict[str, Any] | None = None,
     serializer: Serializer | None = None,
-    freshness: Freshness = Manual,
+    freshness: Freshness = Always,
     timeout_seconds: int = 300,
     retries: int = 1,
     retry_backoff: float = 0.0,
@@ -281,8 +281,8 @@ def sensor[F: Callable[..., Any]](
     data. `False` retains the previous observation. `True` advances freshness even
     without data. Return another value (e.g. an mtime or ETag) to compare versions.
 
-    Sensors default to `Manual` and are polled whenever needed. `Schedule(...)`
-    gives a sensor its own polling cadence; `Always` is also accepted. See
+    Sensors default to `Always` and are polled whenever needed. `Schedule(...)`
+    gives a sensor its own polling cadence. `Manual` also polls on demand. See
     `asset` for `env`, `weight`, `retries` and `retry_backoff` semantics.
 
     `partitions` runs the sensor once per key, with the key passed as the parameter

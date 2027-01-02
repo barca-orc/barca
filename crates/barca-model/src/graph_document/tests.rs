@@ -11,6 +11,26 @@ fn parse(value: &Value) -> Result<Dag, GraphDocumentError> {
 }
 
 #[test]
+fn sensors_default_to_always_unless_freshness_is_explicit() {
+    let mut doc = fixture();
+    let sensor = doc["nodes"][0].as_object_mut().unwrap();
+    sensor.remove("freshness");
+    sensor.remove("schedule");
+    let freshness = |doc: &Value| {
+        parse(doc)
+            .unwrap()
+            .get_node("manifest")
+            .unwrap()
+            .decl
+            .freshness
+            .clone()
+    };
+    assert_eq!(freshness(&doc), Freshness::Always);
+    doc["nodes"][0]["freshness"] = json!({"type":"Manual"});
+    assert_eq!(freshness(&doc), Freshness::Manual);
+}
+
+#[test]
 fn terminal_sinks_have_independent_publication_identity() {
     let mut doc = fixture();
     let before = parse(&doc).unwrap();

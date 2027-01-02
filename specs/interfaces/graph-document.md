@@ -41,7 +41,7 @@ The DAG orders nodes by ID independently of submission order.
 | `description`, `tags` | Optional string and string-to-string object. |
 | `inputs`, `partitions` | Objects keyed by input and dimension name, both empty by default. Names use the same characters as node IDs. |
 | `output_format` | Optional explicit serializer. The names are `json`, `parquet`, `csv`, `pickle`, `text` and `yaml`. Omission delegates serialization to the runtime. |
-| `freshness` | `{"type":"Always"}`, `{"type":"Manual"}` or `{"type":"Schedule","value":"* * * * *"}`. Sensors default to Manual. Assets and tasks default to Always. |
+| `freshness` | `{"type":"Always"}`, `{"type":"Manual"}` or `{"type":"Schedule","value":"* * * * *"}`. All three node kinds default to `Always`. |
 | `schedule` | Optional for Schedule freshness. Fields are `max_failures` (positive 32-bit integer), `timeout_seconds` (unsigned 64-bit integer, zero means unlimited) and `batch` (the per-run batch override string). Omitted values use scheduler defaults. |
 | `batch` | `{"type":"size","size":64}`, `{"type":"all"}` or `{"type":"groups","groups":[["delivery=A","delivery=B"]],"strict":false}`. Sizes are positive. Groups contain distinct key labels. Omission gives one key per call. |
 | `sinks` | Array of objects with `path` and optional `server_only` (default false), `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
@@ -130,8 +130,15 @@ Use one trusted query per asset. Each Parquet input becomes a temporary view.
 Partitioned steps read their key with `getvariable('barca_area')` for a dimension
 named `area`. Use `mode: "collect"` to read all selected input partitions together.
 `sort_by` orders the output. File sinks support Parquet, including a separate
-file per key. Batches and dataset sinks are unsupported. Remote artifact storage
-and redirected publication can require Python helpers.
+file per key. Each batch uses one DuckDB process and executes the query once
+per selected key, with a separate cached output for each. The query can read
+the number of selected keys in its batch with `getvariable('barca_batch_size')`.
+
+A destination ending in `/` writes a Hive-partitioned Parquet dataset. Asset
+dimensions precede `partition_by` columns. Full runs over static domains prune
+obsolete key directories. Subset runs and disappearing upstream keys preserve
+other directories. Remote artifact storage and redirected publication can
+require Python helpers.
 
 Local SQL runs with your account’s access to files and services. For submission,
 list a trusted query file such as `approved.sql` in `[server] operations` and use

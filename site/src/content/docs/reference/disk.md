@@ -109,6 +109,8 @@ protection without stopping the server or taking its metadata lock from a second
 - with a run in progress in **another process** on this `.barca/` (the `running` rows of
   `barca history`, any environment), only tiers 1 and 2, and no staging directory (that process
   may be in another container, where a pid that looks dead here is alive);
+- the last observation of each sensor when the store has no copy. A sensor
+  reporting `False` reuses that value without providing it again.
 - the current result of a `freshness=Manual` node that the store does not hold: nothing but a
   person recomputes a `Manual` node. Barca finds `Manual` nodes by reading the project's source
   files (no import); if one of them does not parse, no current result without a store copy is

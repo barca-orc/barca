@@ -53,8 +53,14 @@ def check_inbox():
     let nodes = extract_nodes(src, "test.py").unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].kind, NodeKind::Sensor);
-    // Sensors default to Manual freshness
-    assert_eq!(nodes[0].freshness, Freshness::Manual);
+    assert_eq!(nodes[0].freshness, Freshness::Always);
+    let explicit = src
+        .replace("@sensor()", "@sensor(freshness=Manual)")
+        .replace("import sensor", "import sensor, Manual");
+    assert_eq!(
+        extract_nodes(&explicit, "test.py").unwrap()[0].freshness,
+        Freshness::Manual
+    );
 }
 
 #[test]
