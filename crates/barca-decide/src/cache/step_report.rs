@@ -67,6 +67,9 @@ pub fn merge_partition_reports(reports: Vec<StepReport>) -> Vec<StepReport> {
     // Recompute the verdict of merged lines from their totals.
     for r in &mut out {
         let Some(p) = &r.partitions else { continue };
+        if r.action.as_deref() == Some("unknown") {
+            continue;
+        }
         let verdict = |dry: bool| match (p.cached, p.will_run) {
             (_, 0) => StepStatus::Cached.as_str(),
             (0, _) => {

@@ -282,9 +282,9 @@ def test_through_a_server(tmp_path, serve):
     ended = server.finished(accepted["run_id"])
     assert ended["run"]["status"] == "success", ended["run"]
     assert {s["node_id"] for s in ended["steps"]} == {"a.py:own", "b.py:up"}
-    # The CLI beside the server goes through it.
-    assert json.loads(run(root, "get", "a.py:own", "-o", "value").stdout) == 42
-    assert json.loads(run(root, "get", "c.py:own", "-o", "value").stdout) == 1
+    # Select the deployed files explicitly, including the healthy subset.
+    assert json.loads(run(root, "get", "--server=project", "a.py:own", "-o", "value").stdout) == 42
+    assert json.loads(run(root, "get", "--server=project", "c.py:own", "-o", "value").stdout) == 1
 
 
 # ─── What a star import may or may not bind ──────────────────────────────────

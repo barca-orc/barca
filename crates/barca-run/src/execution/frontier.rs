@@ -333,9 +333,15 @@ mod tests {
     use super::*;
     use barca_compile::planner::{ResourceConfig, decompose, plan};
 
-    fn dag(source: &str) -> Dag {
-        barca_python::link::build(&barca_python::parse::extract_nodes(source, "p.py").unwrap())
-            .unwrap()
+    fn dag(source: &str, same_phase: &[&str]) -> Dag {
+        // Model a legacy same-phase plan directly for the scheduler tests.
+        let mut nodes = barca_python::parse::extract_nodes(source, "p.py").unwrap();
+        for node in &mut nodes {
+            if same_phase.contains(&node.function_name.as_str()) {
+                node.cutoff = false;
+            }
+        }
+        barca_python::link::build(&nodes).unwrap()
     }
 
     fn planned(dag: &Dag) -> Vec<Phase> {
@@ -386,7 +392,7 @@ def last(t, s):
 
     #[test]
     fn a_fan_in_starts_when_what_it_collects_is_done_not_its_phase() {
-        let dag = dag(FAN_IN);
+        let dag = dag(FAN_IN, &[]);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
             barca_compile::planner::reads_in_step(&dag, up, down).into()
@@ -421,7 +427,7 @@ def last(t, s):
 
     #[test]
     fn a_stopping_run_starts_nothing_past_its_phase() {
-        let dag = dag(FAN_IN);
+        let dag = dag(FAN_IN, &[]);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
             barca_compile::planner::reads_in_step(&dag, up, down).into()
@@ -436,7 +442,7 @@ def last(t, s):
 
     #[test]
     fn a_whole_phase_is_borrowed_from_the_plan() {
-        let dag = dag(FAN_IN);
+        let dag = dag(FAN_IN, &[]);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
             barca_compile::planner::reads_in_step(&dag, up, down).into()
@@ -451,11 +457,11 @@ def last(t, s):
     const LATE: &str = "\
 from barca import asset, partitions, collect
 
-@asset(cutoff=False, partitions={'j': partitions(['p'])})
+@asset(partitions={'j': partitions(['p'])})
 def slow_keys(j):
     return j
 
-@asset(cutoff=False, partitions={'k': partitions(['a', 'b'])})
+@asset(partitions={'k': partitions(['a', 'b'])})
 def first(k):
     return k
 
@@ -466,7 +472,7 @@ def second(k, x, xs):
 
     #[test]
     fn a_reader_in_step_starts_beside_an_upstream_that_is_loaded() {
-        let dag = dag(LATE);
+        let dag = dag(LATE, &["slow_keys", "first"]);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
             barca_compile::planner::reads_in_step(&dag, up, down).into()
@@ -498,7 +504,7 @@ def second(k, x, xs):
 
     #[test]
     fn a_reader_without_covered_keys_waits_until_the_producer_finishes() {
-        let dag = dag(LATE);
+        let dag = dag(LATE, &["slow_keys", "first"]);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
             barca_compile::planner::reads_in_step(&dag, up, down).into()
@@ -517,7 +523,7 @@ def second(k, x, xs):
 
     #[test]
     fn another_window_reconsiders_a_readers_domain_coverage() {
-        let dag = dag(LATE);
+        let dag = dag(LATE, &["slow_keys", "first"]);
         let phases = planned(&dag);
         let mut frontier = Frontier::new(&dag, &phases, |up, down| {
             barca_compile::planner::reads_in_step(&dag, up, down).into()
@@ -536,7 +542,7 @@ def second(k, x, xs):
 
     #[test]
     fn a_reader_that_must_be_loaded_whole_waits_for_an_upstream_loaded_in_windows() {
-        let dag = dag(LATE);
+        let dag = dag(LATE, &["slow_keys", "first"]);
         let phases = planned(&dag);
         for (edge, windows_start_it) in [(InStep::Yes, true), (InStep::Whole, false)] {
             let mut frontier = Frontier::new(&dag, &phases, |up, down| {

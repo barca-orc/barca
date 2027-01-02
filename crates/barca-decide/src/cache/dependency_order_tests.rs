@@ -5,17 +5,17 @@ const CHAINED: &str = r#"
 from barca import asset, collect, partitions_from
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def keys() -> list:
     return ["a", "b", "c"]
 
 
-@asset(cutoff=False, partitions={"region": partitions_from(keys)})
+@asset(cutoff=True, partitions={"region": partitions_from(keys)})
 def sales(region: str) -> dict:
     return {"region": region}
 
 
-@asset(cutoff=False, partitions={"region": partitions_from(sales)})
+@asset(cutoff=True, partitions={"region": partitions_from(sales)})
 def margin(region: str, sales: dict) -> dict:
     return sales
 
@@ -93,7 +93,13 @@ fn run_hashes<'p>(
 /// dependency order it never does, and the run hashes are the same at every pool size.
 #[test]
 fn every_key_of_an_upstream_is_decided_before_any_key_of_its_consumer() {
-    let nodes = barca_python::parse::extract_nodes(CHAINED, "t.py").unwrap();
+    let mut nodes = barca_python::parse::extract_nodes(CHAINED, "t.py").unwrap();
+    // Exercise legacy run-hash IR directly, without exposing it in the frontend.
+    for node in &mut nodes {
+        if ["keys", "sales", "margin"].contains(&node.function_name.as_str()) {
+            node.cutoff = false;
+        }
+    }
     let dag = barca_python::link::build(&nodes).unwrap();
     let keys = ["a", "b", "c", "d", "e"];
 

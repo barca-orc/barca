@@ -843,14 +843,14 @@ def test_dataset_sinks_on_object_stores(tmp_path, store):
     assert objects(fs, f"{uri}/theirs") == ["data.csv"]
 
 
-@pytest.mark.parametrize("cutoff", [False, True])
+@pytest.mark.parametrize("cutoff", ["", "cutoff=True"])
 def test_recomputed_equal_bytes_leave_file_and_dataset_in_place(tmp_path, cutoff):
     source = tmp_path / "pipeline.py"
     for expr in ("1", "2 - 1", "2"):
         source.write_text(f"""
 from barca import asset, sink
 
-@asset(cutoff={cutoff})
+@asset({cutoff})
 def report() -> dict:
     return {{"n": {expr}}}
 sink("out.json", asset=report)

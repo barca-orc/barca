@@ -164,12 +164,11 @@ impl Route {
     /// when there is none: not named, not running in this project, not configured, or `--local`.
     pub(crate) fn needs_a_server(&self) -> CliError {
         let text = match self.name {
-            "cancel" => "cancel needs a server; run it in the project a `barca serve` is running \
-                         in, pass --server URL or configure a server"
+            "cancel" => "cancel needs a server; use --server=project, pass --server URL or configure a server"
                 .to_string(),
             "queue" => "error: barca queue reads a barca server's run queue, and no server is \
                         given\n\
-                        Run it in the project a `barca serve` is running in (without --local), \
+                        Use --server=project in the server’s project, \
                         pass --server URL, set BARCA_SERVER, or add `[server] url = \"...\"` to \
                         barca.toml (barca docs server-mode). This machine's own runs have no \
                         queue."
@@ -177,7 +176,7 @@ impl Route {
             command => format!(
                 "error: barca {command} pauses a barca server's scheduled runs, and no server is \
                  given\n\
-                 Run it in the project a `barca serve` is running in (without --local), pass \
+                 Use --server=project in the server’s project, pass \
                  --server URL, set BARCA_SERVER, or add `[server] url = \"...\"` to barca.toml \
                  (barca docs incidents). This machine runs nothing on a schedule."
             ),

@@ -251,8 +251,9 @@ impl PartitionKey {
     /// `"test.py:foo[region=us,tier=1]"` → `("test.py:foo", PartitionKey({region: "us", tier: "1"}))`
     /// `"test.py:foo"` → `("test.py:foo", PartitionKey({}))`
     pub fn parse_from_id(id: &str) -> (&str, PartitionKey) {
-        if let Some(bracket) = id.find('[') {
-            let base = &id[..bracket];
+        let base = crate::names::base_id(id);
+        if base.len() < id.len() {
+            let bracket = base.len();
             let inner = id[bracket + 1..].trim_end_matches(']');
             // Parse key=value pairs. Keys (dimension names) never contain `=` or `,`,
             // but values might. We detect pair boundaries by finding `,<ident>=` patterns:

@@ -390,44 +390,37 @@ def done(name):
     with open("order", "a") as f:
         f.write(name + "\\n")
 
-@asset(cutoff=False, weight=WEIGHT_S)
-def s1() -> int:
+@task(weight=WEIGHT_S)
+def s1() -> None:
     hold("s1")
-    return 1
 
-@asset(cutoff=False, inputs={"s1": s1})
-def s2(s1: int) -> int:
+@task(inputs={"_s1": s1})
+def s2(_s1: None) -> None:
     done("s2")
-    return s1 + 1
 
-@asset(cutoff=False, inputs={"s2": s2})
-def s3(s2: int) -> int:
+@task(inputs={"_s2": s2})
+def s3(_s2: None) -> None:
     done("s3")
-    return s2 + 1
 
-@asset(inputs={"s3": s3})
-def s4(s3: int) -> int:
+@task(inputs={"_s3": s3})
+def s4(_s3: None) -> None:
     done("s4")
-    return s3 + 1
 
-@task(inputs={"s4": s4}, freshness=Schedule("* * * * * *"))
-def tick(s4: int) -> None:
-    assert s4 == 4
+@task(inputs={"_s4": s4}, freshness=Schedule("* * * * * *"))
+def tick(_s4: None) -> None:
+    assert _s4 is None
 
-@asset(cutoff=False, weight=WEIGHT_R)
-def r1() -> int:
+@task(weight=WEIGHT_R)
+def r1() -> None:
     done("r1")
-    return 1
 
-@asset(cutoff=False, weight=WEIGHT_R, inputs={"r1": r1})
-def r2(r1: int) -> int:
+@task(weight=WEIGHT_R, inputs={"_r1": r1})
+def r2(_r1: None) -> None:
     done("r2")
-    return r1 + 1
 
-@asset(cutoff=False, weight=WEIGHT_R, inputs={"r2": r2})
-def r3(r2: int) -> int:
+@task(weight=WEIGHT_R, inputs={"_r2": r2})
+def r3(_r2: None) -> None:
     done("r3")
-    return r2 + 1
 """
 
 
@@ -440,7 +433,7 @@ def overlap(
     write(project, body, toml)
     with serving(project, "--capacity", str(capacity), "--max-runs", "4") as server:
         wait_until(lambda: started(project, "s1") == 1, "the scheduled run's first step")
-        status, body = server.request("POST", "/runs", {"command": "get", "targets": ["r3"]})
+        status, body = server.request("POST", "/runs", {"command": "run", "targets": ["r3"]})
         assert status == 202, body
         requested = body["run_id"]
         wait_until(

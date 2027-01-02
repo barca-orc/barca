@@ -6,6 +6,15 @@ pub(crate) fn dag_of(src: &str) -> Dag {
     barca_python::link::build(&barca_python::parse::extract_nodes(src, "p.py").unwrap()).unwrap()
 }
 
+// Isolate incremental proof handling from phase planning in these synthetic DAGs.
+fn single_phase_dag(src: &str) -> Dag {
+    let mut nodes = barca_python::parse::extract_nodes(src, "p.py").unwrap();
+    for node in &mut nodes {
+        node.cutoff = false;
+    }
+    barca_python::link::build(&nodes).unwrap()
+}
+
 pub(crate) fn phase_of(dag: &Dag) -> Phase {
     let config = ResourceConfig {
         pool_size: 2,
@@ -66,8 +75,8 @@ pub(crate) fn reached(incremental: &mut Incremental, id: &str, proof: Proof) {
 /// that changed while it was held (#988).
 #[test]
 fn a_held_node_is_not_proven_fresh_and_neither_is_what_reads_it() {
-    let dag = dag_of(
-        "from barca import asset\n\n@asset(cutoff=False)\ndef a():\n    return 1\n\n@asset(cutoff=False, inputs={\"a\": a})\ndef b(a):\n    return a\n\n@asset(cutoff=False, inputs={\"b\": b})\ndef c(b):\n    return b\n",
+    let dag = single_phase_dag(
+        "from barca import asset\n\n@asset()\ndef a():\n    return 1\n\n@asset(inputs={\"a\": a})\ndef b(a):\n    return a\n\n@asset(inputs={\"b\": b})\ndef c(b):\n    return b\n",
     );
     let phase = phase_of(&dag);
     let mut inc = incremental_for(&phase);
@@ -89,11 +98,11 @@ fn a_held_node_is_not_proven_fresh_and_neither_is_what_reads_it() {
 /// proof outlived the node) reads as not cached rather than panicking (#800).
 #[test]
 fn a_recorded_node_removed_from_the_dag_is_not_cached() {
-    let before = dag_of(
-        "from barca import asset\n\n@asset(cutoff=False)\ndef a():\n    return 1\n\n@asset(cutoff=False, inputs={\"a\": a})\ndef gone(a):\n    return a\n",
+    let before = single_phase_dag(
+        "from barca import asset\n\n@asset()\ndef a():\n    return 1\n\n@asset(inputs={\"a\": a})\ndef gone(a):\n    return a\n",
     );
     let phase = phase_of(&before);
-    let after = dag_of("from barca import asset\n\n@asset(cutoff=False)\ndef a():\n    return 1\n");
+    let after = single_phase_dag("from barca import asset\n\n@asset()\ndef a():\n    return 1\n");
     assert!(after.get_node("p.py:gone").is_none());
 
     let mut inc = incremental_for(&phase);
@@ -120,13 +129,13 @@ fn a_recorded_node_removed_from_the_dag_is_not_cached() {
 
 #[test]
 fn disjoint_fragments_account_only_their_keys_and_never_become_unpartitioned() {
-    let dag = dag_of(
+    let dag = single_phase_dag(
         r#"
 from barca import asset, partitions
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(partitions={"k": partitions(["a", "b", "c"])})
 def up(k):
     return k
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])}, inputs={"value": up})
+@asset(partitions={"k": partitions(["a", "b", "c"])}, inputs={"value": up})
 def reader(k, value):
     return value + k
 "#,

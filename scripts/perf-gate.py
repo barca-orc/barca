@@ -42,8 +42,8 @@ history   a long-lived database: HISTORY_KEYS partition keys of one asset, each 
           `plan reasons so far`) must be under HISTORY_MAX_MS: it reads each key's newest rows,
           not its history (#1009).
 unpartitioned
-          a DAG of unpartitioned assets that do no work (benchmarks/scale/generate.py `dag`,
-          layers of 50, each asset reading two of the layer before), run from scratch at
+          a DAG of unpartitioned tasks that do no work (benchmarks/scale/generate.py `dag`,
+          layers of 50, each task following two of the layer before), run from scratch at
           UNPARTITIONED_BASE_NODES assets and then at UNPARTITIONED_NODES. Two limits (#1237):
           - counted, the one that decides: what the run loop looked at to follow its nodes
             (BARCA_TRACE_TIMING's `run_loop_work W for N nodes read`) must be under
@@ -632,9 +632,9 @@ def unpartitioned(binary: str) -> tuple[bool, dict]:
                     str(ROOT / "benchmarks/scale/generate.py"),
                     "dag",
                     str(project),
+                    "--single-phase",
                     "--nodes",
                     str(nodes),
-                    "--single-phase",
                 ],
                 check=True,
                 capture_output=True,
@@ -642,7 +642,7 @@ def unpartitioned(binary: str) -> tuple[bool, dict]:
             scale = json.loads((project / "scale.json").read_text())
             start = time.perf_counter()
             done = subprocess.run(
-                [binary, "get", *scale["target"], "--json"],
+                [binary, "run", *scale["target"], "--json"],
                 cwd=project,
                 env=env,
                 capture_output=True,

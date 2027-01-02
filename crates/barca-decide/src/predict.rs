@@ -1219,7 +1219,7 @@ async fn predict_steps(
 
 /// The base id of an input (`pipeline.py:a[k=x]` is `pipeline.py:a`).
 fn up_base(up: &str) -> String {
-    up.split('[').next().unwrap_or(up).to_string()
+    barca_model::names::base_id(up).to_string()
 }
 
 /// A step below a node whose partitions are not known is not known either: reported so, and
@@ -1312,6 +1312,7 @@ impl Above {
         read_as_is: bool,
         forced: bool,
         keys: usize,
+        report: &mut StepReport,
     ) -> bool {
         let (missing_sensor, hash_unknown_dep) = (&self.missing_sensor, &self.hash_unknown_dep);
         if missing_sensor.is_some() || hash_unknown_dep.is_some() {
@@ -1386,9 +1387,15 @@ impl Above {
                          different bytes"
                     )
                 };
-                if !ctx.steps.iter().any(|r| r.id == base) {
-                    ctx.steps
-                        .push(unknown_report(ctx.dag, base, "cutoff_pending", detail));
+                // Status can still identify keys blocked by a failed aligned input.
+                // Keep provisional counts internal until it checks that evidence.
+                let counts = ctx.held.is_some() && report.partitions.is_some();
+                if counts || !ctx.steps.iter().any(|r| r.id == base) {
+                    let mut pending = unknown_report(ctx.dag, base, "cutoff_pending", detail);
+                    if counts {
+                        pending.partitions = report.partitions.take();
+                    }
+                    ctx.steps.push(pending);
                 }
                 ctx.unknown_ids.insert(base.to_string(), "cutoff_pending");
                 ctx.summary.unknown += keys.max(1);
@@ -1452,7 +1459,15 @@ async fn predict_step(
             ..
         }
     );
-    if above.reported(ctx, base, read_as_is, forced, step.partition_keys.len()) {
+    let mut report = report_for(ctx.dag, &step, &decision, true);
+    if above.reported(
+        ctx,
+        base,
+        read_as_is,
+        forced,
+        step.partition_keys.len(),
+        &mut report,
+    ) {
         return Ok(());
     }
     // A cutoff asset that would run: what reads it is unknown until it has (#628).
@@ -1466,7 +1481,6 @@ async fn predict_step(
             .insert(base.to_string(), short_name(base).to_string());
     }
 
-    let mut report = report_for(ctx.dag, &step, &decision, true);
     // What changed since the last success (#558): the step, or its first key that runs.
     let missed = match &decision {
         Decision::Run(RunReason::NotMaterialized) if step.partition_keys.is_empty() => {
@@ -1982,7 +1996,14 @@ async fn predict_chunk(
     // Forced to run whatever the cache holds (a task or a refresh).
     let forced = matches!(&found.run, Some(reason) if *reason != RunReason::NotMaterialized)
         || found.counts.refresh.is_some();
-    if above.reported(ctx, base, false, forced, keys) {
+    let mut report = crate::cache::report_for_keys(
+        ctx.dag,
+        &probe,
+        found.run.as_ref(),
+        &found.counts,
+        found.listed,
+    );
+    if above.reported(ctx, base, false, forced, keys, &mut report) {
         return Ok(());
     }
 
@@ -1991,13 +2012,6 @@ async fn predict_chunk(
             .insert(base.to_owned(), short_name(base).to_owned());
     }
 
-    let mut report = crate::cache::report_for_keys(
-        ctx.dag,
-        &probe,
-        found.run.as_ref(),
-        &found.counts,
-        found.listed,
-    );
     if found.cutoff_stopped && found.counts.missing == 0 && !found.counts.refreshed {
         report.detail = Some("unchanged cutoff bytes: refresh propagation stopped".to_owned());
     }

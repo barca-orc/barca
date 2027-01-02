@@ -3,9 +3,7 @@
 Verified behaviors this guards (each used to be silent or cryptic):
   * a name that matches no upstream asset is an error, not a silent no-op;
   * `--refresh a b` (space separated) says to use a comma instead of "No such file";
-  * refreshing an asset with cutoff disabled re-materializes everything downstream of it in the target's cone
-    (cascade, the default since #151); `--no-cascade` refreshes only the named assets and then
-    says that cached downstream assets do not reflect the refresh;
+  * changed upstream bytes invalidate readers even with --no-cascade, while identical bytes preserve cached readers.
   * a step that runs for a long time announces itself instead of looking hung.
 """
 
@@ -24,12 +22,12 @@ import time
 from barca import asset, task
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def src() -> dict:
     return {"t": time.time()}          # different every time it re-runs
 
 
-@asset(cutoff=False, inputs={"s": src})
+@asset(cutoff=True, inputs={"s": src})
 def mid(s: dict) -> dict:
     return {"t": s["t"]}
 
@@ -105,8 +103,7 @@ def test_refresh_cascades_to_downstream_assets_by_default(warm):
     assert out["final_output"]["t"] != before
     by = {s["id"].split(":")[-1]: s for s in out["steps"]}
     assert by["src"]["status"] == "ran" and by["src"]["reason"] == "refresh"
-    assert by["mid"]["status"] == "ran" and by["mid"]["reason"] == "refresh_cascade"
-    assert "src" in by["mid"]["detail"]
+    assert by["mid"]["status"] == "ran" and by["mid"]["reason"] == "not_materialized"
     assert "served from cache but depends on refreshed" not in proc.stderr
 
 
@@ -114,12 +111,12 @@ CHAIN = """
 from barca import asset, task
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def src() -> int:
     return 1
 
 
-@asset(cutoff=False, inputs={"s": src})
+@asset(cutoff=True, inputs={"s": src})
 def mid(s: int) -> int:
     return s + 1
 
@@ -140,28 +137,25 @@ def report(l: int, o: int) -> int:
 """
 
 
-def test_cascade_reaches_transitive_assets_but_not_siblings(project):
+def test_unchanged_bytes_reuse_transitive_assets_and_siblings(project):
     (project / "chain.py").write_text(CHAIN)
     final(barca(project, "run", "report", "chain.py"))
     out = final(barca(project, "run", "report", "chain.py", "--refresh", "src"))
     by = {s["id"].split(":")[-1]: s for s in out["steps"]}
     assert by["src"]["reason"] == "refresh"
-    assert by["mid"]["reason"] == "refresh_cascade"
-    assert by["leaf"]["status"] == "ran" and by["leaf"]["reason"] == "refresh_cascade"
-    assert "'src'" in by["leaf"]["detail"]  # names the asset it cascaded from
+    assert by["mid"]["status"] == by["leaf"]["status"] == "cached"
     assert by["other"]["status"] == "cached"  # not downstream of src
-    assert out["steps_executed"] == 4  # src, mid, leaf, and the task
+    assert out["steps_executed"] == 2  # source and task
 
 
-def test_no_cascade_refreshes_only_the_named_asset_and_warns(warm):
+def test_no_cascade_still_invalidates_changed_content(warm):
     before = final(barca(warm, "run", "report", "pipeline.py"))["final_output"]["t"]
     proc = barca(warm, "run", "report", "pipeline.py", "--refresh", "src", "--no-cascade")
     out = final(proc)
     # `src` re-ran, but `mid` (downstream) came from cache, so the task still saw the old value.
-    assert out["steps_executed"] == 2
-    assert out["final_output"]["t"] == before
-    assert "'mid' was served from cache but depends on refreshed 'src'" in proc.stderr
-    assert "--refresh src,mid" in proc.stderr
+    assert out["steps_executed"] == 3
+    assert out["final_output"]["t"] != before
+    assert "served from cache" not in proc.stderr
 
 
 def test_no_cascade_requires_refresh(warm):
@@ -170,14 +164,14 @@ def test_no_cascade_requires_refresh(warm):
     assert "--refresh" in proc.stderr
 
 
-def test_python_api_cascades_and_can_opt_out(warm):
+def test_python_api_always_tracks_changed_bytes(warm):
     from barca import api
 
     cwd = os.getcwd()
     os.chdir(warm)
     try:
         before = api.run("report", "pipeline.py")["t"]
-        assert api.run("report", "pipeline.py", refresh=["src"], cascade=False)["t"] == before
+        assert api.run("report", "pipeline.py", refresh=["src"], cascade=False)["t"] != before
         assert api.run("report", "pipeline.py", refresh=["src"])["t"] != before
     finally:
         os.chdir(cwd)
@@ -248,16 +242,16 @@ def test_an_owed_sink_is_reported_without_agent_mode(project):
 
 @pytest.mark.parametrize("cascade", [False, True])
 @pytest.mark.parametrize("pool", [1, 4])
-def test_partitioned_no_cascade_warns_once_and_reaches_fan_in(tmp_path, cascade, pool, monkeypatch):
+def test_unchanged_partitioned_content_reuses_fan_in(tmp_path, cascade, pool, monkeypatch):
     monkeypatch.setenv("BARCA_POOL_SIZE", str(pool))
     (tmp_path / "pipeline.py").write_text("""
 from barca import asset, collect, partitions
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def src() -> int:
     return 1
 
-@asset(cutoff=False, inputs={"s": src}, partitions={"key": partitions(["a", "b"])})
+@asset(cutoff=True, inputs={"s": src}, partitions={"key": partitions(["a", "b"])})
 def mid(key: str, s: int) -> int:
     return s
 
@@ -282,17 +276,12 @@ def leaf(rows: list) -> int:
     )
     by = {step["id"].split(":")[-1]: step for step in dry["steps"]}
     for node in ("mid", "leaf"):
-        assert bool(by[node].get("warning")) is not cascade
+        assert by[node]["reason"] == "cutoff_pending"
+        assert "warning" not in by[node]
     proc = barca(tmp_path, "get", "leaf", "pipeline.py", "--refresh", "src", *flags)
     out = final(proc)
-    if cascade:
-        assert out["steps_executed"] == 4
-        assert "served from cache but depends on refreshed" not in proc.stderr
-    else:
-        assert out["steps_executed"] == 1
-        for node in ("mid", "leaf"):
-            warning = f"'{node}' was served from cache but depends on refreshed 'src'"
-            assert proc.stderr.count(warning) == 1, proc.stderr
+    assert out["steps_executed"] == 1
+    assert "served from cache but depends on refreshed" not in proc.stderr
 
 
 def test_space_separated_refresh_before_the_files_is_still_an_error(warm):

@@ -35,7 +35,7 @@ PIPELINE = """
         return json.loads((HERE / "versions.json").read_text())
 
 
-    @asset(cutoff=False, inputs={"etag": etag})
+    @asset(cutoff=True, inputs={"etag": etag})
     def bronze(etag: str) -> dict:
         return {"etag": etag}
 
@@ -183,7 +183,6 @@ def test_a_changed_sensor_lists_exactly_what_a_real_get_then_runs(project):
         "etag": None,
         "versions": None,
         "bronze": None,
-        "silver": None,
         "per_key": ["k=b", "k=c"],
     }
     assert "its value changed since its last run" in by_name(predicted)["bronze"]["detail"]
@@ -192,7 +191,8 @@ def test_a_changed_sensor_lists_exactly_what_a_real_get_then_runs(project):
     assert files_under(project / ".barca") == files
     assert rows(project / ".barca" / "metadata.db") == table_rows
     real = result_of(barca(project, "get", "pipeline.py", "--json"))
-    assert ran(real) == would_run(predicted)
+    assert by_name(predicted)["silver"]["reason"] == "cutoff_pending"
+    assert ran(real) == would_run(predicted) | {"silver": None}
     assert poll(project, "get", "pipeline.py")["up_to_date"] is True
 
 

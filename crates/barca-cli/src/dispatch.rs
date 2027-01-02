@@ -13,9 +13,7 @@
 //!    before anything is read on this machine. The command goes to it from the directory it was
 //!    typed in, except `sql`, whose query runs here, in the project.
 //! 2. The project root is entered and discovery fills in the files.
-//! 3. The project's own server, by its socket: one or two `stat` calls when there is none, and
-//!    not even those for a command its row says never goes there, for `--local`, and inside a
-//!    step (`BARCA_WORKER`).
+//! 3. Only --server=project selects the project socket.
 //! 4. A configured server, for what the row says: the ledger of a `get --ledger` or `run --ledger` that runs
 //!    here, the answer of an inspection command, the views of `sql`.
 //! 5. This machine.
@@ -83,8 +81,13 @@ pub(crate) fn place(
             target: Target::Server(Box::new(server)),
         });
     }
+    let use_socket = route.project
+        && input::server_flags(&cli)
+            .is_some_and(|flags| flags.server.as_deref() == Some("project"));
     let mut named = None;
-    if let Some(flags) = input::server_flags(&cli) {
+    if let Some(flags) = input::server_flags(&cli)
+        && !use_socket
+    {
         // Resolve before local discovery. A nested get must not queue behind its own worker.
         if before_discovery
             && !use_ledger
@@ -119,36 +122,29 @@ pub(crate) fn place(
     input::enter_project_root(&mut cli).map_err(|e| CliError::from_barca(e, ctx))?;
     in_root(&cli);
 
-    // 3. A `barca serve` running in this project (its socket beside the metadata database):
-    // the command goes to it instead of opening the database beside it, where it would wait
-    // on the lock the server's writes hold (#1054). `get` and `run` join its queue; `--local`
-    // runs here. No server (no socket file) costs a `stat` or two and nothing else.
-    if named.is_none()
-        && !use_ledger
-        && route.project
-        && let Some(server) = input::server_flags(&cli)
-            .map(|flags| client::project_server(flags, input::env_of(&cli)))
-            .transpose()?
-            .flatten()
-    {
-        match runtime.get().block_on(server.answers()) {
-            Ok(()) => {
-                server.announce();
-                if !files_given {
-                    input::drop_discovered_files(&mut cli);
-                }
-                return Ok(Placed {
-                    cli,
-                    target: Target::Server(Box::new(server)),
-                });
-            }
-            // Something holds the socket and does not answer: as with no server at all.
-            Err(why) => barca_service::errln!(
-                "[barca] warning: this project's server did not answer on {} ({why}); running \
-                 on this machine",
-                server.shown()
-            ),
+    // A running server never changes an unconfigured command's destination.
+    // Resolve an explicit project socket relative to the project root.
+    if use_socket {
+        let server = client::project_server(input::env_of(&cli))?.ok_or_else(|| {
+            CliError::from_prose(
+                crate::error::ErrorKind::Usage,
+                "No project server is listening. Start barca serve or omit --server=project.",
+            )
+        })?;
+        runtime.get().block_on(server.answers()).map_err(|why| {
+            CliError::from_prose(
+                crate::error::ErrorKind::Usage,
+                format!("Project server did not answer on {}: {why}", server.shown()),
+            )
+        })?;
+        server.announce();
+        if !files_given {
+            input::drop_discovered_files(&mut cli);
         }
+        return Ok(Placed {
+            cli,
+            target: Target::Server(Box::new(server)),
+        });
     }
 
     // 4. A configured server with `--ledger`: `get` and `run` run

@@ -26,7 +26,7 @@ is pinned:
   pinned result is never overwritten. A pinned asset's upstream steps are not planned by a run
   that only needs them for it.
 - **What reads it is hashed against the pinned result.** A consumer's run hash folds in the
-  pinned output digest by default, or its run hash with `cutoff=False`. A
+  pinned output digest. A
   consumer computed from it before is served from cache; otherwise it runs once against the
   pinned data, and later runs reuse that result.
 - **The pinned result is kept.** `barca gc` and the cache size limit never evict it, and the

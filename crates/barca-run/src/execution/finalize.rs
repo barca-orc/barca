@@ -43,7 +43,7 @@ pub(super) async fn finalize_outputs(
         ) {
             continue;
         }
-        let base = report.id.split('[').next().unwrap_or(&report.id);
+        let base = barca_model::names::base_id(&report.id);
         if failed_bases.contains(base) {
             report.status = Some(StepStatus::Failed.to_string());
         } else if skipped_bases.contains(base) {

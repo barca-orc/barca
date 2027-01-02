@@ -38,7 +38,7 @@ struct Target {
 
 /// The node of a step id: `pipeline.py:orders` of `pipeline.py:orders[day=1]`.
 fn base(id: &str) -> &str {
-    id.split('[').next().unwrap_or(id)
+    barca_model::names::base_id(id)
 }
 
 /// Each of `targets` (node ids, the tick's order kept) with what the run did with it, from the

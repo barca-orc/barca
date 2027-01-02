@@ -314,7 +314,7 @@ def test_keys_from_an_expression_reach_a_consumer_in_another_file(tmp_path):
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, partitions\n"
         "KEYS = [f'k{i}' for i in range(3)]\n"
-        "@asset(cutoff=False, partitions={'key': partitions(KEYS)})\n"
+        "@asset(cutoff=True, partitions={'key': partitions(KEYS)})\n"
         "def src(key: str) -> str: return key\n"
     )
     (tmp_path / "b.py").write_text(
@@ -328,7 +328,8 @@ def test_keys_from_an_expression_reach_a_consumer_in_another_file(tmp_path):
         assert errors(server) == []
         code, state = server.request("GET", "/state")
         assert code == 200
-        totals = {n["id"]: n["partitions"]["total"] for n in state}
-        assert totals == {"pipeline.py:src": 3, "b.py:down": 3}
+        nodes = {n["id"]: n for n in state}
+        assert nodes["pipeline.py:src"]["partitions"]["total"] == 3
+        assert nodes["b.py:down"]["cache"]["reason"] == "cutoff_pending"
     finally:
         server.kill()

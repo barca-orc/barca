@@ -214,9 +214,8 @@ Installed packages, the standard library and dynamic imports are outside the tra
 
 ### Early cutoff
 
-Assets use `cutoff=True` by default. Set `cutoff=False` to use run-hash
-dependencies and permit same-phase scheduling. This option affects consumers
-and is excluded from the producer definition.
+Consumers always depend on asset output digests. The Python and graph document
+frontends reject disabling this rule. Explicit `cutoff=True` remains accepted.
 
 - A consumer folds in, for each step of the cutoff asset it reads, `cutoff<partition>:<digest>`:
   the SHA-256 of the artifact bytes recorded for that step, and the partition it came from

@@ -47,7 +47,7 @@ Options:
           Recompute named assets or keys and check downstream inputs: --refresh a,b
 
       --no-cascade
-          Disable forced refresh of consumers. Changed input bytes still count
+          Compatibility flag. Readers always check upstream bytes
 
       --refresh-all
           Recompute every asset needed by the target
@@ -84,10 +84,10 @@ Options:
           - first: Ahead of every waiting run, where the server allows it (`[server] queue_first`)
 
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
 
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
 
   -h, --help
           Show concise command help
@@ -112,7 +112,7 @@ Examples:
   barca get total pipeline.py --refresh-all        # recompute everything in that cone
   barca get total pipeline.py --refresh clean      # refresh clean and check downstream inputs
   barca get total pipeline.py --refresh 'clean[account=A],clean[account=C]' # refresh a set; retain full DAG
-  barca get total pipeline.py --refresh clean --no-cascade   # disable forced downstream refresh
+  barca get total pipeline.py --refresh clean --no-cascade   # legacy spelling, same content checks
   barca get total pipeline.py --dry-run    # what would run vs come from cache; no steps execute
   barca get total pipeline.py --dry-run --json   # also `uploads`: results still waiting for the store
   barca get scored pipeline.py --dry-run --json  # partitions.changed: per key, what changed (a dict sensor's new value)

@@ -42,16 +42,16 @@ ISSUE = (
     HEAD
     + WHOLE
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
 def same(k: str, u):
     return whole(u)
-@asset(cutoff=False, inputs={"s": same}, partitions={"k": partitions(["a", "d", "z"])})
+@asset(cutoff=True, inputs={"s": same}, partitions={"k": partitions(["a", "d", "z"])})
 def down(k: str, s):
     return s
-@asset(cutoff=False, inputs={"values": collect(down)})
+@asset(cutoff=True, inputs={"values": collect(down)})
 def total(values: list) -> list:
     return values
 """
@@ -62,16 +62,16 @@ STATIC_UPSTREAM = (
     HEAD
     + WHOLE
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def mid(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"m": mid}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, inputs={"m": mid}, partitions={"k": partitions(["a", "b", "c"])})
 def up(k: str, m: int) -> int:
     return m + 1
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
 def same(k: str, u):
     return whole(u)
-@asset(cutoff=False, inputs={"values": collect(same)})
+@asset(cutoff=True, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -85,13 +85,13 @@ DERIVED_READER = (
 @sensor
 def other() -> list:
     return json.loads(Path("other.json").read_text())
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions_from(other)})
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions_from(other)})
 def same(k: str, u):
     return whole(u)
-@asset(cutoff=False, inputs={"values": collect(same)})
+@asset(cutoff=True, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -101,13 +101,13 @@ TWO_DIMENSIONS = (
     HEAD
     + WHOLE
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"]), "m": partitions(["x", "y"])})
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions(["a", "d"]), "m": partitions(["x", "y"])})
 def same(k: str, m: str, u):
     return [m, whole(u)]
-@asset(cutoff=False, inputs={"values": collect(same)})
+@asset(cutoff=True, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -117,13 +117,13 @@ BATCHED = (
     HEAD
     + WHOLE
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d", "e", "b"])}, batch=3)
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions(["a", "d", "e", "b"])}, batch=3)
 def same(k: list, u: dict) -> dict:
     return {key: whole(u[key]) for key in k}
-@asset(cutoff=False, inputs={"values": collect(same)})
+@asset(cutoff=True, inputs={"values": collect(same)})
 def total(values: list) -> list:
     return values
 """
@@ -132,10 +132,10 @@ def total(values: list) -> list:
 COLLECT = (
     HEAD
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"values": collect(up)})
+@asset(cutoff=True, inputs={"values": collect(up)})
 def total(values: list) -> list:
     return values
 """
@@ -145,16 +145,16 @@ def total(values: list) -> list:
 ALIGNED = (
     HEAD
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions_from(src)})
 def same(k: str, u: int) -> int:
     return u + 1
-@asset(cutoff=False, inputs={"s": same}, partitions={"k": partitions_from(same)})
+@asset(cutoff=True, inputs={"s": same}, partitions={"k": partitions_from(same)})
 def down(k: str, s: int) -> int:
     return s + 1
-@asset(cutoff=False, inputs={"values": collect(down)})
+@asset(cutoff=True, inputs={"values": collect(down)})
 def total(values: list) -> list:
     return values
 """
@@ -217,7 +217,13 @@ def step(project: Path, cold: Path, pipeline: str, nodes: list[str], pool: str, 
     report = get(project, nodes[-1], pool=pool)
     assert report["status"] == "success", report
     # The prediction with the sensors' current values is the run's own work.
-    assert work(predicted, "action") == work(report), files
+    actual = work(report)
+    for entry in predicted["steps"]:
+        name = entry["id"].split(":")[-1]
+        if entry["action"] == "unknown":
+            assert entry["reason"] == "cutoff_pending"
+        else:
+            assert work(predicted, "action")[name] == actual[name], files
     if cold.exists():
         shutil.rmtree(cold)
     shutil.copytree(project, cold, ignore=shutil.ignore_patterns(".barca", "__pycache__"))
@@ -385,10 +391,10 @@ REFRESHED = (
     HEAD
     + WHOLE
     + """
-@asset(cutoff=False, inputs={"s": src}, partitions={"k": partitions_from(src)})
+@asset(cutoff=True, inputs={"s": src}, partitions={"k": partitions_from(src)})
 def up(k: str, s: int) -> int:
     return s * 10 + int(Path("bump.txt").read_text())
-@asset(cutoff=False, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
+@asset(cutoff=True, inputs={"u": up}, partitions={"k": partitions(["a", "d"])})
 def same(k: str, u):
     return whole(u)
 """
@@ -405,7 +411,8 @@ def test_a_refresh_of_one_upstream_key_recomputes_the_key_that_reads_it_whole(tm
     predicted = get(tmp_path, "same", "--dry-run", "--refresh", "up[k=b]", pool=pool)
     report = get(tmp_path, "same", "--refresh", "up[k=b]", pool=pool)
     assert work(report) == {"src": True, "up": ["k=b"], "same": ["k=d"]}
-    assert work(predicted, "action") == work(report)
+    assert work(predicted, "action")["up"] == work(report)["up"]
+    assert predicted["steps"][-1]["reason"] == "cutoff_pending"
     values = {key: value for key, (_, value) in resolved(tmp_path, "same", pool).items()}
     assert values == {"k=a": 10, "k=d": [10, 25, 30]}
 
@@ -414,7 +421,8 @@ def test_a_refresh_of_one_upstream_key_recomputes_the_key_that_reads_it_whole(tm
     predicted = get(tmp_path, "same", "--dry-run", "--refresh", "up[k=a]", pool=pool)
     report = get(tmp_path, "same", "--refresh", "up[k=a]", pool=pool)
     assert work(report) == {"src": True, "up": ["k=a"], "same": ["k=a", "k=d"]}
-    assert work(predicted, "action") == work(report)
+    assert work(predicted, "action")["up"] == work(report)["up"]
+    assert predicted["steps"][-1]["reason"] == "cutoff_pending"
     values = {key: value for key, (_, value) in resolved(tmp_path, "same", pool).items()}
     assert values == {"k=a": 17, "k=d": [17, 25, 30]}
 

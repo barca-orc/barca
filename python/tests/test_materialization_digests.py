@@ -176,7 +176,7 @@ def test_checkpoint_and_terminal_keep_one_byte_change(tmp_path):
 from pathlib import Path
 import time
 from barca import asset
-@asset(cutoff=False)
+@asset(cutoff=True)
 def value(): return Path("external.txt").read_text()
 @asset(inputs={"value": value})
 def later(value):
@@ -215,7 +215,7 @@ def later(value):
         assert err.count("value produced different bytes") == 1
         run_id = json.loads(out)["run_id"]
         rows = [row for row in _rows(tmp_path) if row[0] == run_id]
-        assert len(rows) == 2 and all(row[4] == 1 for row in rows)
+        assert len(rows) == 2 and sorted(row[4] for row in rows) == [0, 1]
     finally:
         hold.unlink(missing_ok=True)
         if proc.poll() is None:

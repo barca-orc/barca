@@ -344,7 +344,7 @@ Star-import dependency hashing remains conservative.
 | `env=["NAME", ...]` | Environment variables the function reads. Their values are part of the cache key and are reported per step. See below. |
 | `weight=` | How much of the pool's capacity the step takes while it runs (default 1). Experimental. See "Heavy steps" below. |
 | `deterministic=False` | `@asset` only: new bytes for the same code and inputs are expected, so barca does not warn that the function is not deterministic. Caching is unchanged. See `barca docs artifacts`, "Recompute byte checks". |
-| `cutoff=True` (default) | Consumers depend on output bytes. Use `cutoff=False` to depend on the producer run hash. `@asset` only. See `barca docs external-data`, "Early cutoff". |
+| `cutoff=True` (default) | Consumers always depend on output bytes. Omit this argument or use literal `True`. `@asset` only. See `barca docs external-data`, "Early cutoff". |
 | `batch=` | On partitioned assets and tasks, group stale keys into calls: a positive integer, `"all"`, `batches([...])` or `batches_by(fn)`. The function receives lists of keys; caching stays per key. See `barca docs partitions`, "Processing many keys per call". |
 | `sort_by=["col", ...]` | Sort a returned table by these columns before it is stored. See "Row order: `sort_by=`" below. |
 | `description=`, `tags=` | Metadata. |
@@ -479,7 +479,8 @@ timeout, and no sink at all for a `sink` path that was not a string literal.
 | `tags=` | a dict literal whose keys and values are string literals |
 | `env=` | a list of string literals |
 | `weight=` | a whole-number literal of at least 1 |
-| `deterministic=`, `cutoff=` | `True` or `False` |
+| `deterministic=` | `True` or `False` |
+| `cutoff=` | Only `True` |
 
 `None` reads as "not written" for `name=`, `description=`, `inputs=`, `partitions=`,
 `serializer=` and `tags=`. A module constant, an f-string, a call or `**` in any of these is an

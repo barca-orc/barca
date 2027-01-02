@@ -33,13 +33,13 @@ def _called(name, key):
         f.write(f"{{name}}[{{key}}]\\n")
 
 
-@asset(cutoff=False, partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=True, partitions={{"k": partitions(KEYS)}})
 def base(k: str) -> int:
     _called("base", f"k={{k}}")
     return len(k)
 
 
-@asset(cutoff=False,
+@asset(cutoff=True,
     inputs={{"b": base}},
     partitions={{"k": partitions(KEYS), "day": partitions(["d1", "d2"])}},
 )
@@ -61,25 +61,25 @@ def _called(name, key):
         f.write(f"{{name}}[{{key}}]\\n")
 
 
-@asset(cutoff=False, partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=True, partitions={{"k": partitions(KEYS)}})
 def base(k: str) -> int:
     _called("base", f"k={{k}}")
     return int(k[1:])
 
 
-@asset(cutoff=False, inputs={{"b": base}}, partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=True, inputs={{"b": base}}, partitions={{"k": partitions(KEYS)}})
 def mid(k: str, b: int) -> int:
     _called("mid", f"k={{k}}")
     return b + 1000
 
 
-@asset(cutoff=False, inputs={{"values": collect(base)}})
+@asset(cutoff=True, inputs={{"values": collect(base)}})
 def total(values: list) -> int:
     _called("total", len(values))
     return sum(values)
 
 
-@asset(cutoff=False, inputs={{"m": mid, "t": total}}, partitions={{"k": partitions(KEYS)}})
+@asset(cutoff=True, inputs={{"m": mid, "t": total}}, partitions={{"k": partitions(KEYS)}})
 def join(k: str, m: int, t: int) -> str:
     _called("join", f"k={{k}}")
     return f"{{k}} {{m}} {{t}}"
@@ -152,11 +152,8 @@ def test_selected_keys_of_a_wider_target_run_once_beside_an_upstream_kept_whole(
     project = make(tmp_path / "p", WIDER, 8)
     select = ("get", "detail", "pipeline.py", "--partition", "k=k0", "--with-upstream")
     dry = doc(cli(project, pool, *select, "--dry-run"))
-    assert sorted(node(dry, "detail")["partitions"]["will_run_keys"]) == [
-        "day=d1,k=k0",
-        "day=d2,k=k0",
-    ]
-    assert dry["summary"]["will_run"] == 10
+    assert node(dry, "detail")["reason"] == "cutoff_pending"
+    assert dry["summary"]["will_run"] == 8
     assert not calls(project)
 
     d = doc(cli(project, pool, *select))
@@ -175,18 +172,18 @@ def test_a_narrowed_node_chained_under_one_kept_whole_is_predicted_and_run_once(
     project = make(tmp_path / "p", DIAMOND, 8)
     select = ("get", "join", "pipeline.py", "--partition", "k=k0", "--with-upstream")
     dry = doc(cli(project, pool, *select, "--dry-run"))
-    assert node(dry, "mid")["partitions"]["will_run_keys"] == ["k=k0"]
-    assert node(dry, "join")["partitions"]["will_run_keys"] == ["k=k0"]
+    for reader in ("mid", "join"):
+        assert node(dry, reader)["reason"] == "cutoff_pending"
     assert node(dry, "base")["partitions"]["will_run"] == 8
-    assert dry["summary"]["will_run"] == 11
+    assert dry["summary"]["will_run"] == 8
     assert not calls(project)
 
     d = doc(cli(project, pool, *select))
     assert calls(project) == Counter(
         [f"base[k=k{i}]" for i in range(8)] + ["total[8]", "mid[k=k0]", "join[k=k0]"]
     )
-    # The run is what the dry run said.
-    assert d["steps_executed"] == dry["summary"]["will_run"]
+    # The three readers wait for content digests.
+    assert d["steps_executed"] == dry["summary"]["will_run"] + 3
     assert selected(d, "mid") == 1
     assert selected(d, "join") == 1
     assert sorted(d["partition_selection"]["upstream_nodes"]) == [

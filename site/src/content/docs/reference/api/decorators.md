@@ -267,7 +267,7 @@ Star-import dependency hashing remains conservative.
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = True,
+    cutoff: Literal[True] = True,
 )
 ```
 
@@ -295,8 +295,7 @@ for each (from 0.19; up to 0.18 any edit to the decorator re-ran the asset).
 `env` declares the environment variables the function reads. See
 [Declared environment variables](#declared-environment-variables-env) below. `weight` is how
 much of the pool's capacity the step takes while it runs; see
-[Heavy steps](#heavy-steps-weight) below. `cutoff=True` makes what reads the asset depend on the
-bytes it wrote instead of its run hash; see [Early cutoff](#early-cutoff-cutofftrue) below.
+[Heavy steps](#heavy-steps-weight) below. Consumers always depend on the bytes the asset writes. See [Early cutoff](#early-cutoff-cutofftrue) below.
 
 `deterministic=False` says the asset may return other bytes for the same code and inputs (for
 example, a format with variable metadata), so barca does not warn `produced different bytes for the same
@@ -457,10 +456,9 @@ def embed_c() -> dict:
 
 ### Early cutoff (`cutoff=True`)
 
-By default an asset contributes the SHA-256 digest of its output bytes to each
+An asset contributes the SHA-256 digest of its output bytes to each
 consumer's cache key. Changing its code can leave every consumer cached if the
-output stays identical. Set `cutoff=False` on the producer to pass its run hash
-instead. A change to that hash invalidates consumers even when the bytes match.
+output stays identical.
 
 ```python
 from pathlib import Path
@@ -485,8 +483,8 @@ def billed(customer: str, rates: dict) -> dict:
 - What reads it is decided after it ran, in a later phase. A dry run or `barca status` cannot
   know the bytes of a cutoff asset that would run: what reads it is `unknown` with reason
   `cutoff_pending`.
-- `cutoff` is not part of the asset's own run hash, but turning it on or off reruns what reads
-  it once.
+- Omitting `cutoff=True` leaves the asset and consumer cache keys unchanged.
+  Setting it to `False` is an error.
 - A `--refresh` cascade stops at it: its consumers are decided by the bytes the refresh wrote.
 - A dict `partitions_from` source with `cutoff=True` gives each key its own value only, as a
   sensor source does.
@@ -494,7 +492,7 @@ def billed(customer: str, rates: dict) -> dict:
   nothing on it.
 
 [External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue) has the details: what is hashed, parquet and library
-versions, server mode, sinks, and when to disable cutoff.
+versions, server mode and sinks.
 
 ## @sensor
 

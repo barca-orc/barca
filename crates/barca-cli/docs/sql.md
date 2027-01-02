@@ -353,8 +353,7 @@ status-fields`: "Cause", "Root", "Times"). Each query below runs as written, on 
 and on a server (`--server`). The answers shown are over this project, written twenty minutes
 before, with `inbox` and `orders` computed once, `clean`, `reviewed`, `ledger` and `totals`
 never, and two recorded ticks of `inbox` that each waited 400 seconds for a run slot and
-whose run failed before it reached `clean`. The example uses `cutoff=False` on
-`clean` and `ledger` so downstream states can be predicted before they run.
+whose run failed before it reached `clean`.
 
 ```python
 from barca import Always, Manual, Schedule, asset, sensor
@@ -370,7 +369,7 @@ def orders(n: int) -> dict:
     return {"n": n}
 
 
-@asset(inputs={"o": orders}, freshness=Always, cutoff=False)
+@asset(inputs={"o": orders}, freshness=Always)
 def clean(o: dict) -> dict:
     return o
 
@@ -380,7 +379,7 @@ def reviewed(c: dict) -> dict:
     return c
 
 
-@asset(freshness=Always, cutoff=False)
+@asset(freshness=Always)
 def ledger() -> dict:
     return {}
 
@@ -403,7 +402,7 @@ from barca.nodes
 
 ```
 gap_seconds  not_fresh  unbounded
-4660         4          4
+2330         4          4
 ```
 
 The gap by source file (a node's id starts with its file):
@@ -417,7 +416,7 @@ from barca.nodes group by all order by gap_seconds desc
 
 ```
 file         not_fresh  gap_seconds
-pipeline.py  4          4660
+pipeline.py  4          2330
 ```
 
 The top roots: what explains the nodes that are not fresh, by how many each holds and their
@@ -431,9 +430,9 @@ group by all order by nodes desc, gap_seconds desc, root_node limit 10
 
 ```
 root_kind    root_node             nodes  gap_seconds
-no_schedule  pipeline.py:ledger    2      2330
+no_schedule  pipeline.py:ledger    2      1165
 never_run    pipeline.py:clean     1      1165
-no_schedule  pipeline.py:reviewed  1      1165
+no_schedule  pipeline.py:reviewed  1      0
 ```
 
 Nodes nothing scheduled will refresh, oldest first:
@@ -446,8 +445,6 @@ from barca.nodes where cause = 'no_refresh_path' order by stale_since, name
 ```
 name      health     root_kind    root_node             stale_since
 ledger    never_run  no_schedule  pipeline.py:ledger    2026-11-17T20:16:35Z
-reviewed  never_run  no_schedule  pipeline.py:reviewed  2026-11-17T20:16:35Z
-totals    never_run  no_schedule  pipeline.py:ledger    2026-11-17T20:16:35Z
 ```
 
 Overdue nodes (ticks reached them and did not leave them fresh), with how many ticks missed

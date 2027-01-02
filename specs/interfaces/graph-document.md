@@ -47,7 +47,7 @@ The DAG orders nodes by ID independently of submission order.
 | `sinks` | Array of objects with `path` and optional `server_only` (default false), `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
 | `env` | List of declared environment names, empty by default. The run hash incorporates resolved values. |
 | `execution` | Object with `weight` (default 1), `retries` (total attempts, default 1), `retry_backoff_seconds` (default 0), `timeout_seconds` (default 0). Weight and attempts are positive integers. Retry backoff is a nonnegative number whose attempt-scaled delay must fit a duration. Timeout is a nonnegative integer in seconds. |
-| `deterministic`, `cutoff` | Booleans, both default `true` for assets. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
+| `deterministic`, `cutoff` | Booleans, both default `true` for assets. An asset cannot set `cutoff` to `false`. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
 | `drop_extra_keys` | Batched output control, default `false`. It requires `batch`. |
 | `sort_by` | List of column names a returned table is sorted by before it is written, empty by default: each key's rows of a batched call's table, or the one table of a node without `batch`. |
 

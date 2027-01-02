@@ -8,13 +8,13 @@ from .test_server_ledger import Team
 
 PIPELINE = """
 from barca import asset, collect, partitions, task
-@asset(cutoff=False, partitions={"k": partitions([str(i) for i in range(300)])})
+@asset(cutoff=True, partitions={"k": partitions([str(i) for i in range(300)])})
 def first(k: str) -> str:
     return k * 2
-@asset(cutoff=False, partitions={"k": partitions([str(i) for i in range(300)])}, inputs={"value": first})
+@asset(cutoff=True, partitions={"k": partitions([str(i) for i in range(300)])}, inputs={"value": first})
 def second(k: str, value: str) -> str:
     return value + "!"
-@asset(cutoff=False, inputs={"values": collect(second)})
+@asset(cutoff=True, inputs={"values": collect(second)})
 def total(values: list) -> int:
     return len(values)
 @task(inputs={"value": total})
@@ -96,13 +96,13 @@ from barca import asset, collect, partitions_from, sensor
 @sensor()
 def source() -> dict:
     return {str(i): i for i in range(40)}
-@asset(cutoff=False, partitions={"k": partitions_from(source)})
+@asset(cutoff=True, partitions={"k": partitions_from(source)})
 def first(k: str, source: int) -> str:
     return k * source
-@asset(cutoff=False, partitions={"k": partitions_from(first)})
+@asset(cutoff=True, partitions={"k": partitions_from(first)})
 def second(k: str, first: str) -> str:
     return first + "!"
-@asset(cutoff=False, inputs={"values": collect(second)})
+@asset(cutoff=True, inputs={"values": collect(second)})
 def total(values: list) -> int:
     return len(values)
 """

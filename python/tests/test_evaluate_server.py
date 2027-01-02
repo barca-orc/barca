@@ -563,11 +563,11 @@ def test_an_evaluation_leaves_the_projects_records_as_they_were(project, serve):
     only = server.get("/history?triggered_by=evaluation")["runs"]
     assert [r["run_id"] for r in only] == [evaluation]
     assert only[0]["command"] == "evaluate" and only[0]["status"] == "success"
-    # `barca history` in the project is answered by its server.
-    shown = barca(project, "history", "--json")
+    # Read the server history explicitly.
+    shown = barca(project, "history", "--server=project", "--json")
     assert shown.returncode == 0, shown.stderr
     assert evaluation not in shown.stdout and real["run"]["run_id"] in shown.stdout
-    shown = barca(project, "history", "--json", "--triggered-by", "evaluation")
+    shown = barca(project, "history", "--server=project", "--json", "--triggered-by", "evaluation")
     assert shown.returncode == 0, shown.stderr
     assert evaluation in shown.stdout and real["run"]["run_id"] not in shown.stdout
 
@@ -712,7 +712,7 @@ def test_the_command_evaluates_on_a_server_and_prints_as_it_does_here(project, s
     # Named, from anywhere; and found by its socket, in the project.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    for cwd, where in [(elsewhere, ["--server", server.url]), (project, [])]:
+    for cwd, where in [(elsewhere, ["--server", server.url]), (project, ["--server=project"])]:
         done = barca(
             cwd,
             "evaluate",
@@ -733,24 +733,42 @@ def test_the_command_evaluates_on_a_server_and_prints_as_it_does_here(project, s
 
     # An inline value.
     done = barca(
-        project, "evaluate", "validated", "--given", f"raw_form=@{form}", "--given", "threshold=5"
+        project,
+        "evaluate",
+        "--server=project",
+        "validated",
+        "--given",
+        f"raw_form=@{form}",
+        "--given",
+        "threshold=5",
     )
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout)["values"] == {"validated": REAL}
 
     # A failed step: the answer on stdout, the step's error on stderr, exit 1.
-    done = barca(project, "evaluate", "strict", "--given", 'raw_form={"email": "a@b"}')
+    done = barca(
+        project, "evaluate", "--server=project", "strict", "--given", 'raw_form={"email": "a@b"}'
+    )
     assert done.returncode == 1, (done.stdout, done.stderr)
     assert json.loads(done.stdout)["status"] == "failed"
     assert envelope(done)["kind"] == "step_failed"
 
     # The server's refusal is the command's error.
-    done = barca(project, "evaluate", "validated", "--given", "normalised={}")
+    done = barca(project, "evaluate", "--server=project", "validated", "--given", "normalised={}")
     assert done.returncode == 2, (done.stdout, done.stderr)
     assert "[server] given" in envelope(done)["error"]
 
     # The timeout: exit 3.
-    done = barca(project, "evaluate", "slow", "--given", 'raw_form={"sleep": 60}', "--timeout", "1")
+    done = barca(
+        project,
+        "evaluate",
+        "--server=project",
+        "slow",
+        "--given",
+        'raw_form={"sleep": 60}',
+        "--timeout",
+        "1",
+    )
     assert done.returncode == 3, (done.stdout, done.stderr)
     assert envelope(done)["kind"] == "infra" and "timeout" in envelope(done)["error"]
 
@@ -760,7 +778,7 @@ def test_the_command_evaluates_on_a_server_and_prints_as_it_does_here(project, s
         (["--given", "raw_form={}", "--queue", "last"], "--queue last"),
         (["--given", "raw_form={}", "--timeout", "0"], "--timeout"),
     ]:
-        done = barca(project, "evaluate", "validated", *args)
+        done = barca(project, "evaluate", "--server=project", "validated", *args)
         assert done.returncode == 2, (args, done.stdout, done.stderr)
         assert envelope(done)["kind"] == "usage"
         assert says in envelope(done)["error"], envelope(done)
@@ -775,6 +793,7 @@ def test_local_beside_a_running_server_evaluates_on_this_machine(project, serve,
     done = barca(
         project,
         "evaluate",
+        "--server=project",
         "validated",
         "--given",
         "threshold=18",

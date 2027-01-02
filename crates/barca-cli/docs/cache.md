@@ -32,8 +32,7 @@ below one is `cached` while it is up to date against that node's current result,
 
 Each asset step has a **run hash** covering its definition, sensor observations,
 asset input digests, partition key and the values of variables declared with `env=[...]`.
-By default, an asset input contributes its output bytes. With `cutoff=False` on the
-producer, its run hash counts instead (see `barca docs external-data`, "Early cutoff").
+An asset input contributes its output bytes (see `barca docs external-data`, "Early cutoff").
 A matching successful materialization lets Barca reuse the artifact. A change in an
 upstream definition alone can leave every consumer cached.
 
@@ -423,7 +422,7 @@ results from the refreshed inputs instead of reviving pre-refresh successes, eve
 restart or another failed retry. New successes remain reusable.
 
 Partition selection, cutoff boundaries, held nodes and explicit pins still constrain the
-scope. `--no-cascade` and consumers outside the requested cone remain unchanged. Historical
+scope. Consumers outside the requested cone check the new bytes on their next run. Historical
 rows stay available for inspection and explicit pins. Against a remote ledger, the server
 must acknowledge invalidation before computation starts; upgrade an older server that does
 not support it. Ordinary cache reads do not need this handshake.

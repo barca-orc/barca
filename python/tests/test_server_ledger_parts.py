@@ -45,17 +45,17 @@ from pathlib import Path
 from barca import asset, collect, partitions
 
 
-@asset(cutoff=False, partitions={{"k": partitions([f"{{i:06d}}" for i in range({keys})])}}, batch=5000)
+@asset(cutoff=True, partitions={{"k": partitions([f"{{i:06d}}" for i in range({keys})])}}, batch=5000)
 def wide(k: list) -> dict:
     return {{key: int(key) for key in k}}
 
 
-@asset(cutoff=False, inputs={{"values": collect(wide)}})
+@asset(cutoff=True, inputs={{"values": collect(wide)}})
 def total(values: list) -> int:
     return len(values)
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def slow() -> int:
     return 7
 

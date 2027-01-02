@@ -80,7 +80,7 @@ pub(crate) fn flags<T: Sync>(items: &[T], test: impl Fn(&T) -> bool + Sync) -> V
 
 /// The base node id of a step or output id (`p.py:a[k=1]` -> `p.py:a`).
 pub fn base_of(id: &str) -> &str {
-    id.split('[').next().unwrap_or(id)
+    barca_model::names::base_id(id)
 }
 
 /// The base ids of the outputs a command returns to its caller: its targets, or with no target

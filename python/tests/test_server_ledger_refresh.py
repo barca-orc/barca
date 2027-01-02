@@ -40,12 +40,12 @@ from pathlib import Path
 from barca import asset, collect, partitions
 
 
-@asset(cutoff=False, partitions={{"k": partitions([str(i) for i in range({KEYS})])}})
+@asset(cutoff=True, partitions={{"k": partitions([str(i) for i in range({KEYS})])}})
 def noisy(k: str) -> str:
     return os.urandom(8).hex()
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def slow() -> int:
     return 7
 

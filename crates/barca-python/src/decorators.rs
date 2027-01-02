@@ -82,13 +82,19 @@ pub(crate) fn extract_cutoff(keywords: &[&Keyword], source: &str) -> Result<bool
         return Ok(true);
     };
     if let Expr::BooleanLiteral(b) = &kw.value {
-        return Ok(b.value);
+        if b.value {
+            return Ok(true);
+        }
+        return Err((
+            kw.value.range().start().to_usize(),
+            "cutoff=False is no longer supported; consumers always depend on output bytes".into(),
+        ));
     }
     let range = kw.value.range();
     Err((
         range.start().to_usize(),
         format!(
-            "cutoff= must be True or False, got `{}`",
+            "cutoff= must be True, got `{}`",
             source
                 .get(range.start().to_usize()..range.end().to_usize())
                 .unwrap_or("?")

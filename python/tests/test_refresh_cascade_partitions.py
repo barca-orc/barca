@@ -30,12 +30,12 @@ def called(name):
 def data():
     return Path("data.txt").read_text().strip()
 
-@asset(cutoff=False, partitions={"account": partitions(KEYS)})
+@asset(cutoff=True, partitions={"account": partitions(KEYS)})
 def drivers(account: str) -> str:
     called("drivers " + account)
     return account + ":" + data()
 
-@asset(cutoff=False, partitions={"account": partitions(KEYS)})
+@asset(cutoff=True, partitions={"account": partitions(KEYS)})
 def cutoffs(account: str) -> str:
     called("cutoffs " + account)
     return account + ":" + data()
@@ -49,14 +49,14 @@ def app(rows: list) -> list:
 """
 
 UNBATCHED = """
-@asset(cutoff=False, inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)})
+@asset(cutoff=True, inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)})
 def monetized(account: str, drivers: str, cutoffs: str) -> str:
     called("monetized " + account)
     return drivers + "|" + cutoffs
 """
 
 BATCHED = """
-@asset(cutoff=False, inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)}, batch=2)
+@asset(cutoff=True, inputs={"cutoffs": cutoffs}, partitions={"account": partitions_from(drivers)}, batch=2)
 def monetized(account: list[str], drivers: dict, cutoffs: dict) -> dict:
     for k in account:
         called("monetized " + k)
@@ -100,7 +100,7 @@ def test_cli_refresh_cascades_to_consumer_keys(project, refresh, refreshed):
     touched = sorted({k for keys in refreshed.values() for k in keys})
     expected = [f"{node} {k}" for node, keys in refreshed.items() for k in keys]
     assert calls(project) == sorted(expected + [f"monetized {k}" for k in touched] + ["app"])
-    assert step(result, "monetized")["reason"] == "refresh_cascade"
+    assert step(result, "monetized")["reason"] == "not_materialized"
     assert step(result, "monetized")["partitions"]["cached"] == 3 - len(touched)
     version = {
         node: {k: "v2" if k in refreshed.get(node, []) else "v1" for k in KEYS}
@@ -140,16 +140,15 @@ def test_server_refresh_cascades_to_consumer_keys(project, tmp_path_factory, evi
 
 
 def test_refresh_outside_the_cone_and_the_batch_override(project):
-    """A refresh with another target leaves the consumer cached on the old bytes; `--batch`
-    alone recomputes nothing; naming the consumer in `--refresh` recomputes its keys."""
+    """A refresh outside the consumer cone changes its next input digest."""
     result = get(project, "drivers", "--refresh", "drivers")
     assert step(result, "drivers")["status"] == "ran"
     assert calls(project) == ["drivers x", "drivers y", "drivers z"]
     proc = run(project, "status", "pipeline.py", "--json")
     assert proc.returncode == 0, proc.stderr
     states = {n["id"]: n["cache"]["state"] for n in json.loads(proc.stdout)["nodes"]}
-    assert states["pipeline.py:monetized"] == "cached"
-    assert value(project) == rows(dict.fromkeys(KEYS, "v1"), dict.fromkeys(KEYS, "v1"))
+    assert states["pipeline.py:monetized"] == "stale"
+    assert value(project) == rows(dict.fromkeys(KEYS, "v2"), dict.fromkeys(KEYS, "v1"))
     calls(project)
     flags = ["--refresh", "monetized"]
     if "batch=2" in (project / "pipeline.py").read_text():
@@ -158,5 +157,5 @@ def test_refresh_outside_the_cone_and_the_batch_override(project):
         flags += ["--batch", "monetized=all"]
     result = get(project, "app", *flags)
     assert step(result, "monetized")["reason"] == "refresh"
-    assert calls(project) == ["app", "monetized x", "monetized y", "monetized z"]
+    assert calls(project) == ["monetized x", "monetized y", "monetized z"]
     assert value(project) == rows(dict.fromkeys(KEYS, "v2"), dict.fromkeys(KEYS, "v1"))

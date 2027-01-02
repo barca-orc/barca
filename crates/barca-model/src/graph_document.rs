@@ -681,6 +681,12 @@ impl Node {
         {
             return Err(self.error("partitions", "sensors require static dimensions"));
         }
+        if self.kind == NodeKind::Asset && !self.cutoff {
+            return Err(self.error(
+                "cutoff",
+                "remove cutoff=false; asset consumers always depend on output bytes",
+            ));
+        }
         if let Some(Freshness::Schedule(cron)) = &self.freshness {
             cron.parsed()
                 .map_err(|err| self.error("freshness.value", err))?;

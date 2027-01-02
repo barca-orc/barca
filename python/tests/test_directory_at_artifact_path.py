@@ -25,7 +25,7 @@ PIPELINE = """
 from barca import asset
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def numbers() -> list:
     return [3, 4]
 
@@ -131,7 +131,7 @@ def test_a_refresh_writes_over_it_after_moving_it_aside(project):
     path = artifact(project, "numbers")
     put_directory(path)
     doc = ok(cli(project, "get", "total", "--refresh", "numbers", "-o", "value", "--json"))
-    assert steps(doc) == {"numbers": ("ran", "refresh"), "total": ("ran", "refresh_cascade")}
+    assert steps(doc) == {"numbers": ("ran", "refresh"), "total": ("cached", None)}
     assert json.loads(path.read_text()) == [3, 4]
     assert (moved_aside(path) / "inner" / "x").read_text() == "mine"
 

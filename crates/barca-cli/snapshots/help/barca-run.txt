@@ -11,7 +11,7 @@ Options:
       --refresh <REFRESH>
           Recompute named assets or keys and check downstream inputs: --refresh a,b
       --no-cascade
-          Disable forced refresh of consumers. Changed input bytes still count
+          Compatibility flag. Readers always check upstream bytes
       --refresh-all
           Recompute every asset needed by the target
       --partition <KEY=VALUE[,VALUE]|JSON>
@@ -43,9 +43,9 @@ Options:
       --queue <PLACE>
           On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) [possible values: next, last, first]
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
   -h, --help
           Show concise command help
       --examples

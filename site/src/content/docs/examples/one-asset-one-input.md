@@ -106,8 +106,7 @@ imports nothing and prints only the `cached` lines.
 
 The cache key for `b` includes a digest of the bytes produced by `a`. Changing the
 code of `a` without changing its output leaves `b` cached. Restoring an earlier
-definition can reuse both results. To propagate changes in the run hash instead,
-set `cutoff=False` on `a`.
+definition can reuse both results.
 
 ## See what would run, and what is stored
 

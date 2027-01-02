@@ -38,10 +38,10 @@ Options:
           Use a separate cache and history for this environment
 
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
 
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
 
   -h, --help
           Show concise command help

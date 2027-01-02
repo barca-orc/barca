@@ -94,10 +94,9 @@ asset and records nothing, so it answers "is this up to date?" below a sensor wi
 
 ## Early cutoff: `@asset(cutoff=True)`
 
-By default each consumer uses the asset’s output digest. If an edit changes
-the asset’s code and leaves its bytes unchanged, consumers can reuse their
-results. Use `cutoff=False` on a producer to use its run hash instead and
-allow same-phase planning. Switching modes can cause a one-time cache miss.
+Every consumer uses the asset’s output digest. When an edit leaves its bytes
+unchanged, consumers reuse their results. Remove any `cutoff=False` argument
+before upgrading. The first read of an old run-hash dependency may miss once.
 
 ```python
 from pathlib import Path
@@ -154,9 +153,8 @@ How it works:
   a use of the module-level name (`barca docs hashing`, "What counts as a use"), which for a
   cutoff asset adds a constant marker, not its code. Calling a cutoff asset as a plain function
   from another step is not supported (read it as an input).
-- **`cutoff` itself does not count in the asset's run hash**: turning it on or off does not
-  rerun the asset. It does change what its consumers fold in, so **the first run after turning
-  it on (or off) reruns everything that reads it, once.**
+- **`cutoff=True` is optional syntax.** Omitting it has the same effect and leaves the
+  asset and consumer cache keys unchanged. Disabling content checks is unsupported.
 - **Dry runs and `barca status`** cannot know the bytes of a cutoff asset that would run. What
   reads it, and everything below that, is `unknown` with reason `cutoff_pending` and a
   `detail` naming the asset (`reads 'rates' (cutoff=True), which would run first: this step
@@ -179,9 +177,5 @@ How it works:
   never served stale. Sort rows before you return them.
 - Only on `@asset`. A sensor's output already counts below it; a task is never served from
   cache. Experimental (`barca docs contract`).
-
-Use `cutoff=False` when the cost of an extra planning phase outweighs reuse,
-for example in a long chain of cheap operations. The choice applies to all
-consumers of that producer and stays the same across output sizes.
 
 See also: `barca docs cache`, `barca docs assets` ("Sensors"), `barca docs hashing`, `barca docs status`.

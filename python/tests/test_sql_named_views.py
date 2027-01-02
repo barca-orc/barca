@@ -26,7 +26,7 @@ PIPELINE = """
 from barca import Manual, asset, collect, partitions, partitions_from, sensor, task
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def plain() -> list:
     return [{"x": 1}, {"x": 2}]
 
@@ -217,7 +217,7 @@ def test_a_changed_file_is_seen_by_the_next_call(proj):
     assert rows(stale) == [{"x": 1}, {"x": 2}]
     assert "'plain' is stale" in stale.stderr
     # What reads it is stale with it.
-    assert "'down' is stale" in same(proj, "select * from down").stderr
+    assert "'down' awaits upstream content" in same(proj, "select * from down").stderr
     # Back as it was: current again, and no note.
     write(proj)
     assert "stale" not in same(proj, "select * from plain").stderr

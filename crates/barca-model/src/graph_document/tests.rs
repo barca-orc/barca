@@ -31,6 +31,18 @@ fn sensors_default_to_always_unless_freshness_is_explicit() {
 }
 
 #[test]
+fn asset_cannot_opt_out_of_content_identity() {
+    let mut doc = fixture();
+    doc["nodes"][1]["cutoff"] = json!(false);
+    assert!(
+        parse(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("remove cutoff=false")
+    );
+}
+
+#[test]
 fn terminal_sinks_have_independent_publication_identity() {
     let mut doc = fixture();
     let before = parse(&doc).unwrap();

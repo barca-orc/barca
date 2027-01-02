@@ -16,6 +16,12 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ### Breaking
 
+- Asset consumers always use output digests. Remove `cutoff=False` in Python
+  and `"cutoff": false` from asset graph documents. A change to the upstream
+  code alone leaves consumers cached when the result bytes match.
+- A running project server no longer receives unconfigured commands automatically.
+  Select its socket with `--server=project`, pass a URL or configure a server.
+
 - Move stacked `@sink("out.json")` below the function as
   `sink("out.json", asset=report)`. Stacked declarations now fail.
 - Local `get` defaults to sinks off. Use `--sinks declared` or

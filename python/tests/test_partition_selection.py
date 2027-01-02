@@ -20,57 +20,57 @@ from barca import asset, collect, partitions, partitions_from, task
 RETAILERS = ["r1", "r2", "r3", "r4", "r5"]
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def rate() -> int:
     return 3
 
 
-@asset(cutoff=False, partitions={"currency": partitions(["eur", "usd"])})
+@asset(cutoff=True, partitions={"currency": partitions(["eur", "usd"])})
 def fx(currency: str) -> dict:
     return {"currency": currency, "rate": 2 if currency == "eur" else 1}
 
 
-@asset(cutoff=False, inputs={"rate": rate}, partitions={"retailer": partitions(RETAILERS)})
+@asset(cutoff=True, inputs={"rate": rate}, partitions={"retailer": partitions(RETAILERS)})
 def orders(retailer: str, rate: int) -> dict:
     return {"retailer": retailer, "orders": int(retailer[1:]) * rate}
 
 
-@asset(cutoff=False, partitions={"retailer": partitions_from(orders)})
+@asset(cutoff=True, partitions={"retailer": partitions_from(orders)})
 def revenue(retailer: str, orders: dict) -> dict:
     return {"retailer": retailer, "revenue": orders["orders"] * 10}
 
 
-@asset(cutoff=False, inputs={"fx": fx}, partitions={"retailer": partitions_from(revenue)})
+@asset(cutoff=True, inputs={"fx": fx}, partitions={"retailer": partitions_from(revenue)})
 def margin(retailer: str, revenue: dict, fx: list) -> dict:
     return {"retailer": retailer, "margin": revenue["revenue"] * len(fx)}
 
 
-@asset(cutoff=False, inputs={"orders": orders}, partitions={"retailer": partitions(["r1", "r2", "r3", "r4", "r5"])})
+@asset(cutoff=True, inputs={"orders": orders}, partitions={"retailer": partitions(["r1", "r2", "r3", "r4", "r5"])})
 def audit(retailer: str, orders: dict) -> dict:
     return {"retailer": retailer, "ok": orders["retailer"] == retailer}
 
 
-@asset(cutoff=False, partitions={"retailer": partitions(["r1", "r9"])})
+@asset(cutoff=True, partitions={"retailer": partitions(["r1", "r9"])})
 def returns(retailer: str) -> dict:
     return {"retailer": retailer}
 
 
-@asset(cutoff=False, inputs={"all": collect(margin)})
+@asset(cutoff=True, inputs={"all": collect(margin)})
 def total(all: list) -> int:
     return sum(m["margin"] for m in all)
 
 
-@asset(cutoff=False, inputs={"total": total})
+@asset(cutoff=True, inputs={"total": total})
 def board(total: int) -> str:
     return f"total {total}"
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def names() -> list:
     return ["r1", "r2", "r7"]
 
 
-@asset(cutoff=False, partitions={"retailer": partitions_from(names)})
+@asset(cutoff=True, partitions={"retailer": partitions_from(names)})
 def late(retailer: str) -> str:
     return retailer.upper()
 
@@ -213,7 +213,7 @@ def test_refresh_with_a_selection_refreshes_only_the_selected_keys(project):
     s = steps(d)
     for node in ("orders", "revenue", "margin"):
         assert s[node]["partitions"]["total"] == 1, node
-        assert keys_of(d, node) == ["retailer=r2"], node
+        assert keys_of(d, node) == (["retailer=r2"] if node == "orders" else []), node
     # The other keys are untouched: a full run serves them, and r2, from cache.
     full = doc(cli(project, "get", "margin", "pipeline.py", "--json"))
     for node in ("orders", "revenue", "margin"):
@@ -286,7 +286,7 @@ def test_dry_run_and_plan_report_the_same_selection(project, monkeypatch):
     assert d["partition_selection"]["skipped_nodes"] == ["pipeline.py:total", "pipeline.py:board"]
     s = steps(d)
     assert s["total"]["action"] == "skipped" and s["total"]["reason"] == "partition_selection"
-    assert keys_of(d, "orders") == ["retailer=r2"]
+    assert s["orders"]["reason"] == "cutoff_pending"
     assert counts(d)["late"] == (None, None)  # `names` has not run yet
     assert "--partition skips a fan-in" in proc.stderr
     pretty = cli(
@@ -345,7 +345,7 @@ def test_server_runs_carry_the_selection(project, monkeypatch):
                 "--json",
             )
         )
-        assert keys_of(dry, "margin") == ["retailer=r2"]
+        assert steps(dry)["margin"]["reason"] == "cutoff_pending"
         d = doc(
             cli(project, "run", "notify", "--partition", "retailer=r3", "--server", url, "--json")
         )
@@ -384,7 +384,7 @@ def test_shared_dynamic_source_keeps_separate_compound_dimension_selections(tmp_
 def source():
     return {"a": 1, "b": 2, "c": 3}
 
-@asset(cutoff=False, partitions={"x": partitions_from(source), "y": partitions_from(source)})
+@asset(cutoff=True, partitions={"x": partitions_from(source), "y": partitions_from(source)})
 def pair(x: str, y: str):
     return f"{x}/{y}"
 """)
@@ -413,7 +413,7 @@ def test_exact_compound_keys_do_not_run_cross_product_neighbors(tmp_path, runtim
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, partitions, partitions_from\n\n"
         + source
-        + f"@asset(cutoff=False, partitions={dims})\n"
+        + f"@asset(cutoff=True, partitions={dims})\n"
         + 'def raw(day, region):\n    return {"day": day, "region": region}\n\n'
         + f'@asset(inputs={{"raw": raw}}, partitions={dims})\ndef result(raw, day, region):\n    return raw\n'
     )
@@ -435,7 +435,10 @@ def test_exact_compound_keys_do_not_run_cross_product_neighbors(tmp_path, runtim
             )
         )
         assert keys_of(result, "raw") == expected
-        assert keys_of(result, "result") == expected
+        if extra:
+            assert steps(result)["result"]["reason"] == "cutoff_pending"
+        else:
+            assert keys_of(result, "result") == expected
         assert result["partition_selection"]["exact_keys"] == selected
         if not extra:
             assert sorted(result["final_output"]) == expected

@@ -145,7 +145,7 @@ def asset(
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = True,
+    cutoff: Literal[True] = True,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
     sort_by: list[str] | None = None,
@@ -167,7 +167,7 @@ def asset[F: Callable[..., Any]](
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = True,
+    cutoff: Literal[True] = True,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
     sort_by: list[str] | None = None,
@@ -201,10 +201,9 @@ def asset[F: Callable[..., Any]](
     is not deterministic. It does not change caching and does not count toward the run
     hash.
 
-    `cutoff=True` makes what reads the asset depend on the bytes it writes instead of
+    Consumers always depend on the bytes an asset writes instead of
     on its run hash: when it reruns and writes the same bytes, its consumers stay
-    cached. Its consumers are decided after it runs. A literal `True` or `False`; not
-    part of its own run hash. Experimental (see `barca docs external-data`, "Early cutoff").
+    cached. Consumers are decided after it runs. Only `cutoff=True` is accepted.
 
     `batch` (on a partitioned asset) groups the keys that need to run into fewer calls:
     `batch=20` (at most 20 keys per call), `batch="all"`, `batches([...])` or
@@ -233,6 +232,8 @@ def asset[F: Callable[..., Any]](
     the Rust binary; this stub stays a no-op — they exist for IDE autocomplete
     and type checking.
     """
+    if cutoff is not True:
+        raise ValueError("remove cutoff=; asset consumers always depend on output bytes")
     if fn is not None:
         return fn
 

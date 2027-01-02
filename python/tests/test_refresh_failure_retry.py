@@ -11,7 +11,7 @@ PIPELINE = """
 from pathlib import Path
 from barca import asset
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def raw() -> str:
     return Path("source.txt").read_text()
 
@@ -62,11 +62,11 @@ def report(values):
 """
 
 
-@pytest.mark.parametrize("cutoff", [False, True])
+@pytest.mark.parametrize("cutoff", ["", "cutoff=True"])
 @pytest.mark.parametrize("server", [False, True], ids=["cli", "server"])
 @pytest.mark.parametrize("fail_retry", [False, True], ids=["retry", "retry-fails-again"])
 def test_retry_after_failed_refresh_uses_current_upstream(tmp_path, cutoff, server, fail_retry):
-    (tmp_path / "pipeline.py").write_text(PIPELINE.replace("cutoff=False", f"cutoff={cutoff}"))
+    (tmp_path / "pipeline.py").write_text(PIPELINE.replace("cutoff=True", cutoff))
     (tmp_path / "source.txt").write_text("old")
 
     def request(serve, refresh=False):
@@ -134,8 +134,8 @@ def test_refresh_does_not_invalidate_consumers_outside_its_scope(tmp_path, refre
     else:
         get("report", "--refresh", "raw", "--no-cascade")
     get("report")
-    assert (tmp_path / "clean-calls").read_text().splitlines() == ["old"]
-    assert (tmp_path / "report-calls").read_text().splitlines() == ["old clean"]
+    assert (tmp_path / "clean-calls").read_text().splitlines() == ["old", "new"]
+    assert (tmp_path / "report-calls").read_text().splitlines() == ["old clean", "new clean"]
 
 
 @pytest.mark.parametrize("forget_upstream_history", ["none", "raw", "raw-and-clean"])

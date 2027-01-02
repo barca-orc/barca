@@ -317,8 +317,7 @@ invisible to barca (`barca docs assets`).
 
 - Several assets are one comma-separated list: `--refresh a,b`. Never `--refresh a b`.
 - `--refresh a` recomputes `a`. Consumers check its output bytes by default.
-  With `cutoff=False` a refresh propagates to consumers (`refresh_cascade`) unless
-  `--no-cascade` disables it. See `barca docs refresh`.
+  See `barca docs refresh`.
 - `--refresh-all` re-runs every asset in the cone. The deprecated `--no-cache` alias was
   removed in 0.24.0; it is a usage error (exit 2). Python uses `refresh_all=True`.
 - On `get` the target itself may be named (`barca get total pipeline.py --refresh total`).

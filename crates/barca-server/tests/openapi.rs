@@ -2732,7 +2732,7 @@ async fn partition_grid_and_key_match_contract() {
         dir.path().join("pipeline.py"),
         r#"
 from barca import asset, partitions, partitions_from
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> dict:
     if k == "b":
         raise ValueError(f"no rows for {k}")
@@ -2977,7 +2977,7 @@ async fn with_upstream_is_carried_by_a_run_its_dry_run_its_scope_and_its_replay(
         dir.path().join("pipeline.py"),
         r#"
 from barca import asset, collect, partitions
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> int:
     return len(k)
 @asset(inputs={"values": collect(base)})
@@ -3014,7 +3014,7 @@ def share(k: str, b: int, t: int) -> str:
             .collect()
     };
     let refusal = "--partition: the selected keys read 'base', 'total' whole, and bringing them \
-                   up to date would run 3 steps outside the selection (base: 2 keys; total).";
+                   up to date would run 2 steps outside the selection (base: 2 keys), and what total would run is not known before the run.";
     let envelope = &contract()["components"]["schemas"]["Error"];
 
     // The flag where it has nothing to apply to is refused, as the CLI refuses it.

@@ -697,7 +697,8 @@ fn try_extract_function(
             function: func.name.to_string(),
             line: source[..offset].matches('\n').count() + 1,
             message,
-            fix: "write cutoff=True or cutoff=False (see `barca docs cache`)".to_string(),
+            fix: "remove cutoff= to use mandatory content-based caching (see `barca docs cache`)"
+                .to_string(),
         }
     })?;
     let drop_extra_keys = extract_extra_keys(&keywords, source).map_err(|(offset, message)| {
@@ -1497,10 +1498,6 @@ fn extract_deterministic(keywords: &[&Keyword], source: &str) -> Result<bool, (u
     ))
 }
 
-/// `cutoff=True|False` on `@asset` (#628): a boolean literal, `True` when not written.
-/// Anything else is refused with the byte offset of the value: a cutoff that silently did
-/// nothing would rerun everything below the asset, and one read as on by mistake would change
-/// what its consumers' run hashes fold in.
 /// `batch=` (RFC-0013), checked against the node: only a partitioned node takes it, and its
 /// partition parameter receives a list, so it cannot be annotated as a scalar.
 fn extract_batch(

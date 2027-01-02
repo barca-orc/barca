@@ -1,8 +1,7 @@
 """`--dry-run` shows what a command would do, and real runs report what each step did.
 
-A dry run executes nothing and changes nothing (no `.barca` directory, no history record). It
-must predict reality: the number of steps it says will run equals `steps_executed` of the real
-command, across refresh / partition scenarios.
+A dry run executes nothing and changes nothing (no `.barca` directory, no history record). A reader
+waiting for new bytes stays unknown until execution.
 """
 
 import json
@@ -19,12 +18,12 @@ import time
 from barca import asset, task
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def src() -> dict:
     return {"t": time.time()}
 
 
-@asset(cutoff=False, inputs={"s": src})
+@asset(cutoff=True, inputs={"s": src})
 def mid(s: dict) -> dict:
     return {"t": s["t"]}
 
@@ -41,7 +40,7 @@ from barca import asset, collect, partitions
 KEYS = os.environ.get("BARCA_TEST_KEYS", "a,b,c").split(",")
 
 
-@asset(cutoff=False, partitions={"k": partitions([x for x in KEYS])})
+@asset(cutoff=True, partitions={"k": partitions([x for x in KEYS])})
 def part(k: str) -> dict:
     return {"k": k}
 
@@ -100,9 +99,9 @@ def test_a_dry_run_on_a_fresh_project_changes_nothing(project):
     assert result["dry_run"] is True
     by = steps_by_name(result)
     assert by["src"]["action"] == "run" and by["src"]["reason"] == "not_materialized"
-    assert by["mid"]["action"] == "run" and by["mid"]["reason"] == "not_materialized"
+    assert by["mid"]["action"] == "unknown" and by["mid"]["reason"] == "cutoff_pending"
     assert by["report"]["action"] == "run" and by["report"]["reason"] == "task"
-    assert result["summary"] == {"will_run": 3, "cached": 0, "unknown": 0}
+    assert result["summary"] == {"will_run": 2, "cached": 0, "unknown": 1}
     assert not (project / ".barca").exists(), "a dry run must not create .barca"
 
 
@@ -129,13 +128,13 @@ def test_dry_run_with_refresh_shows_the_cascade(project):
     result = ok(barca(project, "run", "report", "pipeline.py", "--dry-run", "--refresh", "src"))
     by = steps_by_name(result)
     assert by["src"]["action"] == "run" and by["src"]["reason"] == "refresh"
-    assert by["mid"]["action"] == "run" and by["mid"]["reason"] == "refresh_cascade"
+    assert by["mid"]["action"] == "unknown" and by["mid"]["reason"] == "cutoff_pending"
     assert "src" in by["mid"]["detail"]
     assert "warning" not in by["mid"]
-    assert result["summary"] == {"will_run": 3, "cached": 0, "unknown": 0}
+    assert result["summary"] == {"will_run": 2, "cached": 0, "unknown": 1}
 
 
-def test_dry_run_with_no_cascade_names_the_reason_and_warns_about_stale_downstream(project):
+def test_no_cascade_still_waits_for_content(project):
     ok(barca(project, "run", "report", "pipeline.py"))
     result = ok(
         barca(
@@ -144,9 +143,8 @@ def test_dry_run_with_no_cascade_names_the_reason_and_warns_about_stale_downstre
     )
     by = steps_by_name(result)
     assert by["src"]["action"] == "run" and by["src"]["reason"] == "refresh"
-    assert by["mid"]["action"] == "cached"
-    assert "depends on refreshed 'src'" in by["mid"]["warning"]
-    assert "--refresh src,mid" in by["mid"]["warning"]
+    assert by["mid"]["action"] == "unknown" and by["mid"]["reason"] == "cutoff_pending"
+    assert "warning" not in by["mid"]
 
 
 def test_dry_run_with_refresh_all_on_get_and_run(project):
@@ -178,7 +176,7 @@ def test_get_takes_refresh_with_cascade_like_run(project):
     by = steps_by_name(
         ok(barca(project, "get", "mid", "pipeline.py", "--dry-run", "--refresh", "src"))
     )
-    assert by["src"]["reason"] == "refresh" and by["mid"]["reason"] == "refresh_cascade"
+    assert by["src"]["reason"] == "refresh" and by["mid"]["reason"] == "cutoff_pending"
     no_cascade = steps_by_name(
         ok(
             barca(
@@ -193,7 +191,7 @@ def test_get_takes_refresh_with_cascade_like_run(project):
             )
         )
     )
-    assert no_cascade["src"]["action"] == "run" and no_cascade["mid"]["action"] == "cached"
+    assert no_cascade["src"]["action"] == "run" and no_cascade["mid"]["action"] == "unknown"
     # A get target is an asset, so it may name itself.
     itself = steps_by_name(
         ok(barca(project, "get", "mid", "pipeline.py", "--dry-run", "--refresh", "mid"))
@@ -230,7 +228,8 @@ def test_the_dry_run_prediction_matches_the_real_run(project, name):
     flags = SCENARIOS[name]
     if name != "cold":
         ok(barca(project, "run", "report", "pipeline.py"))
-    predicted = will_run(ok(barca(project, "run", "report", "pipeline.py", "--dry-run", *flags)))
+    dry = ok(barca(project, "run", "report", "pipeline.py", "--dry-run", *flags))
+    predicted = will_run(dry) + dry["summary"]["unknown"]
     actual = ok(barca(project, "run", "report", "pipeline.py", *flags))["steps_executed"]
     assert predicted == actual, f"{name}: dry run said {predicted}, the real run executed {actual}"
 
@@ -245,7 +244,8 @@ def test_partitions_are_reported_per_key_and_match_reality(project):
     assert part["partitions"]["total"] == 4 and part["partitions"]["cached"] == 3
     assert part["partitions"]["will_run"] == 1 and part["partitions"]["will_run_keys"] == ["k=d"]
     real = ok(barca(project, "get", "summary", "parts.py", env=grown))
-    assert will_run(dry) == real["steps_executed"]
+    assert steps_by_name(dry)["summary"]["reason"] == "cutoff_pending"
+    assert will_run(dry) + 1 == real["steps_executed"] == 2
 
 
 def test_dynamic_partitions_are_unknown_until_their_source_runs(project):
@@ -269,14 +269,12 @@ def test_real_runs_report_what_each_step_did(project):
     assert by["report"]["status"] == "ran"
     cascaded = steps_by_name(ok(barca(project, "run", "report", "pipeline.py", "--refresh", "src")))
     assert cascaded["src"]["status"] == "ran" and cascaded["src"]["reason"] == "refresh"
-    assert cascaded["mid"]["status"] == "ran" and cascaded["mid"]["reason"] == "refresh_cascade"
+    assert cascaded["mid"]["status"] == "ran" and cascaded["mid"]["reason"] == "not_materialized"
     refreshed = steps_by_name(
         ok(barca(project, "run", "report", "pipeline.py", "--refresh", "src", "--no-cascade"))
     )
     assert refreshed["src"]["status"] == "ran" and refreshed["src"]["reason"] == "refresh"
-    assert (
-        refreshed["mid"]["status"] == "cached" and "does not reflect" in refreshed["mid"]["warning"]
-    )
+    assert refreshed["mid"]["status"] == "ran" and "warning" not in refreshed["mid"]
 
 
 def test_agent_mode_lists_cached_steps_too(project):

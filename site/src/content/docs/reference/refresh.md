@@ -18,11 +18,9 @@ command would run without running it.
 | Normal, cache-aware | `barca get target pipeline.py` |
 | Recompute everything in the cone | `barca get target pipeline.py --refresh-all` |
 | Recompute chosen assets and update affected consumers | `barca get target pipeline.py --refresh a,b` |
-| Suppress forced propagation along run-hash edges | `barca get target pipeline.py --refresh a,b --no-cascade` |
 | Recompute some keys of a partitioned target | `barca get sales pipeline.py --partition region=emea --refresh sales` |
 | Run a task, cached upstream | `barca run task pipeline.py` |
 | Run a task and update consumers of chosen upstream assets | `barca run task pipeline.py --refresh a,b` |
-| Run a task without forced propagation along run-hash edges | `barca run task pipeline.py --refresh a,b --no-cascade` |
 | Run a task, refresh all upstream assets | `barca run task pipeline.py --refresh-all` |
 
 `barca get` and `barca run` take the same three flags. On `get` the target is an asset, so
@@ -31,10 +29,7 @@ command would run without running it.
 
 ### Exactly what `--refresh` does
 
-- `--refresh a,b` re-materializes the named assets. By default consumers run
-  when their input bytes change. With `cutoff=False` on a producer, the refresh
-  also forces its consumers in the target's cone to run. A step re-run by the
-  cascade reports `reason: "refresh_cascade"` and a `detail` naming the asset it cascaded from.
+- `--refresh a,b` re-materializes the named assets. Consumers run when input bytes change.
 - It takes one comma-separated list; `--refresh a b` is an error, although `get` and `run` take
   targets separated by spaces: `barca get total --refresh a b pipeline.py` exits 2 with "'b'
   follows --refresh a", and `barca get total pipeline.py --refresh a b` with "'b' is not a .py
@@ -44,19 +39,12 @@ command would run without running it.
 - It does **not** rebuild the upstream of what you name, or assets in the cone that do not depend
   on it. Those keep serving from cache.
 - It does **not** run assets outside the target's cone. A consumer outside the
-  cone sees changed bytes on its next request. With `cutoff=False` its input
-  hash can remain unchanged, so refresh again with a target below it.
+  cone sees changed bytes on its next request.
 - The cascade stops at an `@asset(cutoff=True)`: what reads it is decided by the bytes the
   refresh wrote ([External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue)). Same bytes, it stays cached and carries no warning; new
   bytes, it runs as `not_materialized`. Name it in `--refresh`, or use `--refresh-all`, to
   recompute it anyway.
-- `--no-cascade` disables forced propagation. Byte-based edges still react
-  to changed data. On `cutoff=False` edges a cached result can still match
-  even after the producer wrote different bytes. Barca prints
-  `warning: 'mid' was served from cache but depends on refreshed 'src' ...` when this happens.
-  Partitioned consumers report this once per node when any cached keys depend on the
-  refresh, and the warning propagates through cached consumers to downstream fan-ins.
-  Dry-run reports carry the same warning.
+- `--no-cascade` remains accepted. Changed bytes still invalidate consumers.
   `--no-cascade` without `--refresh` is a usage error (exit 2).
 - With `--partition`, only the selected keys of every partitioned node with that dimension are
   planned, upstream and downstream, so `--refresh` of any of them recomputes only those keys. A
@@ -78,19 +66,16 @@ Combine selectors with commas to select a set. Bare asset names still refresh al
 A malformed selector or a selector matching no planned key is a usage error. Quote brackets
 so the shell does not expand them. With `--partition`, selectors must match the narrowed domain.
 
-The full target DAG and partition domain remain planned. Only selected keys and their aligned
-cascade recompute; fresh siblings keep their hashes and artifacts. An invalidated `collect()`
-reads all current keys, combining refreshed keys and cached siblings. Missing or stale siblings
-follow normal cache validation and artifact recovery; a failure blocks publication rather than
-omitting an input. `batch="all"` receives the keys that need work. `--no-cascade` and cutoff
-semantics apply as above. A cutoff whose bytes stay unchanged leaves its consumers cached;
-a dry run reports consumers of a running cutoff as `unknown` / `cutoff_pending`.
+The full target DAG and partition domain remain planned. Selected keys run again.
+Their readers reuse results when the bytes match. A `collect()` that needs to run
+reads all current keys, combining refreshed keys and cached siblings. Missing or stale
+siblings follow normal cache validation and artifact recovery. A failure blocks
+publication. A `batch="all"` call receives the keys that need work.
 
-`--dry-run --json` reports selected work and sibling cache counts in `partitions`, including
-`will_run_keys`; `reason` distinguishes `refresh` and `refresh_cascade`. The publisher's step
-reports whether the complete fan-in runs or stays cached. A real report has the corresponding
-`status` and counts. A cached consumer after the refreshed cutoff reports that propagation
-stopped at unchanged cutoff bytes.
+`--dry-run --json` reports selected work and sibling cache counts in `partitions`,
+including `will_run_keys`. A reader waiting for the refreshed bytes reports
+`unknown` with reason `cutoff_pending`. The real report shows whether the reader ran
+or reused the cached result.
 
 Python uses `refresh=["source[account=A]", "source[account=C]"]`; POST `/runs` uses the same
 strings in its `refresh` array. Both use the CLI's cache engine.
@@ -198,10 +183,10 @@ Each step has an `action`:
 | `cached` | Served from the cache (`artifact` is the file). |
 | `run` | Will execute; `reason` says why (below). |
 | `partial` | A partitioned asset where some keys are cached; `partitions` lists the counts and the keys that will run. |
-| `unknown` | Cannot be known without running: a dynamic partition (`partitions_from`) whose source has to run first to produce its keys (`reason: "partitions_unknown"`), an asset reading a sensor with no recorded output (`reason: "sensor_output_unknown"`), an asset reading a sensor that failed under `--poll-sensors` (`reason: "sensor_failed"`), or an asset reading an `@asset(cutoff=True)` that would run first (`reason: "cutoff_pending"`, [External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue)), and anything that depends on any of them. |
+| `unknown` | Cannot be known without running: a dynamic partition (`partitions_from`) whose source has to run first to produce its keys (`reason: "partitions_unknown"`), an asset reading a sensor with no recorded output (`reason: "sensor_output_unknown"`), an asset reading a sensor that failed under `--poll-sensors` (`reason: "sensor_failed"`), or an asset reading another asset that would run first (`reason: "cutoff_pending"`, [External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue)), and anything that depends on any of them. |
 
 `reason` is one of `task` and `sensor` (always run), `refresh` (named in `--refresh`),
-`refresh_cascade` (downstream of an asset named in `--refresh`), `refresh_all` (`--refresh-all`),
+`refresh_cascade` (legacy forced refresh), `refresh_all` (`--refresh-all`),
 `not_materialized` (no cached result for this code and these inputs: never run, or the code, an
 upstream or a sensor's output changed; when the step succeeded before, `changed` lists what
 differs from that success and `detail` reads `changed: code (+1 more)`, with the entries
@@ -209,15 +194,13 @@ differs from that success and `detail` reads `changed: code (+1 more)`, with the
 `artifact_missing` (the result is cached, but its
 artifact is gone and something needs to read it) or `evicted` (the same, because the cache size
 limit deleted it). A `cached` step of an asset pinned with `barca pin` has `reason` `pinned`
-([barca pin and unpin](/reference/cli/pin/)). With `--no-cascade`, a cached consumer across a `cutoff=False` edge can carry a
-`warning`. A step that reads a sensor is predicted from the sensor's last recorded output, and
+([barca pin and unpin](/reference/cli/pin/)). A step that reads a sensor is predicted from the sensor's last recorded output, and
 its `detail` says so (`assumes sensor 'etag' returns the same value as its last run`); under
 `--poll-sensors` it is predicted from what the sensor returned, and says that. `summary` counts
 steps, one per partition key.
 
-A dry run makes the same decisions a real run makes (it calls the same code), and the test suite
-checks that `will_run` equals the real run's `steps_executed` across cold, warm, `--refresh`,
-`--refresh --no-cascade` and `--refresh-all` runs.
+`will_run` counts confirmed work. Readers waiting on upstream bytes count toward
+`unknown`. The real run can execute more steps than `will_run` when those bytes change.
 
 ### Evaluating the sensors: `--dry-run --poll-sensors`
 

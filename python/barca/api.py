@@ -314,9 +314,8 @@ def get(
     Remote table values are JSON rows.
 
     Assets come from cache when fresh. ``refresh=["asset", ...]`` re-materializes
-    those assets, which may include the target. By default, consumers check the
-    resulting bytes. ``cascade=False`` disables forced propagation across
-    ``cutoff=False`` edges. ``refresh_all=True`` refreshes the full cone.
+    those assets, which may include the target. Consumers check the resulting bytes.
+    ``refresh_all=True`` refreshes the full cone.
     Select a key or set with ``refresh=["source[account=A]", "source[account=C]"]``.
     Keyed refresh retains the complete target domain and fan-ins, reuses fresh siblings,
     and cascades only through affected keys (stopping at unchanged cutoff bytes).

@@ -17,7 +17,7 @@ const PIPELINE: &str = r#"
 from barca import asset, task
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def numbers() -> list:
     return [1, 2, 3]
 
@@ -77,9 +77,16 @@ fn normalized_status(stdout: String) -> String {
     let as_of = chrono::DateTime::parse_from_rfc3339(status["as_of"].as_str().unwrap()).unwrap();
     let gap = barca_service::causes::gap_instant(as_of.timestamp()) - SOURCE_MTIME as i64;
     let nodes = status["nodes"].as_array_mut().unwrap();
-    let total = gap * nodes.len() as i64;
+    let mut total = 0;
     for node in nodes {
-        assert_eq!(node["gap_seconds"], gap);
+        // Only the never-run root has a measured gap. Consumers await its bytes.
+        let expected = if node["id"].as_str().unwrap().ends_with(":numbers") {
+            gap
+        } else {
+            0
+        };
+        assert_eq!(node["gap_seconds"], expected, "{node}");
+        total += expected;
         node["gap_seconds"] = Value::Null;
     }
     let rollup = &mut status["rollup"];

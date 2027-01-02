@@ -450,16 +450,10 @@ Access is by file permission and needs no token ([authentication](server-authent
 A path too long for a Unix socket (107 bytes on Linux, 103 on macOS and the BSDs) leaves the
 server without a socket: it says so in a warning at startup and serves on TCP only.
 
-A command checks for the socket after entering the project root, for the environment it uses
-(`--env`, `BARCA_ENV`, else barca.toml's `default_env`, else `default`). No socket file: nothing
-else happens. The check is one `stat` when the environment is named on the command line or in
-`BARCA_ENV`, and two otherwise (`.barca/envs`, then the socket); barca.toml is read for
-`default_env` only in a project that has a named environment. A socket nothing listens on (a
-killed server's) refuses the connection and is ignored without a word. A socket that accepts
-but does not answer `GET /health` within 5 seconds is ignored with a warning on stderr. In
-both cases the command runs on this machine as if there were no server.
-
-With a live socket, and neither `--local` nor `--server` on the command line:
+Only an explicit `--server=project` selects the socket after entering the project root.
+The environment selects its path. A missing or unresponsive requested socket
+fails the command. Otherwise a configured server handles supported commands
+and unconfigured commands run locally. Server-only operations require a server.
 
 | Command | Where it runs |
 | --- | --- |
@@ -474,8 +468,7 @@ The command prints once on stderr that the project's server is used. A command t
 file uses every file the server has deployed; a file the server has not deployed is a usage
 error naming the deployed files. `--local` runs any of these on this machine as before the
 socket existed (and then waits on the database lock like any second process); `--server URL`
-names a server explicitly. The socket takes precedence over a configured server (`BARCA_SERVER`,
-`[server] url`): the server in this project owns this project's database.
+names a server explicitly. Explicit socket selection overrides the configured URL.
 
 A `--read-only` server opens the socket as any other and answers on it exactly as on its TCP
 address: the reads are answered, and every write (`get`, `run`, `gc`, `pause`, `resume`, `pin`,
@@ -591,12 +584,10 @@ controls, independent I/O admission and concurrent GC.
 - **INV-BATCH-03:** A raised call fails all unfinished keys in that call. Worker death cannot
   silently count uncompleted keys as successful.
 
-- **INV-OWNER-01:** While a server holds an environment and its socket answers, a `get`, `run`
-  or `gc` started in that project without `--local` or `--server` is executed by the server; the
-  command's process writes nothing to that environment's metadata database.
-
-- **INV-OWNER-02:** A project with no server pays no more than two `stat` calls for the check,
-  and a socket that does not answer never fails a command: it runs on this machine.
+- **INV-OWNER-01:** With `--server=project`, the project server executes a
+  `get`, `run` or `gc` and the client writes nothing to the metadata database.
+- **INV-OWNER-02:** An unconfigured command never probes a project socket for
+  automatic routing. A requested socket must answer before execution.
 
 ## Failures and recovery
 

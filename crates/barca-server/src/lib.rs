@@ -565,8 +565,7 @@ fn sinks_line(cfg: &barca_service::config::ResolvedConfig) -> Option<String> {
 /// The line that names the project socket this server answers on.
 fn socket_line(socket: &project_socket::ProjectSocket) -> String {
     format!(
-        "[barca] project socket {} (barca commands in this project use this server; --local \
-         runs them here)",
+        "[barca] project socket {} (use --server=project to select this server)",
         socket.path().display()
     )
 }

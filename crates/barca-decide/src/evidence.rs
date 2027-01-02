@@ -104,7 +104,7 @@ mod tests {
 
     const PIPELINE: &str = r#"
 from barca import asset, collect, partitions
-@asset(cutoff=False, partitions={"k": partitions(["a", "b"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b"])})
 def part(k: str) -> str:
     return k
 @asset(inputs={"every": collect(part)}, partitions={"k": partitions(["a", "b"])})
@@ -130,7 +130,13 @@ def report(every: list) -> int:
     /// reads them) are decided again after the upgrade; every other proof stays valid.
     #[test]
     fn only_a_partitioned_step_that_collects_its_own_dimensions_signs_differently() {
-        let nodes = barca_python::parse::extract_nodes(PIPELINE, "t.py").unwrap();
+        let mut nodes = barca_python::parse::extract_nodes(PIPELINE, "t.py").unwrap();
+        // Exercise legacy run-hash IR directly, without exposing it in the frontend.
+        for node in &mut nodes {
+            if ["part"].contains(&node.function_name.as_str()) {
+                node.cutoff = false;
+            }
+        }
         let dag = barca_python::link::build(&nodes).unwrap();
         let alike = |name: &str| {
             crate::cache::collects_alike(&dag, dag.get_node(&format!("t.py:{name}")).unwrap())

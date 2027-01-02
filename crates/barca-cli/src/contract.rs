@@ -295,7 +295,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "get --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "run --server",
@@ -303,7 +303,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "run --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "status --server",
@@ -311,7 +311,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "status --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "list --server",
@@ -319,7 +319,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "list --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "history --server",
@@ -327,7 +327,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "history --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "stats --server",
@@ -335,7 +335,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "stats --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "logs --server",
@@ -343,7 +343,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "logs --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "sql --server",
@@ -355,7 +355,7 @@ pub const EXPERIMENTAL: &[(&str, &str)] = &[
     ),
     (
         "sql --local",
-        "server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock)",
+        "ignore the configured server and use local project state",
     ),
     (
         "logs --follow",

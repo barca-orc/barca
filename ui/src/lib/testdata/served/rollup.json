@@ -13,17 +13,17 @@
         "failing": 5,
         "no_refresh_path": 1,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 1,
+        "undecided": 1
       },
       "asset_health": {
-        "behind": 2,
+        "behind": 1,
         "blocked": 3,
         "failing": 2,
         "never_run": 1,
         "ok": 3,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "assets": 11,
       "causes": {
@@ -31,8 +31,8 @@
         "failing": 6,
         "no_refresh_path": 2,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 1,
+        "undecided": 1
       },
       "children": [
         "file:orders.py",
@@ -47,13 +47,13 @@
       "fresh_by": "2026-11-17T14:57:10Z",
       "gap_seconds": 390364,
       "health": {
-        "behind": 3,
+        "behind": 2,
         "blocked": 3,
         "failing": 3,
         "never_run": 1,
         "ok": 5,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "held_by": [
         {
@@ -164,8 +164,8 @@
             "failing": 0,
             "no_refresh_path": 0,
             "overdue": 0,
-            "queued": 2,
-            "undecided": 0
+            "queued": 1,
+            "undecided": 1
           },
           "cumulative_nodes": 10,
           "fresh_by": "2026-11-17T14:57:10Z",
@@ -202,8 +202,8 @@
         "fresh": 5,
         "no_refresh_path": 12,
         "overdue": 0,
-        "queued": 4,
-        "undecided": 0
+        "queued": 2,
+        "undecided": 2
       }
     },
     {
@@ -1487,17 +1487,17 @@
         "failing": 0,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 1,
-        "undecided": 0
+        "queued": 0,
+        "undecided": 1
       },
       "asset_health": {
-        "behind": 1,
+        "behind": 0,
         "blocked": 0,
         "failing": 0,
         "never_run": 0,
         "ok": 0,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "assets": 1,
       "causes": {
@@ -1505,8 +1505,8 @@
         "failing": 0,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 1,
-        "undecided": 0
+        "queued": 0,
+        "undecided": 1
       },
       "children": [
         "orders.py:revenue_hourly",
@@ -1520,13 +1520,13 @@
       "fresh_by": null,
       "gap_seconds": 0,
       "health": {
-        "behind": 1,
+        "behind": 0,
         "blocked": 0,
         "failing": 0,
         "never_run": 0,
         "ok": 1,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "held_by": [
         {
@@ -1537,8 +1537,8 @@
             "failing": 0,
             "no_refresh_path": 0,
             "overdue": 0,
-            "queued": 1,
-            "undecided": 0
+            "queued": 0,
+            "undecided": 1
           },
           "cumulative_nodes": 1,
           "fresh_by": null,
@@ -1575,8 +1575,8 @@
         "fresh": 1,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 0,
+        "undecided": 2
       }
     },
     {
@@ -1586,17 +1586,17 @@
         "failing": 0,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 1,
-        "undecided": 0
+        "queued": 0,
+        "undecided": 1
       },
       "asset_health": {
-        "behind": 1,
+        "behind": 0,
         "blocked": 0,
         "failing": 0,
         "never_run": 0,
         "ok": 0,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "assets": 1,
       "causes": {
@@ -1604,8 +1604,8 @@
         "failing": 0,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 1,
-        "undecided": 0
+        "queued": 0,
+        "undecided": 1
       },
       "children": [],
       "data_coverage": {
@@ -1616,13 +1616,13 @@
       "fresh_by": null,
       "gap_seconds": 0,
       "health": {
-        "behind": 1,
+        "behind": 0,
         "blocked": 0,
         "failing": 0,
         "never_run": 0,
         "ok": 0,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "held_by": [],
       "id": "orders.py:revenue_hourly",
@@ -1650,8 +1650,8 @@
         "fresh": 0,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 0,
+        "undecided": 2
       }
     },
     {
@@ -1805,13 +1805,13 @@
     },
     {
       "asset_health": {
-        "behind": 2,
+        "behind": 1,
         "blocked": 1,
         "failing": 1,
         "never_run": 1,
         "ok": 3,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "assets": 8,
       "causes": {
@@ -1819,19 +1819,19 @@
         "failing": 2,
         "no_refresh_path": 2,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 1,
+        "undecided": 1
       },
       "file": "orders.py",
       "fresh": 5,
       "health": {
-        "behind": 3,
+        "behind": 2,
         "blocked": 1,
         "failing": 1,
         "never_run": 1,
         "ok": 5,
         "suspect": 0,
-        "undecided": 0
+        "undecided": 1
       },
       "kinds": {
         "asset": {
@@ -1840,8 +1840,8 @@
             "failing": 2,
             "no_refresh_path": 1,
             "overdue": 0,
-            "queued": 2,
-            "undecided": 0
+            "queued": 1,
+            "undecided": 1
           },
           "fresh": 3,
           "nodes": 8
@@ -1883,8 +1883,8 @@
         "failing": 5,
         "no_refresh_path": 1,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 1,
+        "undecided": 1
       },
       "fresh": 3,
       "nodes": 11
@@ -2073,8 +2073,8 @@
         "failing": 0,
         "no_refresh_path": 0,
         "overdue": 0,
-        "queued": 2,
-        "undecided": 0
+        "queued": 1,
+        "undecided": 1
       },
       "detail": "orders_enriched is out of date against what it reads",
       "error_group": null,

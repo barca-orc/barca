@@ -9,7 +9,7 @@ Options:
       --json            Emit JSON on stdout (the default when stdout is not a terminal)
       --pretty          Emit human-readable output (the default when stdout is a terminal)
       --env <ENV>       Use a separate cache and history for this environment
-      --server [<URL>]  Use a server (URL or configured); get/run execute its deployed code
+      --server [<URL>]  Check a server by URL or configuration
       --local           Use independent local state; ignore the configured server
   -h, --help            Show concise command help
       --examples        Show all command examples without running anything

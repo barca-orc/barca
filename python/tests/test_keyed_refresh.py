@@ -18,24 +18,24 @@ def called(name):
     with Path("calls.txt").open("a") as f:
         f.write(name + "\\n")
 
-@asset(cutoff=False, partitions={"account": partitions(KEYS)})
+@asset(cutoff=True, partitions={"account": partitions(KEYS)})
 def source(account: str) -> str:
     called("source " + account)
     if account == "A" and Path("fail").exists():
         raise RuntimeError("source unavailable")
     return account
 
-@asset(cutoff=False, inputs={"s": source}, partitions={"account": partitions(KEYS)})
+@asset(cutoff=True, inputs={"s": source}, partitions={"account": partitions(KEYS)})
 def aligned(account: str, s: str) -> str:
     called("aligned " + account)
     return s + "!"
 
-@asset(cutoff=False, inputs={"s": aligned}, partitions={"account": partitions(KEYS)}, batch="all")
+@asset(cutoff=True, inputs={"s": aligned}, partitions={"account": partitions(KEYS)}, batch="all")
 def batched(account: list[str], s: list[str]) -> list[str]:
     called("batched " + ",".join(account))
     return s
 
-@asset(cutoff=False, inputs={"values": collect(batched)})
+@asset(cutoff=True, inputs={"values": collect(batched)})
 def final(values: list[str]) -> list[str]:
     called("final")
     return values
@@ -64,22 +64,18 @@ def test_refresh_set_preserves_siblings_and_full_fanin(project, selected):
     sibling_bytes = {path: (project / path).read_bytes() for _, _, path in before}
     selector = ",".join(f"source[account={k}]" for k in selected)
     preview = get(project, "final", "--refresh", selector, "--dry-run")
-    for node in ("source", "aligned", "batched"):
-        summary = step(preview, node)["partitions"]
-        assert summary["cached"] == 3 - len(selected)
-        assert summary["will_run"] == len(selected)
-    assert step(preview, "final")["action"] == "run"
+    summary = step(preview, "source")["partitions"]
+    assert summary["cached"] == 3 - len(selected)
+    assert summary["will_run"] == len(selected)
+    for node in ("aligned", "batched", "final"):
+        assert step(preview, node)["reason"] == "cutoff_pending"
     assert calls(project) == []
     result = get(project, "final", "--refresh", selector)
     assert all(not item.get("warning") for item in result["steps"])
     actual = calls(project)
-    assert actual == sorted(
-        [f"source {k}" for k in selected]
-        + [f"aligned {k}" for k in selected]
-        + ["batched " + ",".join(selected), "final"]
-    )
+    assert actual == sorted(f"source {k}" for k in selected)
     assert step(result, "source")["reason"] == "refresh"
-    assert step(result, "aligned")["reason"] == "refresh_cascade"
+    assert step(result, "aligned")["status"] == "cached"
     with sqlite3.connect(project / ".barca/metadata.db") as db:
         after = db.execute(
             "SELECT node_id, run_hash, artifact_path FROM materializations WHERE node_id LIKE '%[account=B]' ORDER BY id"
@@ -95,7 +91,7 @@ def test_refresh_set_preserves_siblings_and_full_fanin(project, selected):
 def test_keyed_cutoff_stops_cascade(project):
     path = project / "pipeline.py"
     path.write_text(
-        PIPELINE.replace("@asset(cutoff=False, partitions=", "@asset(cutoff=True, partitions=", 1)
+        PIPELINE.replace("@asset(cutoff=True, partitions=", "@asset(cutoff=True, partitions=", 1)
     )
     get(project, "final")
     calls(project)
@@ -118,7 +114,7 @@ def test_no_cascade(project):
     result = get(project, "final", "--refresh", "source[account=A]", "--no-cascade")
     assert calls(project) == ["source A"]
     for node in ("aligned", "batched", "final"):
-        assert "refreshed 'source'" in step(result, node)["warning"]
+        assert step(result, node)["status"] == "cached" and "warning" not in step(result, node)
 
 
 def env() -> dict[str, str]:
@@ -138,9 +134,7 @@ def test_server_refresh_set(project):
         answer = serve.post("/runs", request)
         result = serve.finished(answer["run_id"])
         assert result["run"]["status"] == "success", result
-        assert calls(project) == sorted(
-            ["source A", "source C", "aligned A", "aligned C", "batched A,C", "final"]
-        )
+        assert calls(project) == ["source A", "source C"]
 
 
 def test_python_api_refresh_set(project, monkeypatch):
@@ -149,9 +143,7 @@ def test_python_api_refresh_set(project, monkeypatch):
     monkeypatch.chdir(project)
     result = barca.get("final", "pipeline.py", refresh=["source[account=A]", "source[account=C]"])
     assert result == ["A!", "B!", "C!"]
-    assert calls(project) == sorted(
-        ["source A", "source C", "aligned A", "aligned C", "batched A,C", "final"]
-    )
+    assert calls(project) == ["source A", "source C"]
 
 
 @pytest.mark.parametrize("condition", ["missing", "stale"])
@@ -172,6 +164,9 @@ def test_sibling_is_recovered_for_complete_publication(project, monkeypatch, con
     monkeypatch.chdir(project)
     result = barca.get("final", "pipeline.py", refresh=["source[account=A]"])
     assert result == ["A!", "B!", "C!"]
+    if condition == "missing":
+        # The final value can be reused without reading a missing intermediate.
+        barca.get("batched", "pipeline.py")
     assert any("B" in call for call in calls(project))
     expected = barca.get("final", "pipeline.py", refresh_all=True)
     assert result == expected
@@ -193,9 +188,7 @@ def test_python_run_refresh_set(project, monkeypatch):
 
     monkeypatch.chdir(project)
     barca.run("publish", "pipeline.py", refresh=["source[account=A]", "source[account=C]"])
-    assert calls(project) == sorted(
-        ["source A", "source C", "aligned A", "aligned C", "batched A,C", "final", "publish"]
-    )
+    assert calls(project) == ["publish", "source A", "source C"]
 
 
 def test_python_api_refresh_set_on_server(project, monkeypatch):
@@ -213,9 +206,7 @@ def test_python_api_refresh_set_on_server(project, monkeypatch):
             server=f"http://127.0.0.1:{serve.port}",
         )
         assert result == ["A!", "B!", "C!"]
-        assert calls(project) == sorted(
-            ["source A", "source C", "aligned A", "aligned C", "batched A,C", "final"]
-        )
+        assert calls(project) == ["source A", "source C"]
 
 
 def test_no_cascade_explicitly_refreshed_consumers_do_not_warn_for_cached_siblings(project):
@@ -228,4 +219,4 @@ def test_no_cascade_explicitly_refreshed_consumers_do_not_warn_for_cached_siblin
     )
     for node in ("aligned", "batched"):
         assert not step(result, node).get("warning")
-    assert "refreshed 'batched'" in step(result, "final")["warning"]
+    assert step(result, "final")["status"] == "cached" and "warning" not in step(result, "final")

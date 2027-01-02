@@ -386,11 +386,9 @@ barca get total --server                                       # the configured 
 barca get total --local                                        # this machine only
 ```
 
-One server needs no configuration: a `barca serve` running in this project. A command typed in
-its directory finds it by its socket (`.barca/serve.sock`) and goes to it, as with `--server`:
-`get` and `run` join its queue, the inspection commands are answered by it, and `gc` runs in
-it. For `get`, `run` and `evaluate` a configured URL takes precedence over the project socket. Other
-socket-aware commands check the socket first. Use `--local` for independent execution ([Server Mode](/reference/server-mode/), "In the server's own project").
+Without a configured server, commands run here. Use `--server=project` to send
+a command explicitly over `.barca/serve.sock`. This queues `get` and `run` and lets
+the server coordinate `gc` with its own writes. See [Server Mode](/reference/server-mode/).
 
 A bare `--server` with no server configured is a usage error (exit 2). When the URL came from
 `BARCA_SERVER` or `barca.toml`, barca prints `[barca] server <url> (<source>)` once on stderr.

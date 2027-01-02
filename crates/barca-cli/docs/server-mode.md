@@ -23,14 +23,13 @@ tokens" below), or keep the server on a private network or behind an authenticat
 
 ## In the server's own project: the project socket
 
-A `barca` command typed in the project directory a `barca serve` is running in goes to that
-server. Nothing is configured: the server listens on a Unix socket beside its metadata
-database, `.barca/serve.sock` (`.barca/envs/<env>/serve.sock` for `--env <env>`), and a
-command finds it there. The server says so when it starts, and the command says so once on
+With no configured server a command runs locally. Pass `--server=project` to use
+the project’s Unix socket at `.barca/serve.sock` or `.barca/envs/<env>/serve.sock`.
+The server says so when it starts, and the command says so once on
 stderr:
 
 ```
-[barca] project socket .barca/serve.sock (barca commands in this project use this server; --local runs them here)
+[barca] project socket .barca/serve.sock (use --server=project to select this server)
 [barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)
 ```
 
@@ -40,7 +39,7 @@ a server that is recording runs that wait can end after 60 seconds in
 `timed out ... waiting for .barca/metadata.db.lock` (the error names the process holding the
 lock: its pid and command line, on Linux).
 
-These routes apply when the project server is running and no server URL or routing flag is set.
+These routes apply with `--server=project` for commands supporting the socket.
 
 | Command | What happens |
 |---|---|
@@ -53,21 +52,21 @@ These routes apply when the project server is running and no server URL or routi
 | `list`, `plan`, `graph`, `doctor`, `docs`, `tokens`, `state backups`, `history --reconcile`, `history --keys` | run here, as without a server |
 
 ```bash
-barca get daily_report            # queued on this project's server; its result prints here
-barca status                      # the server's answer
-barca gc                          # the server evicts, between its own writes
+barca get daily_report --server=project # queued on this project's server; its result prints here
+barca status --server=project     # the server's answer
+barca gc --server=project         # the server evicts, between its own writes
 barca get daily_report --local    # run in this process instead, beside the server
 barca gc --local --dry-run        # this process measures and plans the eviction itself
 ```
 
 What that means for `get` and `run`:
 
-- **The server runs its deployed files**, the ones it loaded when it started (or reloaded with
-  `--watch`), not an edit it has not loaded. A node one of them takes as an input or names in
+- **The server runs its deployed files.** An execution can pick up changes to those files
+  even without `--watch`. A node one of them takes as an input or names in
   a group is deployed with it, from whichever file under the project root defines it; that
   file's other nodes are not (`barca docs discovery`). A command that names no file uses all of them; a
-  file the server did not deploy is a usage error listing the deployed files. To run an edit
-  the server has not loaded, pass `--local`.
+  file the server did not deploy is a usage error listing the deployed files. To run your local
+  copy, pass `--local`.
 - Work requiring execution waits for a run slot (`barca queue`), and Ctrl-C cancels it on the
   server. Like every requested run it starts ahead of the scheduled runs that wait; `--queue
   last` puts it behind them instead, and `--queue first` ahead of every waiting run where the
@@ -79,7 +78,7 @@ What that means for `get` and `run`:
 
 `--local` runs any of these in the command's own process, as before the socket existed. It
 still shares the database lock with the server, so behind a busy server it can wait.
-`--server URL` names a server explicitly and is unchanged. For `get`, `run` and `evaluate`, a configured server (`BARCA_SERVER`, then `[server] url`) takes precedence over the socket. Other socket-aware commands check the socket first.
+`--server URL` names a server explicitly and is unchanged. The socket is used only when explicitly selected.
 
 **No token.** The socket is owner-only (mode `0600`). A command sent over it needs no `BARCA_SERVER_TOKEN`, even when the server has project
 tokens on, because a user who can open the socket can already write the database beside it.
@@ -89,13 +88,8 @@ The server's TCP address asks for a token as before.
 it; a write (`get`, `run`, `gc`, `pause`, `pin`, ...) is refused with its read-only error and a
 pointer to `--local`. Nothing falls back to this machine on its own.
 
-**No socket, or a dead one.** With no server there is no socket file and the check costs one
-or two `stat` calls. A server that was killed (SIGKILL, a crash, a power cut) leaves its
-socket file behind; nothing listens on it, so a command ignores it and runs here, and the next
-server on the project replaces it. A socket that accepts a connection but does not answer
-`GET /health` within 5 seconds is ignored with a warning, and the command runs here; set
-`[server] health_timeout_seconds` (or `BARCA_SERVER_HEALTH_TIMEOUT`) to wait longer for a busy
-server. A server stopped normally removes its socket.
+**Unavailable socket.** An explicit request fails when the socket is missing or unresponsive.
+Unconfigured commands do not probe it.
 
 Limits: only the server that holds the environment (the first one started on it) opens the
 socket, so a second server on the same environment is reachable by its URL only. A second

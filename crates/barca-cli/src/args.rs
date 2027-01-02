@@ -102,8 +102,8 @@ impl From<LogStreamArg> for barca_service::LogStream {
 pub(crate) struct ServerFlags {
     /// Run this command on a barca server (`barca serve`) and print its result here: the URL
     /// given, or with no URL the configured one (BARCA_SERVER, else [server] url in
-    /// barca.toml). Without it, a `barca serve` running in this project is used the same way
-    /// (found by its socket under .barca/); get, run, evaluate, list, status, history, stats and logs are answered by a
+    /// barca.toml). Use --server=project to select the project socket where supported.
+    /// get, run, evaluate, list, status, history, stats and logs are answered by a
     /// configured server, and sql resolves its views from it (the query always runs here)
     #[arg(
         long,
@@ -112,13 +112,13 @@ pub(crate) struct ServerFlags {
         default_missing_value = "",
         conflicts_with = "local"
     )]
-    #[arg(help = "Use a server (URL or configured); get/run execute its deployed code", long_help = None)]
+    #[arg(help = "Select a server by URL, configuration or --server=project where supported", long_help = None)]
     pub(crate) server: Option<String>,
     /// Ignore any server for this command, a configured one and a `barca serve` running in
-    /// this project: run on this machine against its own ledger and records; nothing is read
+    /// this project. Run on this machine against its own ledger and records. Nothing is read
     /// from or sent to a server
     #[arg(long)]
-    #[arg(help = "Run on this machine; ignore a configured server and this project's barca serve", long_help = None)]
+    #[arg(help = "Run on this machine and ignore a configured server", long_help = None)]
     pub(crate) local: bool,
 }
 
@@ -227,7 +227,7 @@ Examples:
   barca get total pipeline.py --refresh-all        # recompute everything in that cone
   barca get total pipeline.py --refresh clean      # refresh clean and check downstream inputs
   barca get total pipeline.py --refresh 'clean[account=A],clean[account=C]' # refresh a set; retain full DAG
-  barca get total pipeline.py --refresh clean --no-cascade   # disable forced downstream refresh
+  barca get total pipeline.py --refresh clean --no-cascade   # legacy spelling, same content checks
   barca get total pipeline.py --dry-run    # what would run vs come from cache; no steps execute
   barca get total pipeline.py --dry-run --json   # also `uploads`: results still waiting for the store
   barca get scored pipeline.py --dry-run --json  # partitions.changed: per key, what changed (a dict sensor's new value)
@@ -282,7 +282,7 @@ Examples:
   barca run deploy pipeline.py                         # task runs; upstream assets come from cache
   barca run deploy pipeline.py --refresh fetch,clean   # refresh both and check downstream inputs
   barca run deploy pipeline.py --refresh 'fetch[account=A],fetch[account=C]' # refresh a set; retain full DAG
-  barca run deploy pipeline.py --refresh fetch --no-cascade   # disable forced downstream refresh
+  barca run deploy pipeline.py --refresh fetch --no-cascade   # legacy spelling, same content checks
   barca run deploy pipeline.py --refresh-all           # re-materialize every upstream asset
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
@@ -764,13 +764,13 @@ pub(crate) enum Cli {
         #[arg(help = "Override declared batching: none, all, N or NODE=N (experimental)", long_help = None)]
         batch: Vec<String>,
         /// Assets to force re-materialize, as ONE comma-separated list (`--refresh a,b`, not
-        /// `--refresh a b`); the target itself may be named. Consumers check output bytes by default.
+        /// `--refresh a b`); the target itself may be named. Consumers check output bytes.
         #[arg(long, value_delimiter = ',', conflicts_with = "refresh_all")]
         #[arg(help = "Recompute named assets or keys and check downstream inputs: --refresh a,b", long_help = None)]
         refresh: Option<Vec<String>>,
-        /// Disable forced propagation. Changed input bytes still invalidate consumers.
+        /// Accepted for compatibility. Changed input bytes still invalidate consumers.
         #[arg(long, requires = "refresh")]
-        #[arg(help = "Disable forced refresh of consumers. Changed input bytes still count", long_help = None)]
+        #[arg(help = "Compatibility flag. Readers always check upstream bytes", long_help = None)]
         no_cascade: bool,
         /// Force re-materialize EVERY asset in the target's cone (nothing comes from cache)
         #[arg(long)]
@@ -840,13 +840,13 @@ pub(crate) enum Cli {
         #[arg(help = "Target(s), then optional files/directories; omit files to discover the project", long_help = None)]
         args: Vec<String>,
         /// Upstream assets to force re-materialize, as ONE comma-separated list
-        /// (`--refresh a,b`, not `--refresh a b`). Consumers check output bytes by default.
+        /// (`--refresh a,b`, not `--refresh a b`). Consumers check output bytes.
         #[arg(long, value_delimiter = ',', conflicts_with = "refresh_all")]
         #[arg(help = "Recompute named assets or keys and check downstream inputs: --refresh a,b", long_help = None)]
         refresh: Option<Vec<String>>,
-        /// Disable forced propagation. Changed input bytes still invalidate consumers.
+        /// Accepted for compatibility. Changed input bytes still invalidate consumers.
         #[arg(long, requires = "refresh")]
-        #[arg(help = "Disable forced refresh of consumers. Changed input bytes still count", long_help = None)]
+        #[arg(help = "Compatibility flag. Readers always check upstream bytes", long_help = None)]
         no_cascade: bool,
         /// Force re-materialize EVERY asset in the task's cone (nothing comes from cache)
         #[arg(long)]
@@ -1026,7 +1026,7 @@ pub(crate) enum Cli {
             default_missing_value = "",
             conflicts_with = "local"
         )]
-        #[arg(help = "Use a server (URL or configured); get/run execute its deployed code", long_help = None)]
+        #[arg(help = "Check a server by URL or configuration", long_help = None)]
         server: Option<String>,
         /// Check this machine only, without the configured server
         #[arg(long)]

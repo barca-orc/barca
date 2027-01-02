@@ -650,7 +650,7 @@ def test_a_server_started_after_the_lock_was_deleted_leaves_the_live_holders_que
     assert status(first, long_id) == "running"
     assert [r["run_id"] for r in queue(first)["queued"]] == [one_id]
     # The holder's socket is still the project's.
-    done = barca(project, "queue", "--json", env=_env())
+    done = barca(project, "queue", "--json", "--server=project", env=_env())
     assert done.returncode == 0, done.stderr
     assert [r["run_id"] for r in json.loads(done.stdout)["queued"]] == [one_id]
 
@@ -674,7 +674,7 @@ def test_the_server_that_takes_over_opens_the_project_socket(project, serve):
     wait_until(lambda: SOCKET in second.stderr, "the socket to open")
 
     def in_project(*args: str) -> dict:
-        done = barca(project, *args, "--json", env=_env())
+        done = barca(project, *args, "--json", "--server=project", env=_env())
         assert done.returncode == 0, (args, done.stderr)
         return json.loads(done.stdout)
 
@@ -686,7 +686,7 @@ def test_the_server_that_takes_over_opens_the_project_socket(project, serve):
     assert in_project("queue", "pause")["paused"] is True
     assert queue(second)["paused"] is True
     assert in_project("queue", "resume")["paused"] is False
-    done = barca(project, "cancel", long_id, env=_env())
+    done = barca(project, "cancel", long_id, "--server=project", env=_env())
     assert done.returncode == 0, done.stderr
     assert second.finished(long_id)["run"]["status"] == "cancelled"
     # It is the second server's own socket, removed when it stops.

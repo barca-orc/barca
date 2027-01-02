@@ -27,13 +27,13 @@ HEAD = "from barca import asset, partitions, partitions_from\n"
 STATIC = (
     HEAD
     + """
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def first(k: str) -> str:
     return k + "!"
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
 def third(k: str, s: list) -> str:
     return f"{k}: {sorted(s)}"
 """
@@ -43,16 +43,16 @@ def third(k: str, s: list) -> str:
 CHAINED = (
     HEAD
     + """
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> str:
     return k + "!"
-@asset(cutoff=False, partitions={"k": partitions_from(base)})
+@asset(cutoff=True, partitions={"k": partitions_from(base)})
 def first(k: str, base: str) -> str:
     return base
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(cutoff=False, partitions={"k": partitions_from(second)})
+@asset(cutoff=True, partitions={"k": partitions_from(second)})
 def third(k: str, second: list) -> str:
     return f"{k}: {sorted(second)}"
 """
@@ -62,16 +62,16 @@ def third(k: str, second: list) -> str:
 TWO_DIMS = (
     HEAD
     + """
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])})
 def first(k: str, day: str) -> str:
     return k + day + "!"
-@asset(cutoff=False,
+@asset(cutoff=True,
     partitions={"k": partitions(["a", "b", "c", "x", "y"]), "day": partitions(["d1", "d2"])},
     inputs={"value": first},
 )
 def second(k: str, day: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(cutoff=False,
+@asset(cutoff=True,
     partitions={"k": partitions(["a", "b", "c", "x", "y"]), "day": partitions(["d1", "d2"])},
     inputs={"s": second},
 )
@@ -85,16 +85,16 @@ def third(k: str, day: str, s: list) -> str:
 LATE = (
     HEAD
     + """
-@asset(cutoff=False)
+@asset(cutoff=True)
 def keys() -> list:
     return ["a", "b", "c", "x", "y"]
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def first(k: str) -> str:
     return k + "!"
-@asset(cutoff=False, partitions={"k": partitions_from(keys)}, inputs={"value": first})
+@asset(cutoff=True, partitions={"k": partitions_from(keys)}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(cutoff=False, partitions={"k": partitions_from(second)})
+@asset(cutoff=True, partitions={"k": partitions_from(second)})
 def third(k: str, second: list) -> str:
     return f"{k}: {sorted(second)}"
 """
@@ -105,16 +105,16 @@ def third(k: str, second: list) -> str:
 LATE_UPSTREAM = (
     HEAD
     + """
-@asset(cutoff=False)
+@asset(cutoff=True)
 def keys() -> list:
     return ["a", "b", "c"]
-@asset(cutoff=False, partitions={"k": partitions_from(keys)})
+@asset(cutoff=True, partitions={"k": partitions_from(keys)})
 def first(k: str) -> str:
     return k + "!"
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(cutoff=False, partitions={"k": partitions_from(second)})
+@asset(cutoff=True, partitions={"k": partitions_from(second)})
 def third(k: str, second: list) -> str:
     return f"{k}: {sorted(second)}"
 """
@@ -125,13 +125,13 @@ def third(k: str, second: list) -> str:
 BATCHED = (
     HEAD
     + """
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def first(k: str) -> str:
     return k + "!"
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first}, batch="all")
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"value": first}, batch="all")
 def second(k: list, value: dict) -> dict:
     return {key: v if isinstance(v, list) else [v] for key, v in value.items()}
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c", "x", "y"])}, inputs={"s": second})
 def third(k: str, s: list) -> str:
     return f"{k}: {sorted(s)}"
 """
@@ -160,8 +160,8 @@ ALIGNED = {
 CASES = [
     ("static", "k=a,x", ["first"], "2 steps outside the selection (first: 2 keys)", 2),
     ("static", "k=x", ["first"], "3 steps outside the selection (first: 3 keys)", 2),
-    ("chained", "k=a,x", ["base", "first"], "4 steps outside the selection", 4),
-    ("chained", "k=y", ["base", "first"], "6 steps outside the selection", 4),
+    ("chained", "k=a,x", ["base", "first"], "2 steps outside the selection", 2),
+    ("chained", "k=y", ["base", "first"], "3 steps outside the selection", 2),
     ("two_dims", "k=x", ["first"], "6 steps outside the selection (first: 6 keys)", 5),
     (
         "two_dims",
@@ -282,7 +282,12 @@ def test_a_key_the_upstream_lacks_is_computed_as_a_full_build_computes_it(
     assert report["status"] == "success", report
     check_selected(project, report, full[name], whole)
     if "late" not in name:  # a dry run cannot list keys that are known late
-        assert will_run(predicted) == will_run(report)
+        planned = will_run(predicted)
+        assert planned
+        assert planned == {key: will_run(report)[key] for key in planned}
+        assert {s["id"] for s in predicted["steps"] if s["action"] == "unknown"} == set(
+            will_run(report)
+        ) - set(planned)
     # Nothing is left to compute for those keys, and a full build computes only the rest.
     again = ok(project, *select, pool=pool)
     assert again["steps_executed"] == 0, again
@@ -301,7 +306,12 @@ def test_a_key_the_upstream_lacks_is_computed_as_a_full_build_computes_it(
     ran = will_run(report)
     assert not ran["pipeline.py:first"] and not ran.get("pipeline.py:base"), ran
     if "late" not in name:
-        assert will_run(predicted) == will_run(report)
+        planned = will_run(predicted)
+        assert planned
+        assert planned == {key: will_run(report)[key] for key in planned}
+        assert {s["id"] for s in predicted["steps"] if s["action"] == "unknown"} == set(
+            will_run(report)
+        ) - set(planned)
 
     # With some of it cached, the rest is counted, then run.
     project = write(tmp_path / "partly", name)

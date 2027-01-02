@@ -28,52 +28,52 @@ KEYS = ["a", "b", "c"]
 DAYS = ["x", "y"]
 
 
-@asset(cutoff=False, partitions={"k": partitions(KEYS)})
+@asset(cutoff=True, partitions={"k": partitions(KEYS)})
 def raw(k: str) -> int:
     return ord(k)
 
 
-@asset(cutoff=False, partitions={"k": partitions(KEYS), "d": partitions(DAYS)})
+@asset(cutoff=True, partitions={"k": partitions(KEYS), "d": partitions(DAYS)})
 def grid(k: str, d: str) -> str:
     return k + d
 
 
 # (a) the same dimension, the same keys
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
 def same_keys(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
 # (b) the same dimension, other keys: one that raw has and one that it lacks, then none it has
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "q"])})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "q"])})
 def other_keys(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["p", "q"])})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["p", "q"])})
 def no_shared_key(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
 # (c) another dimension
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"d": partitions(DAYS)})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"d": partitions(DAYS)})
 def other_dimension(d: str, allraw: list) -> list:
     return [d, allraw]
 
 
 # (d) an unpartitioned reader
-@asset(cutoff=False, inputs={"allraw": collect(raw)})
+@asset(cutoff=True, inputs={"allraw": collect(raw)})
 def unpartitioned(allraw: list) -> list:
     return allraw
 
 
 # (e) two dimensions collected by one, and one by two
-@asset(cutoff=False, inputs={"allgrid": collect(grid)}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=True, inputs={"allgrid": collect(grid)}, partitions={"k": partitions(KEYS)})
 def two_by_one(k: str, allgrid: list) -> list:
     return [k, allgrid]
 
 
-@asset(cutoff=False,
+@asset(cutoff=True,
     inputs={"allraw": collect(raw)},
     partitions={"k": partitions(KEYS), "d": partitions(DAYS)},
 )
@@ -82,23 +82,23 @@ def one_by_two(k: str, d: str, allraw: list) -> list:
 
 
 # (f) collect() beside a key-for-key input of the same upstream
-@asset(cutoff=False, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=True, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)})
 def both(k: str, own: int, allraw: list) -> list:
     return [k, own, allraw]
 
 
 # (g) under batch=: the list once per call, not a dict of the call's keys
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
 def batched(k: list, allraw: list) -> dict:
     return {key: [key, allraw] for key in k}
 
 
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch="all")
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch="all")
 def batched_all(k: list, allraw: list) -> dict:
     return {key: [key, allraw] for key in k}
 
 
-@asset(cutoff=False, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
+@asset(cutoff=True, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions(KEYS)}, batch=2)
 def batched_both(k: list, own: dict, allraw: list) -> dict:
     return {key: [key, own[key], allraw] for key in k}
 """
@@ -191,29 +191,29 @@ def versions() -> tuple[bool, dict]:
     return True, json.loads(VERSIONS.read_text())
 
 
-@asset(cutoff=False, partitions={"k": partitions_from(versions)})
+@asset(cutoff=True, partitions={"k": partitions_from(versions)})
 def raw(k: str, versions: int) -> str:
     return f"{k}{versions}"
 
 
-@asset(cutoff=False, inputs={"own": raw}, partitions={"k": partitions_from(versions)})
+@asset(cutoff=True, inputs={"own": raw}, partitions={"k": partitions_from(versions)})
 def each(k: str, own: str) -> str:
     return own
 
 
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
 def whole(k: str, allraw: list) -> list:
     return [k, allraw]
 
 
-@asset(cutoff=False, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
+@asset(cutoff=True, inputs={"own": raw, "allraw": collect(raw)}, partitions={"k": partitions_from(versions)})
 def both(k: str, own: str, allraw: list) -> list:
     return [own, allraw]
 
 
 # Its keys are those of what it collects: `partitions_from(raw)` passes the key's own value
 # as `raw`, and the collect() beside it is still the list.
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(raw)})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions_from(raw)})
 def mirrored(k: str, raw: str, allraw: list) -> list:
     return [raw, allraw]
 """
@@ -231,7 +231,7 @@ def keyed(tmp_path, pool):
 @pytest.mark.parametrize("pool", POOLS)
 def test_a_change_of_one_upstream_key_reruns_every_key_that_collects_it(tmp_path, pool):
     """Every key of what a `collect()` reads is part of the run hash of each key that reads
-    it. `--dry-run`, decided holding every key and in windows of two, says what the run does."""
+    it. `--dry-run`, decided holding every key and in windows of two, can decide the sensor and raw keys."""
     keyed(tmp_path, pool)
     (tmp_path / "versions.json").write_text(json.dumps({"a": 1, "b": 2, "c": 1}))
     every = ["k=a", "k=b", "k=c"]
@@ -253,7 +253,12 @@ def test_a_change_of_one_upstream_key_reruns_every_key_that_collects_it(tmp_path
             "--poll-sensors",
             env={"BARCA_TEST_PREDICT_WINDOW": window},
         )
-        assert will_run(predicted) == expected, f"window {window}"
+        assert will_run(predicted) == dict.fromkeys(expected, True) | {"raw": ["k=b"]}, window
+        assert all(
+            s["reason"] == "cutoff_pending"
+            for s in predicted["steps"]
+            if s["id"].split(":")[-1] not in {"versions", "raw"}
+        )
     done = run(tmp_path, pool, "get", "pipeline.py")
     assert will_run(done) == expected
     assert done["steps_executed"] == 1 + 1 + 1 + 3 + 3 + 3
@@ -279,24 +284,17 @@ def test_a_change_of_one_upstream_key_reruns_every_key_that_collects_it(tmp_path
 
 
 @pytest.mark.parametrize("pool", POOLS)
-def test_a_refresh_of_one_upstream_key_cascades_to_every_key_that_collects_it(project, pool):
+def test_a_refresh_of_one_upstream_key_reuses_readers_when_bytes_match(project, pool):
     assert run(project, pool, "get", "pipeline.py")["steps_executed"] == STEPS
-    every = ["k=a", "k=b", "k=c"]
-    expected = {
-        "raw": ["k=b"],
-        "same_keys": every,
-        "other_keys": ["k=a", "k=q"],
-        "no_shared_key": ["k=p", "k=q"],
-        "other_dimension": ["d=x", "d=y"],
-        "unpartitioned": True,
-        "one_by_two": sorted(EXPECTED["one_by_two"]),
-        "both": every,
-        "batched": every,
-        "batched_all": every,
-        "batched_both": every,
-    }
+    expected = {"raw": ["k=b"]}
     refresh = ("get", "pipeline.py", "--refresh", "raw[k=b]")
-    assert will_run(run(project, pool, *refresh, "--dry-run")) == expected
+    prediction = run(project, pool, *refresh, "--dry-run")
+    assert will_run(prediction)["raw"] == ["k=b"]
+    assert all(
+        s["action"] in ("cached", "unknown")
+        for s in prediction["steps"]
+        if not s["id"].endswith(":raw")
+    )
     done = run(project, pool, *refresh)
     assert will_run(done) == expected
     assert done["steps_executed"] == sum(
@@ -338,17 +336,17 @@ ADDED = """
 from barca import asset, collect, partitions
 
 
-@asset(cutoff=False, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def raw(k: str) -> int:
     return ord(k)
 
 
-@asset(cutoff=False, inputs={"own": raw}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, inputs={"own": raw}, partitions={"k": partitions(["a", "b", "c"])})
 def each(k: str, own: int) -> int:
     return own
 
 
-@asset(cutoff=False, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, inputs={"allraw": collect(raw)}, partitions={"k": partitions(["a", "b", "c"])})
 def whole(k: str, allraw: list) -> list:
     return [k, allraw]
 """
@@ -370,12 +368,15 @@ def test_status_the_dry_run_and_the_run_agree_when_what_is_collected_gains_a_key
     assert proc.returncode == 0, proc.stderr
     nodes = {node["id"].split(":")[-1]: node for node in json.loads(proc.stdout)["nodes"]}
     assert nodes["raw"]["partitions"]["missing_keys"] == ["k=d"]
-    assert nodes["whole"]["cache"]["state"] == "stale"
-    assert nodes["whole"]["partitions"]["missing_keys"] == every
-    assert nodes["each"]["cache"]["state"] == "cached"
+    for reader in ("whole", "each"):
+        assert nodes[reader]["cache"]["reason"] == "cutoff_pending"
 
     expected = {"raw": ["k=d"], "whole": every}
-    assert will_run(run(tmp_path, pool, "get", "pipeline.py", "--dry-run")) == expected
+    assert will_run(run(tmp_path, pool, "get", "pipeline.py", "--dry-run")) == {
+        "raw": ["k=d"],
+        "whole": True,
+        "each": True,
+    }
     done = run(tmp_path, pool, "get", "pipeline.py")
     assert will_run(done) == expected
     assert done["steps_executed"] == 4

@@ -228,7 +228,7 @@ barca evaluate validated pipeline.py --given raw_form=@form.json --given blocked
 
 By default, a configured server (`BARCA_SERVER` or `[server] url`) receives the supplied
 values and evaluates them against its deployed code. Files are optional. Without a URL,
-the command uses the project server socket if available. Use `--local` or Python
+the command runs locally. Select the socket with `--server=project`. Use `--local` or Python
 `server=False` to keep all supplied values on this machine and bypass both routes. A server that does not report `capabilities.evaluate` in
 `GET /health` (an older barca) is refused before anything is sent.
 

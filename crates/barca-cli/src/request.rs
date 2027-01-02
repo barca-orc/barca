@@ -1124,7 +1124,7 @@ fn queue_place(
             format!(
                 "error: --queue places a run in a barca server's run queue, and this `barca \
                  {sub}` runs on this machine, where a run starts at once\nRun it on a server \
-                 (--server, or in the project a `barca serve` is running in, without --local), \
+                 (--server URL or --server=project), \
                  or leave out --queue (barca docs serve-ops)."
             ),
         )),

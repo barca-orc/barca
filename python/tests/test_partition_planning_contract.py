@@ -31,16 +31,16 @@ def test_cold_warm_reports_and_plan_use_execution_pool(tmp_path):
 from pathlib import Path
 Path("imported").touch()
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def seed(): return 1
 
-@asset(cutoff=False, inputs={{"seed": seed}}, partitions={{"k": partitions({keys!r})}})
+@asset(cutoff=True, inputs={{"seed": seed}}, partitions={{"k": partitions({keys!r})}})
 def part(k, seed): return {{"k": k}}
 
-@asset(cutoff=False, inputs={{"part": part}}, partitions={{"k": partitions({keys!r})}})
+@asset(cutoff=True, inputs={{"part": part}}, partitions={{"k": partitions({keys!r})}})
 def double(k, part): return {{"k": k}}
 
-@asset(cutoff=False, inputs={{"parts": collect(part), "doubles": collect(double)}})
+@asset(cutoff=True, inputs={{"parts": collect(part), "doubles": collect(double)}})
 def total(parts, doubles): return len(parts) + len(doubles)
 """
     previews = []
@@ -62,12 +62,13 @@ def total(parts, doubles): return len(parts) + len(doubles)
         assert first["steps_executed"] == 62
         assert first["final_output"] == 60
         expected = [f"k=k{i:02}" for i in range(20)]
-        for report in (cold, first):
+        assert [s["reason"] for s in cold["steps"][1:]] == ["cutoff_pending"] * 3
+        for report in (first,):
             by = {step["id"].rsplit(":", 1)[-1]: step for step in report["steps"]}
             for name in ("part", "double"):
                 assert by[name]["partitions"]["will_run_keys"] == expected
                 assert by[name]["partitions"]["will_run"] == 30
-        previews.append([s["partitions"] for s in cold["steps"] if "partitions" in s])
+        previews.append([s["partitions"] for s in first["steps"] if "partitions" in s])
         warnings.append(cold["warnings"])
         assert cold["warnings"] == plan["warnings"] == first["warnings"]
         assert [(w["node"], w["param"]) for w in cold["warnings"]] == sorted(
@@ -118,10 +119,10 @@ def test_mixed_dimensions_fail_before_import_or_run(tmp_path, command, dimension
 from pathlib import Path
 Path("imported").touch()
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def keys(): return ["x"]
 
-@asset(cutoff=False, partitions={{"k": partitions_from(keys), "tier": {dimension}}})
+@asset(cutoff=True, partitions={{"k": partitions_from(keys), "tier": {dimension}}})
 def mixed(k, tier): return k + tier
 
 @task(inputs={{"values": collect(mixed)}})
@@ -152,10 +153,10 @@ def test_complete_hash_boundary_preserves_bracketed_source_paths(tmp_path, pool,
         """from barca import asset, task
 from pathlib import Path
 Path("imported").touch()
-@asset(cutoff=False)
+@asset(cutoff=True)
 def producer() -> int:
     return 41
-@asset(cutoff=False, inputs={"value": producer})
+@asset(cutoff=True, inputs={"value": producer})
 def answer(value: int) -> int:
     return value + 1
 @task(inputs={"value": answer})
@@ -164,7 +165,8 @@ def publish(value: int) -> None:
 """
     )
     cold = result(tmp_path, pool, "get", "answer", file, "--dry-run")
-    assert cold["summary"]["will_run"] == 2
+    assert cold["summary"]["will_run"] == 1
+    assert cold["summary"]["unknown"] == 1
     assert not (tmp_path / "imported").exists()
     first = result(tmp_path, pool, "get", "answer", file)
     assert first["final_output"] == 42

@@ -20,7 +20,7 @@ PIPELINE = """
 from barca import Manual, Schedule, asset, collect, partitions, sensor, task
 
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def src() -> dict:
     return {"n": 1}
 
@@ -160,12 +160,12 @@ def test_a_failed_agent_run_names_the_step_and_does_not_say_done(project):
     )
 
 
-def test_warnings_are_lowercase(project):
+def test_no_stale_warning_for_unchanged_bytes(project):
     assert barca_cli(project, "get", "total", "pipeline.py", "--json").returncode == 0
     proc = barca_cli(
         project, "get", "total", "pipeline.py", "--json", "--refresh", "src", "--no-cascade"
     )
-    assert "[barca] warning: " in proc.stderr
+    assert "[barca] warning: " not in proc.stderr
     assert "[barca] Warning" not in proc.stderr
 
 

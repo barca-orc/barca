@@ -808,7 +808,7 @@ pub(crate) fn record_output(
     display_id: &str,
     content_hash: Option<&String>,
 ) {
-    let base = display_id.split('[').next().unwrap_or(display_id);
+    let base = barca_model::names::base_id(display_id);
     if let Some(h) = content_hash
         && folds_output(dag, base)
     {
@@ -827,7 +827,7 @@ pub(crate) fn sensor_inputs<'a>(
     let mut out: Vec<&str> = step
         .inputs
         .values()
-        .map(|up| up.split('[').next().unwrap_or(up))
+        .map(|up| barca_model::names::base_id(up))
         .chain(step.keyed.direct().map(|ks| ks.source_id.as_str()))
         .filter(|up| {
             dag.get_node(up)
@@ -1058,7 +1058,7 @@ pub fn cone_keys(dag: &Dag, phases: &[Phase]) -> Vec<(String, String)> {
                 || step
                     .inputs
                     .values()
-                    .any(|up| unknown.contains(up.split('[').next().unwrap_or(up)));
+                    .any(|up| unknown.contains(barca_model::names::base_id(up)));
             if blocked {
                 unknown.insert(base.to_string());
                 continue;
@@ -1493,7 +1493,7 @@ fn stale_refresh_root(
     }
     let (_, key) = barca_model::model::PartitionKey::parse_from_id(display);
     let root_for = |id: &str| {
-        let base = id.split('[').next().unwrap_or(id);
+        let base = barca_model::names::base_id(id);
         state
             .cascade_roots
             .get(id)
@@ -1508,7 +1508,7 @@ fn stale_refresh_root(
             .cloned()
     };
     step.reads().find_map(|(up, whole)| {
-        let up_base = up.split('[').next().unwrap_or(up);
+        let up_base = barca_model::names::base_id(up);
         if is_cutoff(dag, up_base) {
             return None;
         }
@@ -1591,7 +1591,7 @@ fn refresh_reason(
                 return None;
             }
             step.reads().find_map(|(up, whole)| {
-                let up_base = up.split('[').next().unwrap_or(up);
+                let up_base = barca_model::names::base_id(up);
                 if is_cutoff(dag, up_base) {
                     return None;
                 }
@@ -1813,7 +1813,7 @@ async fn task_up_to_date(
         return None;
     }
     for up in step.inputs.values() {
-        let up_base = up.split('[').next().unwrap_or(up);
+        let up_base = barca_model::names::base_id(up);
         if dag.get_node(up_base).map(|n| n.kind()) != Some(barca_model::NodeKind::Task) {
             continue;
         }

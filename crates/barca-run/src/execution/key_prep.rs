@@ -825,7 +825,7 @@ def first(k: str) -> str:
 @sensor(partitions={"k": partitions(KEYS)})
 def second(k: str) -> str:
     return k
-@asset(cutoff=False, partitions={"k": partitions(KEYS)}, inputs={"a": first, "b": second})
+@asset(cutoff=True, partitions={"k": partitions(KEYS)}, inputs={"a": first, "b": second})
 def reader(k: str, a: str, b: str) -> str:
     return a + b
 @asset(partitions={"k": partitions(KEYS)}, inputs={"value": reader})
@@ -836,11 +836,15 @@ def tail(k: str, value: str) -> str:
         fixture_with(SOURCE)
     }
     fn fixture_with(source: &str) -> (Dag, Vec<Phase>) {
-        let nodes = barca_python::parse::extract_nodes(
+        let mut nodes = barca_python::parse::extract_nodes(
             &source.replace("partitions(KEYS)", "partitions([\"a\", \"b\", \"c\"] )"),
             "t.py",
         )
         .unwrap();
+        // A synthetic same-phase plan exercises window readiness independently of parsing.
+        for node in &mut nodes {
+            node.cutoff = false;
+        }
         let dag = barca_python::link::build(&nodes).unwrap();
         let plan = barca_compile::planner::plan_from_dag(
             &dag,
@@ -946,7 +950,7 @@ def tail(k: str, value: str) -> str:
 
     #[test]
     fn ordinary_partition_domains_use_preparation_windows_too() {
-        let source = SOURCE.replace("@sensor(", "@asset(cutoff=False, ");
+        let source = SOURCE.replace("@sensor(", "@asset(cutoff=True, ");
         let (dag, phases) = fixture_with(&source);
         let keyed = KeyPrep::new(&dag, &phases, &Default::default(), 2, |_| true);
         for base in ["t.py:first", "t.py:second", "t.py:reader", "t.py:tail"] {

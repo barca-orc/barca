@@ -19,7 +19,7 @@ barca get [target[,target...]] [file.py|dir/ ...]
 | Flag | Meaning |
 |---|---|
 | `--refresh a,b` | Recompute the named assets (one comma-separated list). By default consumers run when their input bytes change. The target itself may be named. |
-| `--no-cascade` | With `--refresh`: recompute only the named assets. Normal cache checks still apply. Changed input bytes invalidate consumers. With `cutoff=False` a consumer can stay cached and trigger a warning. |
+| `--no-cascade` | With `--refresh`: recompute only the named assets. Normal cache checks still apply. Changed input bytes invalidate consumers. |
 | `--refresh-all` | Recompute every asset in the target's cone. |
 | `--dry-run` | Report each step as cached or to run, and why, without running or writing anything. |
 | `--poll-sensors` | With `--dry-run`: run the sensors and predict with what they return; nothing is recorded. Experimental. |

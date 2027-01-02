@@ -1389,19 +1389,19 @@ def test_sql_topic_health_queries(binary, topics, tmp_path):
         def same_gap(gap_seconds: int, minutes: range) -> None:
             """`gap_seconds` is read at the start of the clock's minute (`barca docs
             status-fields`, "Root"), and each `barca sql` reads the clock itself. Two answers
-            from the same minute are equal; with minutes between them, each of the four nodes
+            from the same minute are equal; with minutes between them, each of the two nodes with known gaps
             (all `unbounded`: nothing brings them closer to fresh) is 60 seconds further behind
             per minute. Nothing else may differ."""
             later = gap_seconds - total["gap_seconds"]
-            assert later in {4 * 60 * (m - t) for m in minutes for t in total_minutes}, (
+            assert later in {2 * 60 * (m - t) for m in minutes for t in total_minutes}, (
                 gap_seconds,
                 total,
             )
 
         ((total,), total_minutes) = asked(gap)
         assert (total["not_fresh"], total["unbounded"]) == (4, 4), total
-        # Four nodes, each out of date for the hour since the file was written.
-        assert 4 * 3500 <= total["gap_seconds"] <= 4 * 3700, total
+        # Two roots have measurable gaps. The other two await their inputs.
+        assert 2 * 3500 <= total["gap_seconds"] <= 2 * 3700, total
 
         ((file,), file_minutes) = asked(by_file)
         assert (file["file"], file["not_fresh"]) == ("pipeline.py", 4), file
@@ -1427,8 +1427,6 @@ def test_sql_topic_health_queries(binary, topics, tmp_path):
         unrefreshed = rows(no_path)
         assert [(r["name"], r["health"], r["root_node"]) for r in unrefreshed] == [
             ("ledger", "never_run", "pipeline.py:ledger"),
-            ("reviewed", "never_run", "pipeline.py:reviewed"),
-            ("totals", "never_run", "pipeline.py:ledger"),
         ], unrefreshed
         assert all(r["stale_since"] for r in unrefreshed), unrefreshed
 

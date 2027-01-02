@@ -17,7 +17,7 @@ Options:
           Use a separate cache and history for this environment
 
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Check a server by URL or configuration
 
       --local
           Use independent local state; ignore the configured server

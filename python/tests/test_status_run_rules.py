@@ -33,7 +33,7 @@ def baseline(n: int) -> dict:
     return {"n": n}
 
 
-@asset(cutoff=False, inputs={"base": baseline})
+@asset(cutoff=True, inputs={"base": baseline})
 def direct(base: dict) -> dict:
     return base
 
@@ -53,7 +53,7 @@ def after_gate(g: dict) -> dict:
     return g
 
 
-@asset(cutoff=False, inputs={"n": feed})
+@asset(cutoff=True, inputs={"n": feed})
 def plain(n: int) -> dict:
     return {"n": n}
 
@@ -145,10 +145,14 @@ def test_below_a_stale_manual_node_status_says_what_a_run_finds(project):
     for name in ("direct", "gate"):
         cache = nodes[name]["cache"]
         assert (cache["state"], cache["reason"]) == ("stale", "changed"), (name, cache)
-    assert nodes["below"]["cache"]["reason"] == "upstream_stale", nodes["below"]
+    assert nodes["below"]["cache"]["reason"] == "cutoff_pending", nodes["below"]
     assert nodes["after_gate"]["cache"]["reason"] == "cutoff_pending", nodes["after_gate"]
     dry = _steps(project, "below", "--dry-run")
-    assert [dry[n]["action"] for n in ("baseline", "direct", "below")] == ["cached", "run", "run"]
+    assert [dry[n]["action"] for n in ("baseline", "direct", "below")] == [
+        "cached",
+        "run",
+        "unknown",
+    ]
     assert _steps(project, "after_gate", "--dry-run")["after_gate"]["action"] == "unknown"
     ran = _steps(project, "below")
     assert [ran[n]["status"] for n in ("direct", "below")] == ["ran", "ran"], ran
@@ -196,8 +200,8 @@ def test_below_a_pinned_asset_status_says_what_a_run_finds(project):
     # Unpinned, it is an asset like any other again.
     _ok(barca(project, "unpin", "plain", "pipeline.py", "--json"))
     nodes = _status(project)
-    assert nodes["under_plain"]["cache"]["reason"] == "upstream_stale", nodes["under_plain"]
-    assert _steps(project, "under_plain", "--dry-run")["under_plain"]["action"] == "run"
+    assert nodes["under_plain"]["cache"]["reason"] == "cutoff_pending", nodes["under_plain"]
+    assert _steps(project, "under_plain", "--dry-run")["under_plain"]["action"] == "unknown"
 
 
 def test_status_agrees_with_what_each_tick_records(project, serve):
@@ -243,11 +247,11 @@ def test_status_agrees_with_what_each_tick_records(project, serve):
 
     nodes = wait_until(paused, "a tick to read the paused node as it is")
     cache = nodes["under_plain"]["cache"]
-    assert (cache["state"], cache["reason"]) == ("stale", "upstream_stale"), cache
-    served_dry = _steps(project, "under_plain", "--dry-run")
+    assert (cache["state"], cache["reason"]) == ("unknown", "cutoff_pending"), cache
+    served_dry = _steps(project, "under_plain", "--dry-run", "--server=project")
     assert [served_dry[n]["action"] for n in ("plain", "under_plain")] == [
         "cached",
         "cached",
     ], served_dry
     dry = _steps(project, "under_plain", "--dry-run", "--local")
-    assert [dry[n]["action"] for n in ("plain", "under_plain")] == ["run", "run"], dry
+    assert [dry[n]["action"] for n in ("plain", "under_plain")] == ["run", "unknown"], dry

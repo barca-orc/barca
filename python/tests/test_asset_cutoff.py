@@ -261,31 +261,15 @@ def test_refresh_of_a_cutoff_asset_stops_the_cascade_at_its_bytes(project):
     assert keys_run(calls(project), "billed") == len(CUSTOMERS)
 
 
-def test_turning_cutoff_on_reruns_what_reads_it_once(tmp_path):
+def test_run_hash_opt_out_is_rejected(tmp_path):
+    from barca import asset
+
     (tmp_path / "pipeline.py").write_text(source(cutoff=False))
-    set_rate(tmp_path, 0.91)
-    set_regions(tmp_path, {"emea": 10, "apac": 20})
-    get(tmp_path, "summary")
-    calls(tmp_path)
-
-    # Without cutoff, a rerun of `rates` with the same bytes reruns every key.
-    set_rate(tmp_path, 0.93)
-    get(tmp_path, "summary")
-    assert keys_run(calls(tmp_path), "billed") == len(CUSTOMERS)
-
-    # Turned on: `rates` itself stays cached (cutoff is not part of its run hash), and what reads
-    # it reruns once, since its run hash now folds in the bytes.
-    (tmp_path / "pipeline.py").write_text(source(cutoff=True))
-    get(tmp_path, "summary")
-    lines = calls(tmp_path)
-    assert "rates" not in lines
-    assert keys_run(lines, "billed") == len(CUSTOMERS)
-
-    get(tmp_path, "summary")
-    assert calls(tmp_path) == []
-    set_rate(tmp_path, 0.94)
-    get(tmp_path, "summary")
-    assert calls(tmp_path) == ["rates"]
+    proc = run(tmp_path, "get", "summary", "pipeline.py")
+    assert proc.returncode == 2
+    assert "cutoff=False is no longer supported" in proc.stderr
+    with pytest.raises(ValueError, match="remove cutoff"):
+        asset(cutoff=False)
 
 
 def test_cutoff_must_be_a_boolean_literal(tmp_path):
@@ -294,7 +278,7 @@ def test_cutoff_must_be_a_boolean_literal(tmp_path):
     )
     proc = run(tmp_path, "get", "a", "pipeline.py")
     assert proc.returncode == 2, proc.stderr
-    assert "cutoff= must be True or False" in proc.stderr
+    assert "cutoff= must be True" in proc.stderr
 
 
 def test_with_a_server_a_cutoff_consumer_is_a_ledger_hit(tmp_path):

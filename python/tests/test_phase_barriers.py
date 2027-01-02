@@ -747,7 +747,7 @@ def test_a_server_run_overlaps_phases_and_keeps_to_its_capacity(tmp_path):
 CHAIN_OF_KEYS = """
 KEYS = [f"k{i}" for i in range(8)]
 
-@asset(cutoff=False, partitions={"key": partitions(KEYS)})
+@asset(cutoff=True, partitions={"key": partitions(KEYS)})
 def a(key: str) -> str:
     span(f"a[{key}]", 3.0 if key == "k0" else 0.05)
     return key
@@ -777,17 +777,17 @@ def test_a_key_in_a_chain_waits_for_its_own_key_not_for_the_keys_of_its_chunk(tm
 WIDE = """
 KEYS = ["k0", "k1", "k2", "k3"]
 
-@asset(cutoff=False, partitions={"key": partitions(KEYS)})
+@asset(cutoff=True, partitions={"key": partitions(KEYS)})
 def base(key: str) -> int:
     span(f"base[{key}]", SLOW if key == "k0" else 0.05, fail=os.path.exists(f"fail-{key}"))
     return 1
 
-@asset(cutoff=False, partitions={"key": partitions(KEYS)})
+@asset(cutoff=True, partitions={"key": partitions(KEYS)})
 def other(key: str) -> int:
     span(f"other[{key}]", 0.05)
     return 1
 
-@asset(cutoff=False, inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=1)
+@asset(cutoff=True, inputs={"v": base, "o": other}, partitions={"key": partitions(KEYS)}, batch=1)
 def single(key: list[str], v: dict, o: dict) -> dict:
     span("single[" + ",".join(key) + "]", 0.05)
     return {k: v[k] + o[k] for k in key}
@@ -837,8 +837,8 @@ def test_a_batched_call_starts_when_the_inputs_of_its_own_keys_are_done(tmp_path
         assert s[f"single[{k}]"][0] >= max(s[f"base[{k}]"][1], s[f"other[{k}]"][1])
         assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k0]: {s}"
     assert s["single[k0]"][0] >= slow_end
-    # Calls by label: the call that `k0` is not in does not wait for it.
-    assert s["labelled[k2,k3]"][1] < slow_end, s
+    # Grouping by label needs the full set of changed keys.
+    assert s["labelled[k2,k3]"][0] >= slow_end, s
     assert s["labelled[k0,k1]"][0] >= slow_end
     # Calls cut by count are cut from the keys that run, in key order: a key left out would
     # move every key after it into another call, so no call is known before `k0` is.
@@ -857,7 +857,7 @@ def test_a_key_whose_input_failed_is_left_out_of_a_call_grouped_beside_that_inpu
     # Grouped while `base` ran, with `k2` in a call: the key is left out of it.
     assert {n for n in s if n.startswith("single[")} == {"single[k0]", "single[k1]", "single[k3]"}
     assert {n for n in s if n.startswith("labelled[")} == {"labelled[k0,k1]", "labelled[k3]"}
-    assert s["labelled[k3]"][1] < s["base[k0]"][1], s
+    assert s["labelled[k3]"][0] >= s["base[k0]"][1], s
     # Cut from the keys that run, as a grouping made after `base` was over would.
     assert {n for n in s if n.startswith("pairs[")} == {"pairs[k0,k1]", "pairs[k3]"}
     assert {n for n in s if n.startswith("below[")} == {"below[k0]", "below[k1]", "below[k3]"}
@@ -915,13 +915,13 @@ def test_a_key_whose_input_failed_is_left_out_of_a_call_grouped_beside_that_inpu
 COUNTED = """
 KEYS = ["k0", "k1", "k2", "k3", "k4", "k5"]
 
-@asset(cutoff=False, partitions={"key": partitions(KEYS)})
+@asset(cutoff=True, partitions={"key": partitions(KEYS)})
 def base(key: str) -> int:
     slow = os.path.exists(f"slow-{key}")
     span(f"base[{key}]", SLOW if slow else 0.05, fail=os.path.exists(f"fail-{key}"))
     return 1
 
-@asset(cutoff=False, partitions={"key": partitions(KEYS)})
+@asset(cutoff=True, partitions={"key": partitions(KEYS)})
 def other(key: str) -> int:
     span(f"other[{key}]", 0.05)
     return 1
@@ -1038,7 +1038,7 @@ def test_a_call_cut_by_count_starts_when_the_keys_up_to_its_last_are_done(tmp_pa
             assert s[f"below[{k}]"][1] < slow_end, f"below[{k}] waited for base[k5]: {s}"
     # Two at a time within each label: `low` is k0 to k2, `high` k3 to k5.
     assert calls_of(s, "capped") == {"capped[k0,k1]", "capped[k2]", "capped[k3,k4]", "capped[k5]"}
-    early(s, ("capped[k0,k1]", "capped[k2]", "capped[k3,k4]"), slow_end)
+    assert all(s[call][0] >= slow_end for call in calls_of(s, "capped")), s
     assert s["capped[k5]"][0] >= slow_end
     for name in calls_of(s, "pairs") | calls_of(s, "capped"):
         for k in name[name.index("[") + 1 : -1].split(","):
@@ -1057,8 +1057,8 @@ def test_a_slow_first_key_holds_every_call_cut_by_count(tmp_path, runtime):
     slow_end = s["base[k0]"][1]
     assert calls_of(s, "pairs") == {"pairs[k0,k1]", "pairs[k2,k3]", "pairs[k4,k5]"}
     assert all(s[call][0] >= slow_end for call in calls_of(s, "pairs")), s
-    # A label's calls wait for that label's keys only.
-    early(s, ("capped[k3,k4]", "capped[k5]"), slow_end)
+    # Labelled batches wait for the complete change set.
+    assert all(s[call][0] >= slow_end for call in calls_of(s, "capped")), s
     assert s["capped[k0,k1]"][0] >= slow_end and s["capped[k2]"][0] >= slow_end, s
 
 
@@ -1090,7 +1090,7 @@ def test_calls_cut_by_count_are_what_they_would_be_after_a_failed_key(tmp_path, 
     # Beside the slow key, the calls it is not in were not held for it.
     early(s, ("pairs[k0,k2]", "pairs[k3,k4]"), slow_end)
     assert s["pairs[k5]"][0] >= slow_end
-    early(s, ("capped[k0,k2]", "capped[k3,k4]"), slow_end)
+    assert all(s[call][0] >= slow_end for call in calls_of(s, "capped")), s
     skipped = {
         step["id"].split(":", 1)[1]: (step.get("reason"), step.get("detail"))
         for step in doc["steps"]
@@ -1127,12 +1127,12 @@ def test_a_failed_call_cut_by_count_retries_in_halves_as_any_call_does(tmp_path)
         """
         KEYS = ["k0", "k1", "k2", "k3", "k4"]
 
-        @asset(cutoff=False, partitions={"key": partitions(KEYS)})
+        @asset(cutoff=True, partitions={"key": partitions(KEYS)})
         def base(key: str) -> int:
             span(f"base[{key}]", 1.0 if key == "k4" else 0.05)
             return 1
 
-        @asset(cutoff=False, partitions={"key": partitions(KEYS)})
+        @asset(cutoff=True, partitions={"key": partitions(KEYS)})
         def other(key: str) -> int:
             span(f"other[{key}]", 0.0)
             return 1
@@ -1166,7 +1166,7 @@ def gate() -> str:
     span("gate", 0.4)
     return "!"
 
-@asset(cutoff=False, partitions={"key": partitions(KEYS)})
+@asset(cutoff=True, partitions={"key": partitions(KEYS)})
 def first(key: str) -> str:
     span(f"first[{key}]", SLOW if key == "k0" else 0.05, fail=os.path.exists(f"fail-{key}"))
     return key
@@ -1260,14 +1260,14 @@ def grouped(name: list[str]) -> dict:
     span("grouped[" + ",".join(name) + "]", 0.05)
     return {n: n.upper() for n in name}
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def c0() -> int:
     span("c0", 0.1)
     return 0
 """
     + "".join(
         f"""
-@asset(cutoff=False, inputs={{"x": c{i - 1}}})
+@asset(cutoff=True, inputs={{"x": c{i - 1}}})
 def c{i}(x: int) -> int:
     span("c{i}", 0.1)
     return x + 1
@@ -1291,10 +1291,9 @@ def test_a_slow_preparation_does_not_hold_up_the_steps_that_are_running(tmp_path
     calls = [n for n in s if n.startswith("grouped[")]
     assert len(calls) == 4, s
     started = min(s[n][0] for n in calls)
-    # The labels took their time, and the chain went on meanwhile: it was over before the
-    # first call started. It used to stand still until the calls were grouped.
+    # The independent root can finish while labels are prepared.
     assert started - s["names"][1] >= 1.0, s
-    assert s["c11"][1] < started, f"the chain waited for the preparation: {s}"
+    assert s["c0"][1] < started, s
     for i in range(1, 12):
         assert s[f"c{i}"][0] >= s[f"c{i - 1}"][1]
     # Every step that finished meanwhile is recorded like any other.

@@ -66,8 +66,6 @@ barca get total pipeline.py --refresh-all         # recompute an asset's whole c
 
 - `--refresh a b` is an error that tells you to write `--refresh a,b`.
 - By default, downstream consumers run when the refreshed output bytes change.
-  With `cutoff=False`, a forced refresh propagates across the edge unless you use
-  `--no-cascade`, which can leave stale data and trigger a warning.
 - `get` and `run` take the same `--refresh`, `--no-cascade` and `--refresh-all`.
   In Python, force a full refresh with `refresh_all=True`.
 - Data that changes in place (a blob overwritten at the same path): an asset that reads a

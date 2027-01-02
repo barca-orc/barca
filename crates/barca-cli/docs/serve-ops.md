@@ -12,12 +12,11 @@ The server listens on a Unix socket in its project, `.barca/serve.sock`, beside 
 database, and says so when it starts:
 
 ```
-[barca] project socket .barca/serve.sock (barca commands in this project use this server; --local runs them here)
+[barca] project socket .barca/serve.sock (use --server=project to select this server)
 ```
 
-A `barca` command run in that directory (by an operator over SSH, a cron job, a deploy script)
-goes to the server through it: `get` and `run` join the run queue below, `status`, `history`,
-`logs` and the rest are answered by the server, and `gc` runs inside it. The socket is
+Use `--server=project` to send a command there. A plain command without a configured
+server runs locally, even in this directory. The socket is
 owner-only (mode `0600`) and asks no token, so run those commands as the user the server runs
 as.
 `barca state restore` and `barca state reset` refuse while the server is up. The whole table,

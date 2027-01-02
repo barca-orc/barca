@@ -52,24 +52,18 @@ same API through the proxy described below.
 
 ## Running commands on the server's own machine
 
-A `barca` command typed in the directory the server runs in goes to the server, with nothing
-configured. The server listens on a Unix socket inside the project, `.barca/serve.sock`, and
-the command finds it there:
+Local commands use the current checkout unless a server is configured or selected.
+Choose the project socket explicitly to share the running server’s queue and avoid
+waiting on its metadata lock.
 
 ```bash
-# In the server's project directory, as the user the server runs as.
-barca get daily_report      # joins the server's run queue; the result prints here
-barca status                # the server's answer
-barca gc                    # the server evicts its cache, between its own writes
-barca get daily_report --local   # run in this process instead, beside the server
+barca get daily_report --server=project
+barca status --server=project
+barca gc --server=project
+barca get daily_report --local
 ```
 
-```
-[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)
-```
-
-The server is the one process that writes its metadata database, so a second process beside
-it would wait on the database's lock; this is why the commands go through it. The socket is
+The socket is
 owner-only (mode `0600`) and asks for no token, even with project tokens on. `barca state
 restore` and `barca state reset` refuse while the server is up.
 [Server Mode](/reference/server-mode/) ("In the server's own project") lists what each command

@@ -4,7 +4,7 @@ description: "Common surprises (stale data, a file or CSV that changed but did n
 ---
 
 Barca reruns an asset when its **run hash** changes: a hash of its code (and the helper code it
-calls), observed sensor values, asset output digests (run hashes with `cutoff=False`),
+calls), observed sensor values, asset output digests,
 its partition key and the environment variables it lists
 in `env=`. Anything outside that list is invisible to the cache.
 [The Cache](/reference/cache/#at-a-glance) has the full table.
@@ -51,9 +51,7 @@ and non-Barca decorators wrapping the function. Sink declarations only affect pu
 
 ## Everything downstream reran, although the result did not change
 
-Check if the producer declares `cutoff=False`. This makes a consumer depend on the
-producer's run hash. With the default `cutoff=True`, identical bytes keep consumers
-cached. Also check serialization order and file metadata. Equal tables can have
+Identical bytes keep consumers cached. Check serialization order and file metadata. Equal tables can have
 different encoded bytes. See [Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue).
 
 ## A step reran although I did not touch it
@@ -75,8 +73,7 @@ are still served from cache. Use `@asset` for a result you want reused. See
 ## I refreshed an asset but something downstream still has the old data
 
 `--refresh name` recomputes the named asset within the requested graph. By default,
-consumers use the new output digest. With `cutoff=False` and `--no-cascade`,
-a consumer can keep a cached value when the refreshed producer has the same run hash.
+consumers use the new output digest.
 Request the downstream target and name both assets in `--refresh`, or use
 `--refresh-all`. See [Exactly what --refresh does](/reference/refresh/#exactly-what---refresh-does).
 

@@ -248,7 +248,7 @@ pub fn safe_node_id(node_id: &str) -> String {
 /// the node id without its partition key, as one path segment. A partition key is part of the
 /// run hash, so the partitions of an asset share it (`specs/interfaces/dot-barca-layout.md`).
 pub fn artifact_asset_dir(node_id: &str) -> String {
-    safe_node_id(node_id.split('[').next().unwrap_or(node_id))
+    safe_node_id(crate::names::base_id(node_id))
 }
 
 /// Where a result with `run_hash` is written, relative to the artifact root:

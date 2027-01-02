@@ -311,8 +311,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
   anything that reads a sensor ([The Cache](/reference/cache/)). Its `freshness=` does not count.
 - The source may be an asset instead of a sensor. With `@asset(cutoff=True)` on it, each key
   folds in its own value only, not the source's run hash, so when the asset reruns (an upstream
-  changed) only the keys whose value changed run. With `cutoff=False`, a changed source run hash
-  invalidates every key.
+  changed) only the keys whose value changed run.
 - A removed key runs nothing; `barca get scored` returns the remaining keys. A new key runs
   that key only. A `collect(scored)` downstream runs whenever a key is added, removed or
   changed in content.
@@ -337,7 +336,7 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
 
 By default every key that reads a global asset (a rate table, a dimension, a model)
 depends on its output bytes. A rerun with identical bytes leaves these keys cached.
-Set `cutoff=False` on the producer to depend on its run hash instead. Before
+Before
 it runs, a dry run reports the keys below it `unknown` (reason `cutoff_pending`). On a
 partitioned asset, `cutoff=True` applies per key. [External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue), has the
 details.
