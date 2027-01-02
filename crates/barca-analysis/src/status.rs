@@ -566,7 +566,7 @@ async fn status_impl(
             p.behind = p.missing.saturating_sub(p.failed);
         }
         let held_above = inputs.iter().find_map(|up| {
-            let up = up.split('[').next().unwrap_or(up);
+            let up = barca_model::names::base_id(up);
             match held.get_key_value(up) {
                 Some((held_id, read)) if read.stale => Some(held_id.as_str()),
                 _ => held_back.get(up).copied(),
@@ -583,10 +583,11 @@ async fn status_impl(
         // computes the node's other keys and skips these. Its own failed keys come first.
         if let Some(p) = partitions.as_ref().filter(|p| p.failed == 0)
             && !node.decl.partitions.is_empty()
-            && matches!(
-                cache.state,
-                CacheState::Stale | CacheState::NeverRun | CacheState::Partial
-            )
+            && (cache.reason == "cutoff_pending"
+                || matches!(
+                    cache.state,
+                    CacheState::Stale | CacheState::NeverRun | CacheState::Partial
+                ))
             && let Some((count, origin)) = blocked_by(dag, node, &failed_keys, &blocked, p.missing)
         {
             cache.state = CacheState::Blocked;
@@ -602,6 +603,10 @@ async fn status_impl(
             p.blocked_on = Some(origin.clone());
             p.behind = p.missing.saturating_sub(p.blocked);
             blocked.insert(id.to_string(), (count, origin));
+        }
+        // Pending content alone is not evidence of missing or stale keys.
+        if cache.reason == "cutoff_pending" {
+            partitions = None;
         }
         states.insert(id.to_string(), cache.state);
 
@@ -900,7 +905,7 @@ fn not_cached(
         CacheState::NeverRun
     };
     let upstream_stale = inputs.iter().find(|up| {
-        let base = up.split('[').next().unwrap_or(up);
+        let base = barca_model::names::base_id(up);
         // A held input is read as it is: its own state does not change what this node reads.
         !held.contains_key(base)
             && states.get(base).is_some_and(|s| {

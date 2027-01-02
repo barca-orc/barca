@@ -214,8 +214,8 @@ Installed packages, the standard library and dynamic imports are outside the tra
 
 ### Early cutoff
 
-An `@asset(cutoff=True)` (#628, experimental) changes what its consumers fold in, not its own
-run hash (`cutoff` does not count in its definition):
+Consumers always depend on asset output digests. The Python and graph document
+frontends reject disabling this rule. Explicit `cutoff=True` remains accepted.
 
 - A consumer folds in, for each step of the cutoff asset it reads, `cutoff<partition>:<digest>`:
   the SHA-256 of the artifact bytes recorded for that step, and the partition it came from

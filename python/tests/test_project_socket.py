@@ -1,9 +1,4 @@
-"""The project socket (#1056 track A): a `barca` command run in the project a `barca serve` is
-running in finds the server by `.barca/serve.sock` and goes to it, instead of opening the
-metadata database beside it and waiting on its lock (#1054).
-
-Every test runs a real `barca serve` and real commands in its project directory.
-"""
+"""Explicit --server=project routing and local defaults beside a running server."""
 
 import json
 import os
@@ -12,6 +7,7 @@ import stat
 import time
 import urllib.error
 import urllib.request
+from contextlib import chdir
 from pathlib import Path
 
 import pytest
@@ -81,7 +77,9 @@ def test_serve_opens_an_owner_only_socket_and_removes_it_when_it_stops(project, 
 
     # The same API answers on it, with no TCP involved.
     with socket.socket(socket.AF_UNIX) as client:
-        client.connect(str(path))
+        # An xdist temp directory can exceed macOS's Unix socket path limit.
+        with chdir(path.parent):
+            client.connect(path.name)
         client.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         answer = b""
         while chunk := client.recv(65536):
@@ -108,7 +106,7 @@ def test_a_killed_servers_socket_is_ignored_and_replaced(project, serve):
 
     # The next server takes the socket over.
     again = serve("--no-schedule")
-    done = barca(project, "status", "--json")
+    done = barca(project, "status", "--json", "--server=project")
     assert done.returncode == 0, done.stderr
     assert ANNOUNCED in done.stderr
     assert again.stop() == 0
@@ -119,7 +117,7 @@ def test_every_routed_command_reaches_the_server(project, serve):
     server = serve("--no-schedule")
 
     def sent(*args: str, code: int = 0):
-        done = barca(project, *args)
+        done = barca(project, *args, "--server=project")
         assert done.returncode == code, f"{args}: {done.stderr}"
         assert done.stderr.count(ANNOUNCED) == 1, f"{args}: {done.stderr}"
         return done
@@ -163,9 +161,10 @@ def test_every_routed_command_reaches_the_server(project, serve):
     assert "[barca] gc on request" in server.stderr
 
 
-def test_local_runs_on_this_machine_beside_the_server(project, serve):
+@pytest.mark.parametrize("flags", [[], ["--local"]])
+def test_local_runs_on_this_machine_beside_the_server(project, serve, flags):
     serve("--no-schedule")
-    done = barca(project, "get", "total", "--json", "--local")
+    done = barca(project, "get", "total", "--json", *flags)
     assert done.returncode == 0, done.stderr
     assert "serve.sock" not in done.stderr
     assert [r["triggered_by"] for r in history(project, "--local")] == ["manual"]
@@ -175,6 +174,25 @@ def test_local_runs_on_this_machine_beside_the_server(project, serve):
         assert "serve.sock" not in done.stderr
     # The queue, pauses and cancelling are a server's: --local has nothing to answer with.
     assert barca(project, "queue", "--local").returncode == 2
+
+
+def test_python_get_uses_local_code_until_a_server_is_configured(
+    project, serve, monkeypatch, tmp_path_factory
+):
+    import barca as api
+
+    remote = tmp_path_factory.mktemp("deployed")
+    (remote / "pipeline.py").write_text(PIPELINE)
+    server = serve("--no-schedule", root=remote)
+    (project / "pipeline.py").write_text(PIPELINE.replace('{"n": 1}', '{"n": 5}'))
+    serve("--no-schedule")
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("BARCA_SERVER", raising=False)
+    assert api.get("total") == {"n": 6}
+    assert [r["triggered_by"] for r in history(project, "--local")] == ["manual"]
+    monkeypatch.setenv("BARCA_SERVER", server.url)
+    assert api.get("total") == {"n": 2}
+    assert api.get("total", server=False) == {"n": 6}
 
 
 def test_a_command_a_step_starts_runs_in_the_step_not_on_the_server(project, serve):
@@ -191,7 +209,7 @@ def test_gc_beside_a_server_with_a_run_recording_is_run_by_the_server(project, s
     run = server.submit("hold")
     wait_until(lambda: (project / "hold.started").exists(), "the run to start")
     began = time.monotonic()
-    done = barca(project, "gc", "--json", timeout=30)
+    done = barca(project, "gc", "--json", "--server=project", timeout=30)
     took = time.monotonic() - began
     (project / "release").write_text("go")
     assert done.returncode == 0, done.stderr
@@ -229,7 +247,7 @@ def test_the_socket_needs_no_token_when_tokens_are_on(project, serve):
         urllib.request.urlopen(f"{server.url}/health", timeout=10)
     assert refused.value.code == 401
 
-    done = barca(project, "get", "total", "--json")
+    done = barca(project, "get", "total", "--json", "--server=project")
     assert done.returncode == 0, done.stderr
     assert done.stderr.count(ANNOUNCED) == 1
     assert json.loads(done.stdout)["status"] == "success"
@@ -242,13 +260,13 @@ def test_the_socket_needs_no_token_when_tokens_are_on(project, serve):
 def test_a_read_only_server_answers_reads_and_refuses_writes(project, serve):
     assert barca(project, "get", "total").returncode == 0
     serve("--read-only")
-    done = barca(project, "status", "--json")
+    done = barca(project, "status", "--json", "--server=project")
     assert done.returncode == 0, done.stderr
     assert done.stderr.count(ANNOUNCED) == 1
     assert json.loads(done.stdout)["summary"]["cached"] == 2
 
     for args in (("get", "total"), ("gc",), ("pause", "total")):
-        done = barca(project, *args)
+        done = barca(project, *args, "--server=project")
         assert done.returncode == 2, f"{args}: {done.stderr}"
         assert "this server is read-only" in done.stderr
         assert "pass --local" in done.stderr
@@ -261,11 +279,13 @@ def test_a_named_environment_has_its_own_socket(project, serve):
     assert stat.S_ISSOCK(sock(project, "dev").lstat().st_mode)
     assert not sock(project).exists()
 
-    done = barca(project, "get", "total", "--json", "--env", "dev")
+    done = barca(project, "get", "total", "--json", "--env", "dev", "--server=project")
     assert done.returncode == 0, done.stderr
     assert "[barca] server .barca/envs/dev/serve.sock" in done.stderr
     # BARCA_ENV names it too.
-    done = barca(project, "status", "--json", env={**os.environ, "BARCA_ENV": "dev"})
+    done = barca(
+        project, "status", "--json", "--server=project", env={**os.environ, "BARCA_ENV": "dev"}
+    )
     assert done.returncode == 0, done.stderr
     assert "[barca] server .barca/envs/dev/serve.sock" in done.stderr
     # Another environment has no server: its commands run here.
@@ -279,11 +299,11 @@ def test_a_command_that_names_no_file_uses_the_servers_deployed_files(project, s
         "from barca import asset\n\n@asset()\ndef elsewhere() -> int:\n    return 1\n"
     )
     serve("--no-schedule")  # serves pipeline.py only
-    done = barca(project, "get", "total", "--json")
+    done = barca(project, "get", "total", "--json", "--server=project")
     assert done.returncode == 0, done.stderr
     assert done.stderr.count(ANNOUNCED) == 1
     # A file the server has not deployed is refused, naming what it has.
-    done = barca(project, "get", "elsewhere", "other.py")
+    done = barca(project, "get", "elsewhere", "other.py", "--server=project")
     assert done.returncode == 2
     assert "is not one of the files deployed" in done.stderr
     assert barca(project, "get", "elsewhere", "other.py", "--local").returncode == 0
@@ -293,22 +313,24 @@ def test_a_command_in_a_subdirectory_finds_the_projects_server(project, serve):
     (project / "barca.toml").write_text("")
     (project / "sub").mkdir()
     serve("--no-schedule")
-    done = barca(project / "sub", "get", "total", "--json")
+    done = barca(project / "sub", "get", "total", "--json", "--server=project")
     assert done.returncode == 0, done.stderr
     assert done.stderr.count(ANNOUNCED) == 1
 
 
-def test_a_socket_that_accepts_and_never_answers_is_ignored_with_a_warning(project):
+def test_a_socket_is_only_contacted_on_explicit_request(project):
     assert barca(project, "get", "total", "--local").returncode == 0
     path = sock(project)
     with socket.socket(socket.AF_UNIX) as silent:
-        silent.bind(str(path))
+        with chdir(path.parent):
+            silent.bind(path.name)
         silent.listen(4)
-        began = time.monotonic()
         done = barca(project, "status", "--json")
-        took = time.monotonic() - began
-    assert done.returncode == 0, done.stderr
-    assert "this project's server did not answer on .barca/serve.sock" in done.stderr
-    assert "running on this machine" in done.stderr
-    assert json.loads(done.stdout)["summary"]["cached"] == 2
-    assert 4 < took < 15, took
+        assert done.returncode == 0, done.stderr
+        assert "serve.sock" not in done.stderr
+        assert json.loads(done.stdout)["summary"]["cached"] == 2
+        began = time.monotonic()
+        done = barca(project, "status", "--json", "--server=project")
+        assert done.returncode == 2
+        assert "Project server did not answer" in done.stderr
+        assert 4 < time.monotonic() - began < 15

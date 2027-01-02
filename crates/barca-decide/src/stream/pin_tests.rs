@@ -29,6 +29,7 @@ impl LedgerTransport for Missing {
     ) -> BoxFuture<'a, Result<LookupResponse, LedgerError>> {
         Box::pin(async {
             Ok(LookupResponse {
+                graph_digest: None,
                 results: Vec::new(),
                 identities: None,
             })

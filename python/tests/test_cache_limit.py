@@ -595,3 +595,51 @@ def test_an_invalid_metadata_share_is_a_usage_error_naming_where_it_came_from(pr
     assert "[cache] metadata_max_size: invalid cache size '20XB'" in out.stderr
     (project / "barca.toml").write_text('[cache]\nmetadata_max_size = "2GB"\n')
     barca(project, "get", "report", "pipeline.py")
+
+
+def test_automatic_eviction_keeps_disappeared_upstream_keys(tmp_path):
+    pipeline = tmp_path / "pipeline.py"
+    for keys in (["one", "two"], ["one"]):
+        pipeline.write_text(f"""
+from barca import asset, partitions_from
+
+@asset()
+def keys():
+    return {keys!r}
+
+@asset(partitions={{"k": partitions_from(keys)}})
+def report(k):
+    return {{"key": k}}
+
+@asset()
+def other():
+    return 42
+""")
+        barca(tmp_path, "get", "report", "--json", BARCA_CACHE_MAX_SIZE="off")
+    retained = current(tmp_path, "report[k=two]")
+    barca(tmp_path, "get", "other", "--json", BARCA_CACHE_MAX_SIZE="1")
+    assert json.loads((tmp_path / retained).read_bytes()) == {"key": "two"}
+    # The operator can still choose to reclaim this space.
+    assert retained in {
+        row["path"] for row in gc(tmp_path, "--max-size", "1", "--dry-run")["evicted"]
+    }
+
+
+def test_automatic_cleanup_keeps_last_sensor_observation(tmp_path):
+    (tmp_path / "pipeline.py").write_text("""
+from pathlib import Path
+from barca import asset, sensor
+
+@sensor()
+def observation():
+    return False if Path("unchanged").exists() else (True, "first")
+
+@asset()
+def other():
+    return 42
+""")
+    barca(tmp_path, "get", "observation", "--json", BARCA_CACHE_MAX_SIZE="off")
+    (tmp_path / "unchanged").touch()
+    barca(tmp_path, "get", "other", "--json", BARCA_CACHE_MAX_SIZE="1")
+    result = barca(tmp_path, "get", "observation", "-o", "value")
+    assert json.loads(result.stdout) == "first"

@@ -32,6 +32,10 @@ pub(crate) fn try_extract_sink(expr: &Expr, barca: &BarcaNames) -> Option<SinkDe
             .and_then(|kw| serializer_kind(&kw.value, "", "sinks").ok().flatten());
         let (partition_by, rows_per_file) = crate::sink_args::extract(call);
         return Some(SinkDecl {
+            server_only: call.arguments.keywords.iter().any(|kw| {
+                kw.arg.as_deref() == Some("server_only")
+                    && matches!(&kw.value, Expr::BooleanLiteral(v) if v.value)
+            }),
             path,
             serializer,
             partition_by,
@@ -75,16 +79,22 @@ pub(crate) fn extract_cutoff(keywords: &[&Keyword], source: &str) -> Result<bool
         .iter()
         .find(|kw| kw.arg.as_ref().map(|a| a.as_str()) == Some("cutoff"))
     else {
-        return Ok(false);
+        return Ok(true);
     };
     if let Expr::BooleanLiteral(b) = &kw.value {
-        return Ok(b.value);
+        if b.value {
+            return Ok(true);
+        }
+        return Err((
+            kw.value.range().start().to_usize(),
+            "cutoff=False is no longer supported; consumers always depend on output bytes".into(),
+        ));
     }
     let range = kw.value.range();
     Err((
         range.start().to_usize(),
         format!(
-            "cutoff= must be True or False, got `{}`",
+            "cutoff= must be True, got `{}`",
             source
                 .get(range.start().to_usize()..range.end().to_usize())
                 .unwrap_or("?")

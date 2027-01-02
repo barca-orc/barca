@@ -81,7 +81,7 @@ pub(crate) struct RunSpec {
     pub(crate) allow_paused: bool,
     /// `--queue`: where the run joins the server's run queue.
     pub(crate) queue: barca_service::outcome::QueuePlace,
-    /// `--sinks`, as typed: where this run writes its `@sink`s. A run on a server is refused
+    /// `--sinks`, as typed: where this run writes its sinks. A run on a server is refused
     /// when the server's mode is another (`client::runs`).
     pub(crate) sinks: Option<String>,
 }
@@ -274,6 +274,33 @@ pub(crate) struct GraphRequest {
     pub(crate) targets: Vec<String>,
     pub(crate) partition: Option<PartitionSelection>,
     pub(crate) plan: bool,
+}
+
+impl GraphRequest {
+    // Preserve exact bytes. A submitted revision identifies the UTF-8 document.
+    pub(crate) fn read(&self) -> Result<String, barca_service::BarcaError> {
+        use barca_service::BarcaError;
+        use std::io::Read;
+        let (text, source) = if self.source == std::path::Path::new("-") {
+            let mut text = String::new();
+            (
+                std::io::stdin()
+                    .lock()
+                    .read_to_string(&mut text)
+                    .map(|_| text),
+                "stdin".into(),
+            )
+        } else {
+            (
+                std::fs::read_to_string(&self.source),
+                self.source.display().to_string(),
+            )
+        };
+        let text = text.map_err(|e| {
+            BarcaError::Usage(format!("cannot read graph document from {source}: {e}"))
+        })?;
+        Ok(text)
+    }
 }
 
 /// `barca evaluate`.
@@ -543,6 +570,7 @@ impl Request {
                 targets,
                 partition,
                 plan,
+                ..
             } => Request::Graph(GraphRequest {
                 source,
                 targets,
@@ -1096,7 +1124,7 @@ fn queue_place(
             format!(
                 "error: --queue places a run in a barca server's run queue, and this `barca \
                  {sub}` runs on this machine, where a run starts at once\nRun it on a server \
-                 (--server, or in the project a `barca serve` is running in, without --local), \
+                 (--server URL or --server=project), \
                  or leave out --queue (barca docs serve-ops)."
             ),
         )),

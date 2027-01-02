@@ -193,7 +193,7 @@ pub(crate) fn render_status_table(result: &crate::status::StatusResult) -> Strin
     let mut rendered = String::new();
     let now = chrono::Utc::now().timestamp();
     let short = |id: &str| -> String {
-        let base = id.split('[').next().unwrap_or(id);
+        let base = barca_model::names::base_id(id);
         base.rsplit(':').next().unwrap_or(base).to_string()
     };
     // Like NEXT FIRE in `barca list`, SCHEDULE appears only when a shown node is scheduled.
@@ -436,7 +436,7 @@ pub(crate) fn render_status_table(result: &crate::status::StatusResult) -> Strin
         let mode = crate::sinks_mode::SinksMode::of_report(mode);
         writeln!(
             &mut rendered,
-            "Sinks: {} in this environment (barca docs sinks); no @sink writes its declared \
+            "Sinks: {} in this environment (barca docs sinks); no sink writes its declared \
              destination",
             mode.describe()
         )

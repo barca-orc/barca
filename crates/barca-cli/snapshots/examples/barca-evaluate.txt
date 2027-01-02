@@ -8,7 +8,7 @@ Arguments:
 
 Options:
       --given <NODE=VALUE>
-          Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable
+          Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable
 
       --json
           Accepted for symmetry with the other commands: the output is always JSON
@@ -17,7 +17,7 @@ Options:
           Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form)
 
       --env <ENV>
-          Read the other inputs from this environment's results
+          Use this environment's evaluation scratch space
 
       --timeout <SECONDS>
           Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)
@@ -31,10 +31,10 @@ Options:
           - first: Ahead of every waiting run, where the server allows it (`[server] queue_first`)
 
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
 
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
 
   -h, --help
           Show concise command help
@@ -48,10 +48,10 @@ Examples:
   barca evaluate threshold_ok --given threshold=0.75             # an inline JSON value
   barca evaluate scored pipeline.py --given rows=@rows.parquet   # a table in the format the node writes; name files to skip discovery
   barca evaluate scored --given rows=@rows.json                  # or its rows as a JSON list of objects
-  barca evaluate validated --given raw_form=@form.json --env staging   # read the other inputs as that environment recorded them
+  barca evaluate validated --given raw_form=@form.json --env staging   # use that environment’s scratch space
   barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
   barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
-  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)
+  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code; values are sent as JSON (experimental)
   barca evaluate validated --given raw_form=@form.json --server --queue first   # ahead of every run waiting in the server's queue ([server] queue_first)
   barca evaluate validated --given raw_form=@form.json --local   # on this machine, though a `barca serve` is running in this project
 

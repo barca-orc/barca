@@ -39,7 +39,7 @@ def versions() -> tuple[bool, dict]:
     return True, json.loads(VERSIONS.read_text())
 
 
-@asset(partitions={"retailer": partitions_from(versions)})
+@asset(cutoff=True, partitions={"retailer": partitions_from(versions)})
 def cleaned(retailer: str, versions: str) -> dict:
     _called(f"cleaned {retailer}")
     return {"retailer": retailer, "version": versions}
@@ -202,7 +202,7 @@ def test_the_dry_run_and_status_say_which_key_changed_and_why(project):
     assert cleaned["changed"] == ["value pipeline.py:versions"]
     assert "assumes sensor 'versions' returns the same value" in cleaned["detail"]
     scored = step(dry, "scored")
-    assert scored["partitions"]["changed"] == {"retailer=r2": ["input pipeline.py:cleaned"]}
+    assert scored["reason"] == "cutoff_pending"
 
     proc = run(project, "status", "pipeline.py", "--json")
     assert proc.returncode == 0, proc.stderr
@@ -321,7 +321,7 @@ def versions() -> tuple[bool, dict]:
     return True, json.loads(VERSIONS.read_text())
 
 
-@asset(partitions={"retailer": partitions_from(versions)})
+@asset(cutoff=True, partitions={"retailer": partitions_from(versions)})
 def cleaned(retailer: str, versions: str) -> dict:
     _called(f"cleaned {retailer}")
     return {"retailer": retailer, "version": versions}

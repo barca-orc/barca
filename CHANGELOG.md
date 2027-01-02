@@ -8,6 +8,91 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Sensors now default to `Always` in Python and graph documents. This changes
+  the freshness reported by `barca list` for sensors without an explicit policy.
+  On-demand polling and explicit schedules are unchanged. Cache cleanup keeps
+  the last sensor observation when the store has no copy so an unchanged
+  poll can return it.
+
+### Breaking
+
+- Asset consumers always use output digests. Remove `cutoff=False` in Python
+  and `"cutoff": false` from asset graph documents. A change to the upstream
+  code alone leaves consumers cached when the result bytes match.
+- A running project server no longer receives unconfigured commands automatically.
+  Select its socket with `--server=project`, pass a URL or configure a server.
+
+- Move stacked `@sink("out.json")` below the function as
+  `sink("out.json", asset=report)`. Stacked declarations now fail.
+- Local `get` defaults to sinks off. Use `--sinks declared` or
+  `barca.get("report", sinks="declared")` for local publication.
+  Servers and `run` still publish by default.
+
+- Keep the last available result of each upstream partition key during
+  automatic cache cleanup, even after the key disappears. Explicit `barca gc`
+  can still reclaim these results.
+
+- Build against partitioned server inputs with `barca.deploy build --input`.
+  Preserve per-key versions across cache hits and replay. CSV and Parquet keep
+  their original formats. Pickle inputs require `--trust-pickle`.
+
+- Store graph revisions across server restarts and report them at `GET /project/version`.
+  Trusted operators can publish selected partitions of JSON, Parquet, CSV or pickle
+  results on a managed host with `python -m barca.deploy publish` without activating
+  code or changing pins.
+- Run batches and publish local Parquet datasets in DuckDB graph documents without
+  starting Python, including publication from cached artifacts.
+
+- Allow `evaluate` to compute assets that have sinks. Evaluation keeps publication off
+  for both newly computed and cached results, locally and on a server.
+
+- Clarify content-based refresh and graph and destination holds in CLI help. Update the
+  site, Python reference and examples to use sensor observations and order tasks explicitly.
+
+- Pull snapshots, check receipts and apply reviewed patches over SSH with
+  `python -m barca.deploy`. Reject managed graph loads, pulls and promotions after source drift.
+
+- Run partitioned DuckDB graphs with Parquet collection and file sinks, and
+  submit references to approved SQL files. Reject stale ledger writes, remember
+  confirmed uploads to write-only sinks and support managed deployment restarts.
+- Stream server artifacts to Python and return all listed partition keys from
+  a single remote run, including cache hits. Use `partition=` for larger domains.
+- Report a busy metadata file during scheduled WAL maintenance and retry on the next check.
+
+### Breaking
+
+- Partitioned SQL-only graph results now return Parquet artifact references for
+  each key consistently, including when Python is installed.
+
+- `barca list` shows deployed nodes by default with a configured server. Use `--local` for local files.
+- A configured server now receives `evaluate` inputs by default, including values
+  supplied from files. Use `--local` or Python `server=False` to keep them local.
+
+- Upgrade both sides of `--ledger` together. Clients now require the server to confirm a matching graph digest. Older pending posts without a digest cannot be replayed.
+- Asset consumers now use output bytes by default. Set `cutoff=False` for run-hash dependencies and same-phase planning. Existing downstream steps can miss once and predictions can be unknown until the producer completes.
+- Scheduling-enabled servers refresh uncovered automatic assets every minute, including their eligible sinks. Use `--no-schedule` to disable automatic work.
+- Sink declarations have their own publication identity. Changing them no longer invalidates the asset. Older publication records are checked again on first use.
+
+- Task results cannot feed other tasks. Use an asset for data or an underscore input for ordering.
+
+- `evaluate` now requires every input outside the computed slice, including cached and pinned inputs. Supply each with `--given` or Python's `given=`. A missing input exits 2 or returns HTTP 400.
+- With `BARCA_SERVER` or `[server] url`, `get` and `run` now use deployed code by default. Use `--ledger` for local computation with shared storage, or `--local` for independent execution (`server=False` in Python).
+
+### Features
+
+- Use `sink("out.json", asset=report, server_only=True)` to limit publication to served runs. Stacked declarations continue to work.
+- `python -m barca.deploy` supports trusted single-host release snapshots, emergency patches, stale-parent checks and rollback by redeployment.
+
+- Local graph documents can run DuckDB SQL assets directly against Parquet inputs.
+
+- `barca graph SOURCE --submit[=URL]` submits a JSON graph using deployed operations and prints its revision.
+
+- `barca pause '*'` holds the graph across restarts. Server reads return existing values until `barca resume '*'`. `barca pause sink=PATH` holds one destination while its asset keeps updating. Python `get` and `run` accept `sinks=`.
+
+### Bug Fixes
+
+- Recomputation preserves equal sink bytes. Dataset sinks retain files when upstream keys disappear.
+
 ## 0.65.0 (2026-12-29)
 
 ### Features

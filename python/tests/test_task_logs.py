@@ -219,3 +219,21 @@ def test_logs_without_a_run_id_reads_the_most_recent_run(project):
     # An explicit id is unchanged and prints no note.
     explicit = cli(project, "logs", first["run_id"], "--json")
     assert "most recent run" not in explicit.stderr
+
+
+def test_task_results_are_not_data_inputs(tmp_path):
+    from .helpers import barca
+
+    (tmp_path / "pipeline.py").write_text("""
+from barca import task
+@task()
+def send():
+    raise AssertionError("must never execute")
+
+@task(inputs={"data":send})
+def notify(data):
+    pass
+""")
+    done = barca(tmp_path, "run", "notify")
+    assert done.returncode == 2, done.stderr
+    assert "send" in done.stderr and "notify" in done.stderr and "underscore" in done.stderr

@@ -182,7 +182,7 @@ error metadata.
 ## Sink time
 
 A successful completion's artifact metadata optionally carries `sink_seconds` (a non-negative
-number): the seconds the worker spent writing the step's `@sink`s, all of them, after it stamped
+number): the seconds the worker spent writing the step's sinks, all of them, after it stamped
 `finished_at`, `wall_seconds` and `elapsed_seconds` and before it reported the result. It is not
 part of either duration. Each entry of `sinks` optionally carries `seconds`, that sink's own time.
 Missing means the step declared no sinks (or an older worker). The coordinator records it as

@@ -536,11 +536,19 @@ class Harness:
             }
 
     def socket_commands(self, rng: random.Random) -> None:
-        """Commands with neither `--local` nor `--server`: sent to the server over its socket."""
+        """Explicit requests over the project socket."""
         pick = rng.random()
         began = self.now()
         if pick < 0.35 and not self.pause_writers.is_set():
-            out = self.cli("socket get", "get", "last", "pipeline.py", "--refresh-all", "--json")
+            out = self.cli(
+                "socket get",
+                "get",
+                "--server=project",
+                "last",
+                "pipeline.py",
+                "--refresh-all",
+                "--json",
+            )
             if out is not None:
                 try:
                     done = json.loads(out.stdout.splitlines()[-1])
@@ -555,13 +563,13 @@ class Harness:
                 except (ValueError, IndexError, KeyError):
                     self.problem("socket get", "no JSON", out.stdout[-800:], began)
         elif pick < 0.6:
-            self.json_of("socket status", "status", "pipeline.py", "--json")
+            self.json_of("socket status", "status", "--server=project", "pipeline.py", "--json")
         elif pick < 0.8:
-            self.json_of("socket history", "history", "--json")
+            self.json_of("socket history", "history", "--server=project", "--json")
         elif pick < 0.9:
-            self.json_of("socket queue", "queue", "--json")
+            self.json_of("socket queue", "queue", "--server=project", "--json")
         else:
-            self.json_of("socket gc", "gc", "--json", timeout=300)
+            self.json_of("socket gc", "gc", "--server=project", "--json", timeout=300)
 
     def json_of(self, kind: str, *argv: str, timeout: float = 120):
         began = self.now()

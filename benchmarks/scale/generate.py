@@ -112,6 +112,22 @@ def dag(dest: Path, args: argparse.Namespace) -> dict:
                 deps.append(sorted({base + col, base + (col + 1) % width}))
     consumed = {d for ds in deps for d in ds}
     edges = sum(len(d) for d in deps)
+    # Ordering edges put every node in one phase for the coordinator work gate.
+    kind = "task" if args.single_phase else "asset"
+
+    def emit(name: str, parents: list[str], value: str) -> list[str]:
+        prefix = "_a" if args.single_phase else "a"
+        inputs = ", ".join(f"'{prefix}{i}': {parent}" for i, parent in enumerate(parents))
+        annotation = "None" if args.single_phase else "int"
+        params = ", ".join(f"{prefix}{i}: {annotation}" for i in range(len(parents)))
+        decorator = f"@{kind}(inputs={{{inputs}}})" if inputs else f"@{kind}"
+        return [
+            decorator,
+            f"def {name}({params}) -> {annotation}:",
+            "    pass" if args.single_phase else f"    return {value}",
+            "",
+        ]
+
     files = (n + per_file - 1) // per_file
     for f in range(files):
         nodes = range(f * per_file, min(n, (f + 1) * per_file))
@@ -120,28 +136,20 @@ def dag(dest: Path, args: argparse.Namespace) -> dict:
             for d in deps[i]:
                 if d // per_file != f:
                     imports.setdefault(d // per_file, []).append(d)
-        lines = ["from barca import asset", ""]
+        lines = [f"from barca import {kind}", ""]
         for other, names in sorted(imports.items()):
             wanted = ", ".join(f"n{d}" for d in sorted(set(names)))
             lines.append(f"from f{other:04d} import {wanted}")
         lines.append("")
         for i in nodes:
-            if deps[i]:
-                inputs = ", ".join(f"'a{k}': n{d}" for k, d in enumerate(deps[i]))
-                params = ", ".join(f"a{k}: int" for k in range(len(deps[i])))
-                total = " + ".join(f"a{k}" for k in range(len(deps[i])))
-                lines += [
-                    f"@asset(inputs={{{inputs}}})",
-                    f"def n{i}({params}) -> int:",
-                    f"    return ({total}) % 1000003 + 1",
-                    "",
-                ]
-            else:
-                lines += ["@asset", f"def n{i}() -> int:", f"    return {i}", ""]
+            total = " + ".join(f"a{k}" for k in range(len(deps[i])))
+            lines += emit(
+                f"n{i}", [f"n{d}" for d in deps[i]], f"({total}) % 1000003 + 1" if total else str(i)
+            )
         (dest / f"f{f:04d}.py").write_text("\n".join(lines))
     # `sink` reads every node nothing else reads, through fan-ins of at most 50.
     loose = [i for i in range(n) if i not in consumed]
-    lines = ["from barca import asset", ""]
+    lines = [f"from barca import {kind}", ""]
     by_file: dict[int, list[int]] = {}
     for i in loose:
         by_file.setdefault(i // per_file, []).append(i)
@@ -150,20 +158,10 @@ def dag(dest: Path, args: argparse.Namespace) -> dict:
     lines.append("")
     groups = [loose[i : i + 50] for i in range(0, len(loose), 50)]
     for g, group in enumerate(groups):
-        inputs = ", ".join(f"'a{k}': n{d}" for k, d in enumerate(group))
-        lines += [
-            f"@asset(inputs={{{inputs}}})",
-            f"def g{g}(**values: int) -> int:",
-            "    return sum(values.values()) % 1000003",
-            "",
-        ]
-    inputs = ", ".join(f"'a{g}': g{g}" for g in range(len(groups)))
-    lines += [
-        f"@asset(inputs={{{inputs}}})",
-        "def sink(**values: int) -> int:",
-        "    return sum(values.values())",
-        "",
-    ]
+        total = " + ".join(f"a{k}" for k in range(len(group)))
+        lines += emit(f"g{g}", [f"n{d}" for d in group], f"({total}) % 1000003")
+    total = ", ".join(f"a{k}" for k in range(len(groups)))
+    lines += emit("sink", [f"g{g}" for g in range(len(groups))], f"sum([{total}])")
     (dest / "main.py").write_text("\n".join(lines))
     return {
         "target": ["sink", "main.py"],
@@ -732,6 +730,11 @@ def main() -> None:
         "scenario", choices=["dag", "partitions", "batched", "fanin", "issue1192", "issue1160"]
     )
     parser.add_argument("dest", type=Path)
+    parser.add_argument(
+        "--single-phase",
+        action="store_true",
+        help="dag: generate tasks with ordering edges for barca run",
+    )
     parser.add_argument("--nodes", type=int, default=2000)
     parser.add_argument("--shape", choices=["deep", "wide", "layered"], default="layered")
     parser.add_argument("--per-file", type=int, default=250)

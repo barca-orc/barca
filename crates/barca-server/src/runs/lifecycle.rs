@@ -733,10 +733,16 @@ pub(super) async fn finish(
             OutcomeStatus::Cancelled => RunStatus::Cancelled,
             OutcomeStatus::Failed => RunStatus::Failed,
         };
-        // The outcome holds what the run returned; the result is kept for its pointer and
-        // counts, not for every key of a partitioned target (#623).
+        // Retain only bounded, engine-produced pointers for keyed output reads.
+        // Never resolve a path from a serialized user value.
         r.result = result.map(|mut r| {
-            r.partitions = None;
+            if r.key_summary.is_some()
+                || r.partitions
+                    .as_ref()
+                    .is_some_and(|keys| keys.len() > barca_service::results::LISTED_KEYS)
+            {
+                r.partitions = None;
+            }
             r.key_summary = None;
             r
         });

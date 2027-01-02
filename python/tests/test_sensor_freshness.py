@@ -33,7 +33,7 @@ def blob_etag() -> str:
     return etag
 
 
-@asset(inputs={"etag": blob_etag})
+@asset(cutoff=True, inputs={"etag": blob_etag})
 def bronze(etag: str) -> dict:
     return {"etag": etag}
 
@@ -169,16 +169,16 @@ def test_a_partitioned_consumer_re_runs_every_key_when_the_output_changes(projec
     assert values == ["v1", "v2"]
 
 
-def test_refresh_still_forces_the_consumer_and_its_downstream(project):
+def test_refresh_reuses_downstream_when_sensor_consumer_bytes_match(project):
     barca(project, "run", "report", "pipeline.py")
     result = barca(project, "run", "report", "pipeline.py", "--refresh", "bronze")
     by = steps(result)
     assert by["bronze"]["status"] == "ran" and by["bronze"]["reason"] == "refresh"
-    assert by["silver"]["reason"] == "refresh_cascade"
+    assert by["silver"]["status"] == "cached"
     assert by["unrelated"]["status"] == "cached"
 
     got = steps(barca(project, "get", "silver", "pipeline.py", "--refresh", "bronze"))
-    assert got["bronze"]["reason"] == "refresh" and got["silver"]["reason"] == "refresh_cascade"
+    assert got["bronze"]["reason"] == "refresh" and got["silver"]["status"] == "cached"
 
     everything = steps(barca(project, "run", "report", "pipeline.py", "--refresh-all"))
     assert everything["bronze"]["reason"] == "refresh_all"
@@ -222,7 +222,7 @@ def test_dry_run_predicts_from_the_last_recorded_output(project):
     assert dry["bronze"]["action"] == "run"
     assert dry["bronze"]["reason"] == "not_materialized"
     assert "assumes sensor 'blob_etag'" in dry["bronze"]["detail"]
-    assert dry["silver"]["action"] == "run"
+    assert dry["silver"]["action"] == "unknown"
 
 
 def test_dry_run_will_run_matches_the_real_run(project):
@@ -232,7 +232,9 @@ def test_dry_run_will_run_matches_the_real_run(project):
         barca(project, "get", "blob_etag", "pipeline.py")
         dry = barca(project, "get", "silver", "pipeline.py", "--dry-run")
         real = barca(project, "get", "silver", "pipeline.py")
-        assert dry["summary"]["will_run"] == real["steps_executed"], etag
+        assert dry["summary"]["will_run"] + dry["summary"]["unknown"] == real["steps_executed"], (
+            etag
+        )
 
 
 def status(project: Path) -> dict:
@@ -259,7 +261,7 @@ def test_status_follows_the_same_rule(project):
     barca(project, "get", "blob_etag", "pipeline.py")
     by = status(project)
     assert by["bronze"]["cache"]["state"] == "stale"
-    assert by["silver"]["cache"]["state"] == "stale"
+    assert by["silver"]["cache"]["reason"] == "cutoff_pending"
 
 
 def test_a_sensor_whose_output_changes_every_run_re_runs_its_consumers_every_time(tmp_path):
@@ -285,12 +287,12 @@ SENSOR_FREE = """
 from barca import asset, partitions, task
 
 
-@asset()
+@asset(cutoff=True)
 def raw() -> dict:
     return {"v": 1}
 
 
-@asset(inputs={"raw": raw})
+@asset(cutoff=True, inputs={"raw": raw})
 def clean(raw: dict) -> dict:
     return {"v": raw["v"] * 2}
 
@@ -305,19 +307,13 @@ def report(clean: dict) -> dict:
     return clean
 """
 
-# From barca 0.19.0 on. Every value differs from 0.11.0's (kept below) for one reason, which
-# has nothing to do with sensors: up to 0.18 the definition hash covered the decorator as text
-# (`@asset()`, `@asset(inputs={"clean": clean}, partitions={"region": partitions(["us", "eu"])})`)
-# plus the freshness; from 0.19 it covers the decorator arguments that count, in canonical form
-# (#283, 0.19.0 in CHANGELOG.md). The run hash itself is combined
-# exactly as before: `sensor_output_is_folded_into_the_consumer_run_hash` in `cache.rs`
-# pins that with a fixed definition hash and still has its 0.11.0 values.
-PINNED_0_19 = {
+# Only the root retains its pre-content run hash. Consumers incorporate upstream bytes.
+PINNED_CONTENT = {
     "raw": "77222093612df6e2953746d07a7260c34ff15db5ce9b934d88270571ad853f62",
-    "clean": "7658471fb30bd006846915082301236f27390fb65ecebee9588fa242a0cfc4e2",
-    "report": "accd334ed9cc7dac61f4bb7cbb7d3831766ec0a6c95725a829958aa38bb12fa5",
-    "by_region[us]": "c48078937a64d5451dceeaf2c4ccff4f94373d835a90c0eaf7fe704d41d7b279",
-    "by_region[eu]": "ee2a8c2e0a0d2a485ae6130d0782688c152a265bb93c18223407fed4d29e1fb8",
+    "clean": "6eeb758edb83f40c072b3f988167f55517e9cbbe399029afac9f71fe9eaebb70",
+    "report": "873c7b17fc35b09d37db3d3e68d9463b8c3b21c519374d1f4156862478001e0e",
+    "by_region[us]": "b82c58abce7c9f0f50657b544ffd84d5e64f4ed13b3d1c300601a643922b4236",
+    "by_region[eu]": "c740f1a37cfdc2fe130bd15136d5d21ff4d0ea3375d954d419dd2ebc1636c116",
 }
 
 # What barca 0.11.0 to 0.18.1 computed for the same file. On record; no longer computed.
@@ -341,9 +337,9 @@ def sensor_free_run_hashes(root, source: str) -> dict:
     return got
 
 
-def test_sensor_free_pipelines_keep_their_0_19_run_hashes(tmp_path):
+def test_sensor_free_pipelines_keep_their_content_run_hashes(tmp_path):
     got = sensor_free_run_hashes(tmp_path, SENSOR_FREE)
-    assert got == PINNED_0_19
+    assert got == PINNED_CONTENT
     assert not set(got.values()) & set(PINNED_0_11.values())
 
 
@@ -354,6 +350,6 @@ def test_sensor_free_run_hashes_do_not_depend_on_the_partition_keys_or_the_forma
         '@asset(inputs={"clean": clean}, partitions={"region": partitions(["us", "eu"])})',
         "@asset(\n    partitions={'region': partitions(['us', 'eu', 'apac'])},  # one more\n"
         "    description='By region',\n    inputs={'clean': clean},\n)",
-    ).replace("@asset()", '@asset(description="Raw", retries=2)')
+    ).replace("@asset(cutoff=True)", '@asset(cutoff=True, description="Raw", retries=2)')
     assert "'apac'" in edited and 'description="Raw"' in edited
-    assert sensor_free_run_hashes(tmp_path, edited) == PINNED_0_19
+    assert sensor_free_run_hashes(tmp_path, edited) == PINNED_CONTENT

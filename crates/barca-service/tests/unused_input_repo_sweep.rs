@@ -33,7 +33,7 @@ const DELIBERATE: &[(&str, &str, &str)] = &[
     (
         "site/src/content/docs/recipes/ordering-only-deps.md",
         "seed_data",
-        "migrate",
+        "rows",
     ),
     // The CLI contract fixture: one unused input, so the schemas show a filled `warnings`.
     ("python/tests/test_cli_contract.py", "report", "rows"),
@@ -101,6 +101,17 @@ const DELIBERATE: &[(&str, &str, &str)] = &[
 /// called with an argument it does not define (#284): the tests and the documentation of that
 /// check. Every other pipeline in the repository must plan.
 const REJECTED_ARGUMENTS: &[(&str, &str, &str)] = &[
+    // Historical proposals show the retired stacked sink syntax.
+    (
+        "site/src/content/docs/rfcs/0003-decorator-and-python-api.md",
+        "summary",
+        "",
+    ),
+    (
+        "site/src/content/docs/rfcs/0005-artifact-serialization-and-storage.md",
+        "banana",
+        "",
+    ),
     // Batched functions require list annotations; sensors cannot declare batch=.
     ("python/tests/test_batched_partitions.py", "polled", "batch"),
     ("python/tests/test_batched_partitions.py", "scored", "str"),

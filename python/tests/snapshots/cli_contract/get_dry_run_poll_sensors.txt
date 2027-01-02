@@ -16,6 +16,8 @@ sensors.nodes[].seconds : number
 sensors.nodes[].value : string
 sensors.seconds : number
 sensors.values : string
+sinks_mode : object
+sinks_mode.mode : string
 steps : array
 steps[] : object
 steps[].action : string

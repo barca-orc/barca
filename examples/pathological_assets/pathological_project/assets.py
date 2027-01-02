@@ -6,7 +6,7 @@ These assets exercise edge cases in dependency tracing:
 - Transitive dependency chains
 - Cross-file imports
 - @unsafe decorator (untraceable patterns)
-- Impure functions (should emit warnings)
+- Undeclared file reads (deliberate misuse)
 - Closures
 """
 
@@ -79,7 +79,7 @@ def normalized_data() -> dict:
 
 @unsafe
 def load_dynamic_config():
-    """Uses eval() — fundamentally untraceable. @unsafe silences warnings."""
+    """Marks dynamic evaluation explicitly. Barca does not check purity."""
     return eval("{'key': 'value'}")
 
 
@@ -91,14 +91,13 @@ def config_based() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 6. Impure function (should emit purity warning at reindex)
+# 6. Deliberately impure function (no automatic I/O warning)
 # ---------------------------------------------------------------------------
 
 
 @asset()
 def impure_asset() -> dict:
-    """Uses open() — tracer should warn about external data dependency.
-    Falls back to conservative hashing."""
+    """File edits can leave this cached result stale. Read the file in a sensor instead."""
     import json
     import os
 

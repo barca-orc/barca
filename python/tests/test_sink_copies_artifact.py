@@ -27,7 +27,16 @@ pq = pytest.importorskip("pyarrow.parquet")
 
 def get(cwd: Path, target: str = "exported", *args: str, check: bool = True):
     proc = barca(
-        cwd, "get", target, "pipeline.py", "--json", *args, env=os.environ.copy(), timeout=SERVE
+        cwd,
+        "get",
+        target,
+        "pipeline.py",
+        "--sinks",
+        "declared",
+        "--json",
+        *args,
+        env=os.environ.copy(),
+        timeout=SERVE,
     )
     if check:
         assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -83,12 +92,12 @@ def tick(i: int) -> int:
 
 
 @asset()
-@sink("SINK")
 def exported() -> duckdb.DuckDBPyRelation:
     con = duckdb.connect()
     con.create_function("tick", tick, ["BIGINT"], "BIGINT", side_effects=True)
     # An aggregate: its row order is not fixed, so a second run can write other bytes.
     return con.sql("select tick(i) % 3 as k, count(*) as n from range(5) t(i) group by 1")
+sink("SINK", asset=exported)
 """
 
 
@@ -158,10 +167,10 @@ class Counted:
 
 
 @asset()
-@sink("SINK")
 def exported() -> Counted:
     # VERSION
     return Counted()
+sink("SINK", asset=exported)
 """
 
 
@@ -197,9 +206,9 @@ from barca import asset, sink
 
 
 @asset(serializer="pickle")
-@sink("out.parquet")
 def exported() -> pd.DataFrame:
     return pd.DataFrame({"a": [1, 2, 3]})
+sink("out.parquet", asset=exported)
 """,
     )
     get(tmp_path)
@@ -217,10 +226,10 @@ from barca import asset, sink
 
 
 @asset()
-@sink("out.json")
-@sink("rows/")
 def exported() -> list:
     return [{"a": 1}, {"a": 2}]
+sink("out.json", asset=exported)
+sink("rows/", asset=exported)
 """,
     )
     get(tmp_path)
@@ -240,9 +249,9 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"region": partitions(["eu", "us"])})
-@sink("out.parquet")
 def exported(region: str) -> pd.DataFrame:
     return pd.DataFrame({"region": [region]})
+sink("out.parquet", asset=exported)
 """,
     )
     get(tmp_path)
@@ -277,12 +286,12 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"region": partitions(["eu", "us"])}, batch="all")
-@sink("out.parquet")
-@sink("out.csv")
 def exported(region: list[str]) -> duckdb.DuckDBPyRelation:
     return barca.duckdb_connection().sql(
         "select unnest(?::varchar[]) as region, 1 as n", params=[region]
     )
+sink("out.parquet", asset=exported)
+sink("out.csv", asset=exported)
 """,
     )
     get(tmp_path)
@@ -330,16 +339,16 @@ HERE = pathlib.Path(__file__).parent
 
 
 @asset()
-@sink("out.json")
 def first() -> dict:
     time.sleep(0.3)
     return {"payload": "x" * 1000}
+sink("out.json", asset=first)
 
 
 @asset(inputs={"first": first})
-@sink("second.json")
 def exported(first: dict) -> dict:
     return first
+sink("second.json", asset=exported)
 """
 
 
@@ -362,7 +371,17 @@ def test_sink_time_is_reported_beside_the_step(tmp_path, monkeypatch):
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{env.get('PYTHONPATH', '')}"
     started = time.perf_counter()
-    proc = barca(tmp_path, "get", "exported", "pipeline.py", "--json", env=env, timeout=SERVE)
+    proc = barca(
+        tmp_path,
+        "get",
+        "exported",
+        "--sinks",
+        "declared",
+        "pipeline.py",
+        "--json",
+        env=env,
+        timeout=SERVE,
+    )
     wall = time.perf_counter() - started
     assert proc.returncode == 0, proc.stdout + proc.stderr
     out = json.loads(proc.stdout)

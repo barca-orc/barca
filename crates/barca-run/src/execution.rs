@@ -298,6 +298,7 @@ async fn execute_started(
             .map(|p| p.store_path)
             .collect();
         ledger.prepare(request.cfg, true).await?;
+        ledger.check_graph(prepared.dag.ledger_digest()).await?;
         ledger
             .prefetch(barca_decide::cache::cone_keys(
                 &prepared.dag,

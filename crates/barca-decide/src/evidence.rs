@@ -29,11 +29,11 @@ pub struct Proof {
 
 /// The version in the key changes when a release decides freshness differently: proofs an
 /// earlier release published are then never read, and each node is decided once more
-/// through the cache. v5: up to 0.63.9 a proof could stand for a key that reads its upstream
-/// whole after another key of that upstream had changed (#1410).
+/// through the cache. v6 switches default asset dependencies to content hashes. A proof
+/// created for a run-hash dependency must not establish freshness across that upgrade.
 pub fn key(cfg: &barca_model::config::ResolvedConfig, revision: i64) -> String {
     format!(
-        "freshness-v5:{revision}:{}",
+        "freshness-v6:{revision}:{}",
         barca_model::hash::hex(&Sha256::digest(
             serde_json::to_vec(&(&cfg.artifact_root, &cfg.local_artifact_dir)).unwrap()
         ))
@@ -104,7 +104,7 @@ mod tests {
 
     const PIPELINE: &str = r#"
 from barca import asset, collect, partitions
-@asset(partitions={"k": partitions(["a", "b"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b"])})
 def part(k: str) -> str:
     return k
 @asset(inputs={"every": collect(part)}, partitions={"k": partitions(["a", "b"])})
@@ -130,7 +130,13 @@ def report(every: list) -> int:
     /// reads them) are decided again after the upgrade; every other proof stays valid.
     #[test]
     fn only_a_partitioned_step_that_collects_its_own_dimensions_signs_differently() {
-        let nodes = barca_python::parse::extract_nodes(PIPELINE, "t.py").unwrap();
+        let mut nodes = barca_python::parse::extract_nodes(PIPELINE, "t.py").unwrap();
+        // Exercise legacy run-hash IR directly, without exposing it in the frontend.
+        for node in &mut nodes {
+            if ["part"].contains(&node.function_name.as_str()) {
+                node.cutoff = false;
+            }
+        }
         let dag = barca_python::link::build(&nodes).unwrap();
         let alike = |name: &str| {
             crate::cache::collects_alike(&dag, dag.get_node(&format!("t.py:{name}")).unwrap())

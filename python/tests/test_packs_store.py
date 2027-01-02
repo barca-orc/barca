@@ -605,6 +605,8 @@ class Team:
             self.server = None
 
     def run(self, root: Path, *args: str, code: int | None = 0) -> subprocess.CompletedProcess:
+        if args[0] == "get" and "--server" not in args:
+            args = (*args, "--ledger")
         proc = helpers.barca(root, *args, env=self.env, timeout=SERVE)
         if code is not None:
             assert proc.returncode == code, f"barca {' '.join(args)}: {proc.stderr}"
@@ -645,7 +647,7 @@ def test_a_laptop_packs_its_copies_and_the_ledger_and_another_laptop_see_no_diff
     assert pack_files(team.b) == []
     # B changes `doubled` and `total`: it reads A's results from the store, and A then gets
     # hits for B's, reading its own inputs from its packs.
-    for root in (team.a, team.b):
+    for root in (team.a, team.b, team.server_root):
         write(root, factor=4)
     out, err = team.get(team.b)
     assert out["steps_executed"] == KEYS + 1, out["steps"]

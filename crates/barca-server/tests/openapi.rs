@@ -521,6 +521,7 @@ async fn inspection_methods_errors_read_only_and_ui_match_contract() {
         ("/runs?limit=0", "/runs"),
         ("/logs/missing", "/logs/{run_id}"),
         ("/project", "/project"),
+        ("/project/version", "/project/version"),
         ("/list", "/list"),
         ("/nodes", "/nodes"),
         ("/nodes?targets=first&sample=1", "/nodes"),
@@ -595,6 +596,14 @@ async fn inspection_methods_errors_read_only_and_ui_match_contract() {
     assert_eq!(steps["total"], 0);
     assert_eq!(steps["limit"], 1000);
     checked(&router, "GET", "/nodes?state=failed", "/nodes", 400).await;
+    let (status, _) = request_json(
+        &router,
+        "POST",
+        "/publish",
+        json!({"deployment":"1:test","node_id":"first","value":1,"imports":{}}),
+    )
+    .await;
+    assert_eq!(status, 403);
     for (method, url, path) in [
         ("POST", "/run", "/run"),
         ("POST", "/run/publish", "/run/{target}"),
@@ -2048,8 +2057,9 @@ async fn ledger_lookup_and_post_match_contract() {
 
     let bytes = br#"{"n": 1}"#;
     let object = Path::new(&config.resolved.artifact_root).join("first/h1.json");
+    let (_, head) = request_json(&router, "POST", "/ledger/lookup", json!({"hashes":[]})).await;
     let post = json!({
-        "run": {"run_id": "c-1", "command": "get", "files": ["pipeline.py"], "target": "first",
+        "run": {"graph_digest":head["graph_digest"],"run_id": "c-1", "command": "get", "files": ["pipeline.py"], "target": "first",
                 "status": "success", "steps_total": 1, "steps_executed": 1, "steps_cached": 0,
                 "started_at": "2026-10-20 12:00:00", "finished_at": "2026-10-20 12:00:01",
                 "elapsed_seconds": 1.0, "host": "laptop"},
@@ -2126,7 +2136,7 @@ async fn ledger_lookup_and_post_match_contract() {
     assert_eq!(status, 200);
     validate(&response("/ledger/lookup", 200), &body);
     assert!(body["identities"].is_array());
-    let refresh = json!({"run_id": "refresh-client", "accepted_at": 2_000_000_000.0, "nodes": ["pipeline.py:first"]});
+    let refresh = json!({"graph_digest":head["graph_digest"],"run_id": "refresh-client", "accepted_at": 2_000_000_000.0, "nodes": ["pipeline.py:first"]});
     validate(
         &contract()["paths"]["/ledger/refresh"]["post"]["requestBody"]["content"]["application/json"]
             ["schema"],
@@ -2151,7 +2161,7 @@ async fn ledger_lookup_and_post_match_contract() {
         &router,
         "POST",
         "/ledger/refresh",
-        json!({"run_id": "", "accepted_at": 0, "nodes": []}),
+        json!({"graph_digest":head["graph_digest"],"run_id": "", "accepted_at": 0, "nodes": []}),
     )
     .await;
     assert_eq!(status, 400);
@@ -2722,7 +2732,7 @@ async fn partition_grid_and_key_match_contract() {
         dir.path().join("pipeline.py"),
         r#"
 from barca import asset, partitions, partitions_from
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> dict:
     if k == "b":
         raise ValueError(f"no rows for {k}")
@@ -2967,7 +2977,7 @@ async fn with_upstream_is_carried_by_a_run_its_dry_run_its_scope_and_its_replay(
         dir.path().join("pipeline.py"),
         r#"
 from barca import asset, collect, partitions
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> int:
     return len(k)
 @asset(inputs={"values": collect(base)})
@@ -3004,7 +3014,7 @@ def share(k: str, b: int, t: int) -> str:
             .collect()
     };
     let refusal = "--partition: the selected keys read 'base', 'total' whole, and bringing them \
-                   up to date would run 3 steps outside the selection (base: 2 keys; total).";
+                   up to date would run 2 steps outside the selection (base: 2 keys), and what total would run is not known before the run.";
     let envelope = &contract()["components"]["schemas"]["Error"];
 
     // The flag where it has nothing to apply to is refused, as the CLI refuses it.

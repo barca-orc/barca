@@ -33,6 +33,11 @@ pub(crate) async fn get_cmd(
 ) -> Result<(), barca_service::BarcaError> {
     let mut cfg = barca_service::config::resolve(env)?;
     cfg.sinks_flag(sinks.as_deref())?;
+    // Server requests are routed before get_cmd. Local reads publish only
+    // when the caller or the project explicitly chose a destination mode.
+    if cfg.sinks_source == barca_service::sinks_mode::SinksSource::BuiltIn {
+        cfg.sinks = barca_service::sinks_mode::SinksMode::Off;
+    }
     if let Some(tier) = mode.cached_only {
         let request = barca_service::cached::Request {
             targets,

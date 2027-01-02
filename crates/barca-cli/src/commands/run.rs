@@ -68,7 +68,7 @@ pub(crate) async fn run_cmd(
         .await;
         let _ = log_task.await;
         let result = result?;
-        return print_multi(&result, mode, "ran", fields, &cfg, python).await;
+        return print_multi(&result, mode, "ran", fields, false, &cfg, python).await;
     }
     let target = targets.into_iter().next().unwrap_or_default();
     let result = barca_service::commands::run_streaming(

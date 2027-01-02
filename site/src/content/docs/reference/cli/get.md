@@ -18,8 +18,8 @@ barca get [target[,target...]] [file.py|dir/ ...]
 
 | Flag | Meaning |
 |---|---|
-| `--refresh a,b` | Recompute the named assets (one comma-separated list) and everything downstream of them in the target's cone. The target itself may be named. |
-| `--no-cascade` | With `--refresh`: recompute only the named assets. Downstream assets stay cached and do not reflect the refresh; barca warns. |
+| `--refresh a,b` | Recompute the named assets (one comma-separated list). By default consumers run when their input bytes change. The target itself may be named. |
+| `--no-cascade` | With `--refresh`: recompute only the named assets. Normal cache checks still apply. Changed input bytes invalidate consumers. |
 | `--refresh-all` | Recompute every asset in the target's cone. |
 | `--dry-run` | Report each step as cached or to run, and why, without running or writing anything. |
 | `--poll-sensors` | With `--dry-run`: run the sensors and predict with what they return; nothing is recorded. Experimental. |
@@ -35,9 +35,9 @@ barca get [target[,target...]] [file.py|dir/ ...]
 | `-o url`, `--expires <DURATION>` | Print a signed HTTPS link to each result in a cloud store, valid for `--expires` (default `1h`, at most `7d`). Experimental. |
 | `--batch <[NODE=]none\|all\|N>` | Override how keys are grouped into calls for nodes that declare `batch=` ([Batched Partitions](/reference/batched-partitions/)). |
 | `--allow-paused` | Run a target that `barca pause` paused ([Pausing Assets](/reference/cli/pause/)). |
-| `--sinks off\|local:<dir>\|declared` | Where this run writes its `@sink`s: `off` writes none, `local:<dir>` writes each under `<dir>` and never at its declared destination, `declared` (the default) overrides `BARCA_SINKS` and `sinks` under `[env.<name>]` in barca.toml. The run prints `[barca] sinks: ...` and has `sinks_mode` in its JSON, and so does its `--dry-run`. On a server it is a usage error unless the server runs with the same mode ([Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run)). Experimental. |
+| `--sinks off\|local:<dir>\|declared` | Where this run writes its sinks: `off` writes none, `local:<dir>` writes each under `<dir>` and never at its declared destination, `declared` publishes to the declared paths. Local `get` defaults to `off` and servers default to `declared`. The flag overrides `BARCA_SINKS` and `sinks` under `[env.<name>]` in barca.toml. The run prints `[barca] sinks: ...` and has `sinks_mode` in its JSON, and so does its `--dry-run`. On a server it is a usage error unless the server runs with the same mode ([Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run)). Experimental. |
 | `--queue next\|last\|first` | On a server only: `last` joins its run queue behind every waiting run, scheduled ones included, and at scheduled priority ([Operating barca serve](/reference/serve-ops/#queue-a-run-last---queue-last)); `first` starts ahead of every waiting run, on a server whose barca.toml sets `[server] queue_first = true` (any other refuses it, exit 2) ([Queue a run first](/reference/serve-ops/#queue-a-run-first---queue-first)). A usage error when the command runs on this machine. Experimental. |
-| `--server [URL]`, `--local` | Run on a `barca serve` (its deployed code), or ignore a configured server ([Server Mode](/reference/server-mode/)). |
+| `--server [URL]`, `--local`, `--ledger` | A configured server runs its deployed code by default. Use `--local` for independent execution or `--ledger` for local computation with the shared store ([Server Mode](/reference/server-mode/)). |
 
 
 ## Example
@@ -178,7 +178,7 @@ will run  no cached result for this code and these inputs  pipeline.py:total
 ```
 
 An asset that reads a `@sensor` is cached against the sensor's value: when the sensor returns a
-new value, the asset and everything downstream of it re-run. `--dry-run` predicts from the
+new value, the asset runs. Further steps depend on its output by default. `--dry-run` predicts from the
 sensor's last recorded value and says so in `detail`; before the sensor has ever run, its
 consumers are `unknown` (`reason: "sensor_output_unknown"`). `--dry-run --poll-sensors`
 (experimental) runs the sensors instead and records nothing, so `up_to_date` in its JSON says

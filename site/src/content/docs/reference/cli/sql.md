@@ -242,7 +242,7 @@ barca's own records are tables in a `barca` schema, so they never clash with a v
 
 | Table | One row per | Columns |
 |---|---|---|
-| `barca.runs` | run | the keys of `barca history --json` runs: `run_id`, `command`, `files`, `target`, `job`, `status`, `steps_total`, `steps_executed`, `steps_cached`, `attempts`, `started_at`, `finished_at`, `elapsed_seconds`, `triggered_by`, `scheduled_at`, `schedule_id`, `client_run_id`, `failure` (a struct of `node` and `error`, null when no step failed), `principal`, `trigger_reason`, `cancellation` (a struct of `by`, `principal`, `started`, `waiting_behind`, `same_as`, null unless a server cancelled the run), `sinks_mode` (a struct of `mode` and `dir`, null for a run that wrote its `@sink`s as declared; [Sinks](/reference/sinks/)) |
+| `barca.runs` | run | the keys of `barca history --json` runs: `run_id`, `command`, `files`, `target`, `job`, `status`, `steps_total`, `steps_executed`, `steps_cached`, `attempts`, `started_at`, `finished_at`, `elapsed_seconds`, `triggered_by`, `scheduled_at`, `schedule_id`, `client_run_id`, `failure` (a struct of `node` and `error`, null when no step failed), `principal`, `trigger_reason`, `cancellation` (a struct of `by`, `principal`, `started`, `waiting_behind`, `same_as`, null unless a server cancelled the run), `sinks_mode` (a struct of `mode` and `dir`, null for a run that wrote its `sink`s as declared; [Sinks](/reference/sinks/)) |
 | `barca.materializations` | step result (successful or failed; cache hits are not results) | `node_id` (with `[key]` for a partition), `partition`, `run_id`, `run_hash`, `status`, `created_at`, `elapsed_seconds`, `cpu_seconds`, `max_rss_bytes`, `attempts`, `format`, `size_bytes`, `artifact`, `content_hash`, `error_type`, `error_message`, `rows` (rows of a tabular result, null when not counted) |
 | `barca.nodes` | node | `barca status --json`, flattened: `id`, `name`, `kind`, `partitioned`, `inputs`, `env`, `state`, `reason`, `detail`, `health`, `health_reason`, `signals` (the kinds, a list), `measured`, `cause`, `root_id`, `root_kind`, `root_node`, `gap_seconds`, `last_check_at`, `last_check_outcome`, `refresh_schedule`, `next_tick`, `missed_ticks`, `stale_since`, `expected_fresh_at`, `recheck_at`, `no_estimate`, `run_hash`, `artifact`, `local`, `partitions_total`, `partitions_cached`, `partitions_missing`, `partitions_empty`, and `last_status`, `last_created_at`, `last_elapsed_seconds`, `last_run_hash`, `last_artifact`, `last_format`, `last_size_bytes`, `last_rows`, `last_content_hash`, `last_error` from `last_materialization` |
 | `barca.schedules` | scheduled node | the `schedule` block of `barca status --json` with what names the node: `id`, `name`, `kind`, `cron`, `interval_seconds`, `targets` (the nodes one tick brings up to date, a list), `next_fire`, `last_fired`, `last_status`, `last_run_id`, `state`, `state_detail`, `late`, `late_since`, `paused`, `paused_until`, `failing`, `failures`, `max_failures`, `skip_reason`, `live`, `typical_queue_wait_seconds`, `typical_run_seconds`, `queue_bound` |
@@ -358,7 +358,7 @@ status-fields`: "Cause", "Root", "Times"). Each query below runs as written, on 
 and on a server (`--server`). The answers shown are over this project, written twenty minutes
 before, with `inbox` and `orders` computed once, `clean`, `reviewed`, `ledger` and `totals`
 never, and two recorded ticks of `inbox` that each waited 400 seconds for a run slot and
-whose run failed before it reached `clean`:
+whose run failed before it reached `clean`.
 
 ```python
 from barca import Always, Manual, Schedule, asset, sensor
@@ -407,7 +407,7 @@ from barca.nodes
 
 ```
 gap_seconds  not_fresh  unbounded
-4660         4          4
+2330         4          4
 ```
 
 The gap by source file (a node's id starts with its file):
@@ -421,7 +421,7 @@ from barca.nodes group by all order by gap_seconds desc
 
 ```
 file         not_fresh  gap_seconds
-pipeline.py  4          4660
+pipeline.py  4          2330
 ```
 
 The top roots: what explains the nodes that are not fresh, by how many each holds and their
@@ -435,9 +435,9 @@ group by all order by nodes desc, gap_seconds desc, root_node limit 10
 
 ```
 root_kind    root_node             nodes  gap_seconds
-no_schedule  pipeline.py:ledger    2      2330
+no_schedule  pipeline.py:ledger    2      1165
 never_run    pipeline.py:clean     1      1165
-no_schedule  pipeline.py:reviewed  1      1165
+no_schedule  pipeline.py:reviewed  1      0
 ```
 
 Nodes nothing scheduled will refresh, oldest first:
@@ -450,8 +450,6 @@ from barca.nodes where cause = 'no_refresh_path' order by stale_since, name
 ```
 name      health     root_kind    root_node             stale_since
 ledger    never_run  no_schedule  pipeline.py:ledger    2026-11-17T20:16:35Z
-reviewed  never_run  no_schedule  pipeline.py:reviewed  2026-11-17T20:16:35Z
-totals    never_run  no_schedule  pipeline.py:ledger    2026-11-17T20:16:35Z
 ```
 
 Overdue nodes (ticks reached them and did not leave them fresh), with how many ticks missed

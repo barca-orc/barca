@@ -315,7 +315,7 @@ pub(crate) fn walk_with<'a>(
     while let Some(id) = queue.pop_front() {
         let target = targets.contains(id);
         let task_target = target && dag.get_node(id).is_some_and(|n| n.kind() == NodeKind::Task);
-        let held = !target && paused.contains(id);
+        let held = paused.contains("*") || (!target && paused.contains(id));
         if user.contains(id)
             || held
             || (manual && !task_target && pins_itself(dag, id) && !refreshed(policy, id))

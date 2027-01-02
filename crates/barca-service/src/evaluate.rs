@@ -2,8 +2,7 @@
 //! would be if each given node had the supplied value.
 //!
 //! A given value is a pin that lasts one request. The nodes that read a given value on the way
-//! to a target (the *slice*) are computed; every other input of the slice (a *boundary* node)
-//! is read at the result the project recorded, stale or not, and never computed. The run
+//! to a target (the *slice*) are computed. All other inputs must be supplied. The run
 //! records in a scratch state of its own beside the environment's metadata database
 //! ([`Scratch`]): nothing is written to the project's database or artifacts.
 
@@ -193,9 +192,6 @@ pub struct Slice {
     /// The nodes computed: those that read a given node on the way to a target, in
     /// dependency order.
     pub nodes: Vec<String>,
-    /// The inputs of [`Self::nodes`] that are neither given nor computed, each with a node
-    /// that reads it.
-    pub boundary: Vec<(String, String)>,
 }
 
 fn usage(message: String) -> BarcaError {
@@ -203,7 +199,7 @@ fn usage(message: String) -> BarcaError {
 }
 
 /// Why a node that would be computed cannot be: `None` for an unpartitioned, deterministic
-/// `@asset` with no sink that is computed on request.
+/// `@asset` that can be computed on request. Publications are outside the slice.
 fn not_evaluable(node: &barca_model::ir::DagNode) -> Option<&'static str> {
     let decl = &node.decl;
     if node.kind() != crate::NodeKind::Asset {
@@ -222,9 +218,6 @@ fn not_evaluable(node: &barca_model::ir::DagNode) -> Option<&'static str> {
     if decl.batch.is_some() {
         return Some("it is batched");
     }
-    if !decl.hashed_sinks().is_empty() {
-        return Some("it has a sink");
-    }
     if !decl.deterministic {
         return Some("it is declared deterministic=False");
     }
@@ -234,9 +227,7 @@ fn not_evaluable(node: &barca_model::ir::DagNode) -> Option<&'static str> {
     None
 }
 
-/// Check a request against the graph: which nodes it computes and which it reads as recorded.
-/// Every refusal is a usage error naming the node and the rule. It reads no state: what
-/// depends on recorded results (a boundary node never run, a pin) is checked by [`evaluate`].
+/// Validate the complete slice before opening any state or starting a worker.
 pub fn slice(dag: &Dag, targets: &[String], given: &[String]) -> Result<Slice, BarcaError> {
     if targets.is_empty() {
         return Err(usage("name at least one asset to evaluate".into()));
@@ -326,23 +317,19 @@ pub fn slice(dag: &Dag, targets: &[String], given: &[String]) -> Result<Slice, B
              Use `barca get {name}` for the pipeline's own value."
         )));
     }
-    let mut boundary: Vec<(String, String)> = Vec::new();
     for id in &nodes {
         let node = dag.get_node(id).expect("a node of the graph");
         if let Some(why) = not_evaluable(node) {
             return Err(usage(format!(
                 "'{}' cannot be evaluated: {why}\nEvery node between a given value and a \
-                 target must be an unpartitioned, deterministic @asset with no sink.",
+                 target must be an unpartitioned, deterministic @asset.",
                 short_name(id)
             )));
         }
         let mut inputs = dag.upstream(id);
         inputs.sort_unstable();
         for up in inputs {
-            if given_set.contains(up)
-                || computed.contains(up)
-                || boundary.iter().any(|(seen, _)| seen == up)
-            {
+            if given_set.contains(up) || computed.contains(up) {
                 continue;
             }
             if dag
@@ -355,14 +342,18 @@ pub fn slice(dag: &Dag, targets: &[String], given: &[String]) -> Result<Slice, B
                     short_name(up)
                 )));
             }
-            boundary.push((up.to_string(), id.clone()));
+            let name = short_name(up);
+            return Err(usage(format!(
+                "'{name}', an input of '{}', is not given. Supply --given {name}=VALUE. \
+                 To use the project's value, run barca get {name} -o value and pass the result.",
+                short_name(id)
+            )));
         }
     }
     Ok(Slice {
         targets,
         given: given_ids,
         nodes,
-        boundary,
     })
 }
 
@@ -592,10 +583,8 @@ impl Scratch {
             // evaluation changes nothing there. The scratch is bounded here instead.
             scratch.cache_max_size = barca_model::cache_size::MaxSize::Off;
             scratch.cache_pack_small = false;
-            // No sink is written, whatever the project's setting says: the nodes computed
-            // have none (`not_evaluable`), and a held node's sink is the project's to
-            // publish. Without this, a held node's cache hit would be published again at
-            // its real destination, because this state has no record that it ever was.
+            // A publication is outside the pure slice. Disable both writes from
+            // freshly computed assets and republishing on scratch cache hits.
             scratch.sinks = barca_model::sinks_mode::SinksMode::Off;
             return Ok(Self {
                 cfg: scratch,
@@ -665,86 +654,6 @@ impl Recorded {
                 .map(|row| (row.run_hash, row.output, row.id)),
         }
     }
-}
-
-/// The run hash a boundary node is held at: its recorded run hash with which materialization
-/// of it is read, so that a result written again under the same run hash (`barca get
-/// --refresh NODE` of unchanged code) is another input and what was computed from the old
-/// bytes is not a cache hit. The materialization is named by the hash of its bytes when that
-/// was recorded, else by its row. Only the scratch state ever sees this hash.
-fn recorded_run_hash(run_hash: &str, output: &OutputRef, row: i64) -> String {
-    let which = match &output.content_hash {
-        Some(digest) => format!("content\0{digest}"),
-        None => format!("row\0{row}"),
-    };
-    crate::hash::sha256_hex(format!("barca-recorded\0{run_hash}\0{which}").as_bytes())
-}
-
-/// `recorded` as a file this machine has: itself, or its local copy when it names an object
-/// of the project's store. `None` when it is not on this disk.
-fn local_copy(cfg: &crate::config::ResolvedConfig, recorded: &str) -> Option<String> {
-    // The local copy of an object of the project's store first: it is what a run reads.
-    let mirrored = || {
-        let rel = recorded
-            .strip_prefix(cfg.artifact_root.trim_end_matches('/'))?
-            .strip_prefix('/')?;
-        if rel
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
-            return None;
-        }
-        let local = Path::new(&cfg.local_artifact_dir).join(rel);
-        local.is_file().then(|| local.display().to_string())
-    };
-    if recorded.contains("://")
-        && let Some(local) = mirrored()
-    {
-        return Some(local);
-    }
-    // A plain path, or a `file://` store's object: the file it names.
-    let path = barca_model::uri::local_path(recorded)?.to_str()?;
-    crate::packs::is_file(path).then(|| path.to_string())
-}
-
-/// Each boundary node held at the result the project recorded, and the run hashes the
-/// project recorded those results under.
-async fn boundary_seeds(
-    cfg: &crate::config::ResolvedConfig,
-    recorded: &Recorded,
-    boundary: &[(String, String)],
-) -> Result<(Vec<Seed>, Vec<String>), BarcaError> {
-    let mut seeds = Vec::with_capacity(boundary.len());
-    let mut run_hashes = Vec::with_capacity(boundary.len());
-    for (id, reader) in boundary {
-        let name = short_name(id);
-        let Some((run_hash, mut output, row)) = recorded.result(id).await else {
-            return Err(usage(format!(
-                "'{name}', an input of '{}', is not given and has no recorded result: an \
-                 evaluation reads such an input as the pipeline last computed it and never \
-                 computes it\nCompute it first: barca get {name}",
-                short_name(reader)
-            )));
-        };
-        let Some(local) = local_copy(cfg, &output.path) else {
-            return Err(usage(format!(
-                "'{name}', an input of '{}', is recorded at {}, which is not on this machine's \
-                 disk: an evaluation reads its inputs from local files and fetches nothing\n\
-                 Bring it back first: barca get {name}",
-                short_name(reader),
-                barca_model::uri::diagnostic_uri(&output.path)
-            )));
-        };
-        output.path = local;
-        seeds.push(Seed {
-            node_id: id.clone(),
-            run_hash: recorded_run_hash(&run_hash, &output, row),
-            output,
-            kind: Seeded::Recorded,
-        });
-        run_hashes.push(run_hash);
-    }
-    Ok((seeds, run_hashes))
 }
 
 /// `python -m barca._value` for the scratch state.
@@ -1354,14 +1263,7 @@ pub async fn evaluate(
             known.insert(id.as_str(), format);
         }
     }
-    // From before the inputs are looked up until the values are read, an eviction in this
-    // process (a server's `POST /gc`, the size check after another run) leaves the recorded
-    // results this evaluation reads where they are: the run takes its own hold only when it
-    // starts, and a run in the scratch state names no result of the project.
-    let hold = barca_store::gc::pin("evaluation");
-    let (mut seeds, recorded_hashes) = boundary_seeds(cfg, &recorded, &checked.boundary).await?;
-    hold.run_hashes(recorded_hashes.iter());
-    hold.nodes(seeds.iter().map(|seed| seed.node_id.clone()));
+    let mut seeds = Vec::with_capacity(checked.given.len());
     // Its reader and view close before the run: the project's database is not held meanwhile.
     drop(recorded);
     let scratch = Scratch::open(cfg)?;
@@ -1386,18 +1288,9 @@ pub async fn evaluate(
         .map(|seed| {
             let name = short_name(&seed.node_id);
             let said = barca_decide::freshness::pin_lost(&seed.node_id);
-            let means = match seed.kind {
-                Seeded::Given => format!(
-                    "the value given for '{name}' is no longer in the evaluation's scratch \
-                     directory: it was removed while the evaluation ran\nRun the evaluation \
-                     again."
-                ),
-                Seeded::Recorded => format!(
-                    "'{name}', an input read as the pipeline recorded it, lost its artifact \
-                     while the evaluation ran\nBring it back and evaluate again: barca get \
-                     {name}"
-                ),
-            };
+            let means = format!(
+                "the value given for '{name}' is no longer in the evaluation's scratch directory. Run the evaluation again."
+            );
             (said, usage(means))
         })
         .collect();
@@ -1444,7 +1337,6 @@ pub async fn evaluate(
             })?,
         ));
     }
-    drop(hold);
     let failure = crate::results::first_multi_failure(&result);
     Ok(Evaluation {
         status: if failure.is_some() {

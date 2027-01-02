@@ -38,7 +38,12 @@ owner decision 2026-11-22). Unknown writes and protected bytes may overshoot wit
 bound. Over-target automatic passes reconsider all older superseded generations and current
 protections, even with active runs and queued work; unchanged size is not evidence that an
 old protection still holds. Deletion remains bounded per pass and respects the same safety
-rules as manual GC. A later pass retries unfinished eligible work.
+rules as manual GC. Both keep the latest sensor observation without a confirmed
+store copy. A poll can report no change without supplying the prior value.
+Automatic passes additionally protect the newest successful
+result per `partitions_from` key without a confirmed store copy. A missing key may
+never be computed again. Explicit GC may reclaim these results under its normal
+eviction order. A later pass retries unfinished eligible work.
 
 Completed passes expose `pressure` in GC JSON and the latest completed pass in server health
 (`cache.pressure`, null initially). Budgeted bytes exclude backups. Protected reasons are
@@ -61,6 +66,7 @@ Conformance: `checkpoint_revisits_old_generations_when_busy_run_protections_chan
 | --- | --- | --- | --- | --- | --- |
 | `.gitignore` | Rust (`layout::ensure_env_dirs`); Python (`_sql.py`) writes it too when it is missing | `*`, so git ignores `.barca/` | never | no | yes |
 | `metadata.db` | Rust (`db/`) | the local libSQL metadata database | the user (`barca state reset` moves it aside) | no | yes |
+| `metadata.db.graphs/` | Rust (`barca_server::revision`) | private source and graph snapshots, numbered locally, plus the current receipt and writer lock | operator-managed history, separate from metadata backups | no | no |
 | `metadata.db-wal` | Rust (libSQL) | the database's write-ahead log; a process that writes keeps it while it has the database open and folds it into `metadata.db` when its command ends. A read command (`status`, `history`, `stats`, `logs`, `doctor`, what `sql` reads) opens the database read-only and creates the file empty if it is missing | libSQL, when the last process with the database open closes it and that process is one that writes: a read command that closes last leaves the file (0 bytes when no write is in it) and `metadata.db-shm` until the next command that writes ends; `barca state reset` | no | yes |
 | `metadata.db-shm` | Rust (libSQL) | the write-ahead log's shared-memory index (32 KB); created and removed with `metadata.db-wal`, so it too stays after a read command | libSQL, with `metadata.db-wal`; `barca state reset` | no | yes |
 | `metadata.db.lock` | Rust (`db::acquire_file_lock`) | cross-process lock file, held for each operation a process makes on the DB (the read commands and a server's read routes read without it); a process waiting for it sets its modification time, which is how the holder knows to give way (#1056) | never (empty) | no | yes |

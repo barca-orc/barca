@@ -34,25 +34,25 @@ def inbox() -> int:
     return 1
 
 
-@asset(inputs={"n": inbox}, freshness=Always)
+@asset(cutoff=True, inputs={"n": inbox}, freshness=Always)
 def orders(n: int) -> dict:
     time.sleep(0.6)
     return {"n": n, "version": VERSION}
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(cutoff=True, inputs={"o": orders}, freshness=Always)
 def clean(o: dict) -> dict:
     time.sleep(0.8)
     return o
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(cutoff=True, inputs={"o": orders}, freshness=Always)
 def side(o: dict) -> dict:
     time.sleep(0.4)
     return o
 
 
-@asset(inputs={"c": clean, "s": side}, freshness=Always)
+@asset(cutoff=True, inputs={"c": clean, "s": side}, freshness=Always)
 def report(c: dict, s: dict) -> dict:
     time.sleep(0.5)
     return {"c": c, "s": s}
@@ -63,7 +63,7 @@ def gate(o: dict) -> dict:
     return {"n": o["n"]}
 
 
-@asset(inputs={"g": gate}, freshness=Always)
+@asset(cutoff=True, inputs={"g": gate}, freshness=Always)
 def below_gate(g: dict) -> dict:
     return g
 
@@ -73,7 +73,7 @@ def feed() -> float:
     return time.time()
 
 
-@asset(inputs={"f": feed}, freshness=Always)
+@asset(cutoff=True, inputs={"f": feed}, freshness=Always)
 def feed_rows(f: float) -> dict:
     time.sleep(3.0)
     return {"f": f}
@@ -178,7 +178,11 @@ def test_estimates_are_within_the_stated_error_on_a_real_server(project, serve):
                         assert node["recheck_at"] is not None, node
                         assert node["recheck_at"] == node["refresh_path"]["next_tick"], node
                         # Out of date since the edit, to the second.
-                        assert abs(_at(node["stale_since"]) - edited) <= 3, (node, edited)
+                        if name == "orders":
+                            assert abs(_at(node["stale_since"]) - edited) <= 3, (node, edited)
+                        else:
+                            # Downstream staleness is established only after the new inputs are written.
+                            assert edited - 1 <= _at(node["stale_since"]) <= time.time() + 1
             # A node below a cutoff asset that would run is undecided: rechecked, never
             # promised fresh.
             below = state["below_gate"]
@@ -243,8 +247,8 @@ def test_every_surface_carries_the_same_times(project, serve):
     assert local["orders"][3] == local["report"][3] == "scheduler_off", local
     assert local["loose"][3] == "no_path", local
     assert abs(_at(local["orders"][0]) - edited) <= 3, local
-    # What is below `orders` has been out of date as long; a fresh node has no time.
-    assert local["clean"][0] == local["orders"][0] == local["report"][0], local
+    # Readers await content, so only the changed source has a stale time.
+    assert local["clean"][0] is None and local["report"][0] is None, local
     assert local["inbox"][0] is None and local["feed_rows"][0] is None, local
     # Never run: since the file was last written.
     assert local["loose"][0] is not None, local

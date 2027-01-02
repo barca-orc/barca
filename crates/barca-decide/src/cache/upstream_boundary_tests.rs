@@ -406,10 +406,10 @@ async fn bracketed_canonical_paths_register_complete_partition_identities() {
 
 const LEDGER: &str = r#"
 from barca import asset, sensor
-@asset()
+@asset(cutoff=True)
 def a() -> int:
     return 1
-@asset(inputs={"a": a})
+@asset(cutoff=True, inputs={"a": a})
 def b(a: int) -> int:
     return a + 1
 @sensor()
@@ -425,7 +425,13 @@ def d(c: int) -> int:
 
 #[test]
 fn cone_keys_are_the_run_hashes_a_run_computes_except_below_a_sensor() {
-    let nodes = barca_python::parse::extract_nodes(LEDGER, "t.py").unwrap();
+    let mut nodes = barca_python::parse::extract_nodes(LEDGER, "t.py").unwrap();
+    // Exercise legacy run-hash IR directly, without exposing it in the frontend.
+    for node in &mut nodes {
+        if ["a", "b"].contains(&node.function_name.as_str()) {
+            node.cutoff = false;
+        }
+    }
     let dag = barca_python::link::build(&nodes).unwrap();
     let phases = barca_compile::planner::plan_from_dag(
         &dag,

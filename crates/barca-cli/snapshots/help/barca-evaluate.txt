@@ -6,14 +6,14 @@ Arguments:
   [ARGS]...  Target asset(s), then optional files/directories; omit files to discover the project
 
 Options:
-      --given <NODE=VALUE>  Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable
+      --given <NODE=VALUE>  Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable
       --json                Accepted for symmetry with the other commands: the output is always JSON
       --pretty              Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form)
-      --env <ENV>           Read the other inputs from this environment's results
+      --env <ENV>           Use this environment's evaluation scratch space
       --timeout <SECONDS>   Cancel the evaluation and fail (exit 3) after this many seconds (default: 60)
       --queue <PLACE>       On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused [possible values: next, last, first]
-      --server [<URL>]      Use a server (URL or configured); get/run execute its deployed code
-      --local               Run on this machine; ignore a configured server and this project's barca serve
+      --server [<URL>]      Select a server by URL, configuration or --server=project where supported
+      --local               Run on this machine and ignore a configured server
   -h, --help                Show concise command help
       --examples            Show all command examples without running anything
 

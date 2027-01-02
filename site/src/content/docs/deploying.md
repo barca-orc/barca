@@ -52,24 +52,18 @@ same API through the proxy described below.
 
 ## Running commands on the server's own machine
 
-A `barca` command typed in the directory the server runs in goes to the server, with nothing
-configured. The server listens on a Unix socket inside the project, `.barca/serve.sock`, and
-the command finds it there:
+Local commands use the current checkout unless a server is configured or selected.
+Choose the project socket explicitly to share the running server’s queue and avoid
+waiting on its metadata lock.
 
 ```bash
-# In the server's project directory, as the user the server runs as.
-barca get daily_report      # joins the server's run queue; the result prints here
-barca status                # the server's answer
-barca gc                    # the server evicts its cache, between its own writes
-barca get daily_report --local   # run in this process instead, beside the server
+barca get daily_report --server=project
+barca status --server=project
+barca gc --server=project
+barca get daily_report --local
 ```
 
-```
-[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)
-```
-
-The server is the one process that writes its metadata database, so a second process beside
-it would wait on the database's lock; this is why the commands go through it. The socket is
+The socket is
 owner-only (mode `0600`) and asks for no token, even with project tokens on. `barca state
 restore` and `barca state reset` refuse while the server is up.
 [Server Mode](/reference/server-mode/) ("In the server's own project") lists what each command
@@ -104,8 +98,9 @@ instead. If the connection drops during a run, the client exits 3 naming the run
 run continues on the server (`barca history --server`). [Server Mode: a Shared Ledger and --server](/reference/server-mode/) has the full
 rules, and the few declared differences from a local run (the server's paths, `triggered_by`).
 
-The client sends no credentials. Reach the server over a private network (a VPN, Tailscale,
-an internal load balancer), or through a proxy that admits the client's network.
+With [project tokens](/auth/) enabled, set `BARCA_SERVER_TOKEN` on the client.
+Use HTTPS for remote requests. Authentication defaults to off. Restrict access to
+trusted clients.
 
 ## The server as the team's ledger
 
@@ -113,7 +108,7 @@ an internal load balancer), or through a proxy that admits the client's network.
 The [server-ledger design (RFC-0007)](/rfcs/0007-server-mode/) is accepted and implemented:
 the run contract over HTTP (#393), the CLI's `--server` (#394) and the ledger (#402). A laptop
 with `[server] url` (or `BARCA_SERVER`) pointing at this server and `[remote]` pointing at its
-store runs `barca get` locally, reads cache hits from the server's ledger and posts what it
+store can run `barca get --ledger` locally, read cache hits from the server’s ledger and post what it
 computes ([Server Mode](/reference/server-mode/)); `barca status`,
 `history` and `stats` answer from the server. `--local` runs against the laptop's own ledger
 and sends nothing. With a remote store the server backs its history up there, as described below.

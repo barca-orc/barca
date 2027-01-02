@@ -69,11 +69,20 @@ pub(crate) async fn print_multi(
     mode: OutputMode,
     verb: &str,
     fields: Option<&[String]>,
+    sql_only: bool,
     cfg: &barca_service::config::ResolvedConfig,
     python: &std::path::Path,
 ) -> Result<(), barca_service::BarcaError> {
     let mut values = Vec::with_capacity(result.targets.len());
     for (_, target) in &result.targets {
+        if sql_only {
+            values.push(barca_service::values::graph_artifacts(
+                target.final_output.as_ref(),
+                target.partitions.as_deref(),
+                target.key_summary.as_ref(),
+            ));
+            continue;
+        }
         values.push(
             barca_service::values::task_output(
                 python,

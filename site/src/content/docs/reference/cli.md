@@ -76,8 +76,9 @@ you have installed.
 |---|---|---|
 | [`get`](/reference/cli/get/) | `barca get [target[,target...]] [file.py\|dir/ ...] [--refresh a,b [--no-cascade] \| --refresh-all]` | Get assets — cache-aware; prints their artifact paths |
 | [`run`](/reference/cli/run/) | `barca run <task[,task...]> [file.py\|dir/ ...] [--refresh a,b [--no-cascade] \| --refresh-all]` | Run task(s) (always re-run) |
+| [`graph`](/reference/cli/graph/) | `barca graph SOURCE [TARGET...] [--plan \| --submit[=URL]]` | Plan or run a graph locally, or submit deployed operations to a server |
 | [`plan`](/reference/cli/plan/) | `barca plan [file.py\|dir/ ...]` | Emit the execution plan as JSON (experimental) |
-| [`evaluate`](/reference/cli/evaluate/) | `barca evaluate <target...> [file.py\|dir/ ...] --given NODE=VALUE [--timeout SECONDS] [--server [URL] \| --local]` | What assets would be for values given in place of other assets; records nothing in the project (experimental) |
+| [`evaluate`](/reference/cli/evaluate/) | `barca evaluate <target...> [file.py\|dir/ ...] --given NODE=VALUE [--timeout SECONDS] [--server [URL] \| --local]` | Evaluate a slice with all boundary inputs supplied (experimental) |
 | [`doctor`](/reference/cli/doctor/) | `barca doctor [file.py\|dir/ ...] [--json] [--server [URL] \| --local]` | Diagnose project prerequisites (and a server) without running steps |
 | [`logs`](/reference/cli/logs/) | `barca logs [run_id] [--step NAME] [--stream S] [-f] [--json]` | A run's recorded step stdout and stderr (default: the most recent run) |
 | [`history`](/reference/cli/history/) | `barca history [RUN_ID] [--status S] [--target NAME] [--triggered-by T] [--not-triggered-by T] [--search TEXT] [--since WHEN] [--until WHEN] [--activity] [-l N \| --all] [--json\|--pretty]`, `barca history RUN_ID --keys [--node NAME]` | Show recent runs (with `--status running`, what each is executing now), one run's steps and errors, or the last day's activity by hour |
@@ -87,7 +88,7 @@ you have installed.
 | [`gc`](/reference/cli/gc/) | `barca gc [--dry-run] [--max-size SIZE] [--json]` | Evict cached results to keep .barca/ under its size limit (experimental) |
 | [`serve`](/reference/cli/serve/) | `barca serve [file.py\|dir/ ...] [--port N] [--host IP] [--watch] [--no-schedule] [--timezone TZ] [--read-only] [--drain-timeout SECONDS] [--max-runs N] [--capacity N] [--run-timeout SECONDS] [--auth off\|token]` | Run the HTTP API server |
 | [`queue`](/reference/cli/queue/) | `barca queue [pause\|resume] [--server [URL]] [--json]` | A server's run queue; pause or resume it (experimental) |
-| [`pause`](/reference/cli/pause/) | `barca pause [target] [--downstream] [--schedule NODE [--until WHEN]] [--json]` | Stop scheduled ticks and requests from computing an asset, or pause one schedule (experimental) |
+| [`pause`](/reference/cli/pause/) | `barca pause [target] [--downstream] [--schedule NODE [--until WHEN]] [--json]` | Hold an asset, the graph (`*`), a sink (`sink=PATH`) or a schedule (experimental) |
 | [`resume`](/reference/cli/pause/) | `barca resume [target] [--downstream \| --all] [--schedule NODE] [--json]` | Let a paused asset be computed again, or resume one schedule (experimental) |
 | [`tokens`](/reference/cli/tokens/) | `barca tokens bootstrap` | Print a one-use code to connect to a server with --auth token (experimental) |
 | [`list`](/reference/cli/list/) | `barca list [file.py\|dir/ ...] [--groups] [-l N \| --all] [--json]` | List discovered definitions and their deps |
@@ -101,6 +102,9 @@ you have installed.
 | `--help` | `barca --help` | Show help |
 
 </div>
+
+A configured server executes `get` and `run` by default. Use `--ledger` for local
+computation against the shared ledger with a matching graph and store.
 
 `get`, `run`, `status`, `list`, `history` and `stats` also take `--server [<url>]`, which runs
 the command on a `barca serve` and prints it here as the local command would, and `--local`,

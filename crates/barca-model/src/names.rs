@@ -3,9 +3,21 @@
 //! names a node in a message share these, and `barca_compile::targets` re-exports them at their old
 //! paths.
 
+/// Strip only a partition suffix. Brackets in a Python source path belong to the id.
+pub fn base_id(id: &str) -> &str {
+    if !id.ends_with(']') {
+        return id;
+    }
+    let start = id.find(".py:").map_or(0, |i| i + 4);
+    match id[start..].find('[') {
+        Some(offset) => &id[..start + offset],
+        None => id,
+    }
+}
+
 /// The function name of a node id (`pipeline.py:src` -> `src`, `pipeline.py:p[k=v]` -> `p`).
 pub fn short_name(node_id: &str) -> &str {
-    let base = node_id.split('[').next().unwrap_or(node_id);
+    let base = crate::names::base_id(node_id);
     base.rsplit(':').next().unwrap_or(base)
 }
 
@@ -25,6 +37,6 @@ pub fn target_name_matches(id: &str, name: &str) -> bool {
 
 /// Does the asset part of a `--refresh` selector (short name or full id) identify `node_id`?
 pub fn refresh_name_matches(node_id: &str, name: &str) -> bool {
-    let name = name.split('[').next().unwrap_or(name);
+    let name = crate::names::base_id(name);
     node_id == name || node_id.ends_with(&format!(":{name}"))
 }

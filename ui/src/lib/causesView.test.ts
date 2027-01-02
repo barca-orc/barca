@@ -99,7 +99,7 @@ describe('the to-do list of the generated project', () => {
     expect(lines('failure:billing.py:check__invoices')).toEqual(['holds 1 node (0 assets)', '1 failing', '1d of gap across nodes (node-time) · 1 with no estimate'])
     expect(lines('scheduler_off')).toEqual(['holds 1 node (0 assets)', '1 no refresh path', '8h of gap across nodes (node-time) · 1 with no estimate'])
     // The queued run covers `orders_enriched`; `revenue_hourly` below it is promised no time.
-    expect(lines('input:orders.py:orders_enriched')).toEqual(['holds 2 nodes (2 assets)', '2 queued', '10s of gap across nodes (node-time) · 1 with no estimate'])
+    expect(lines('input:orders.py:orders_enriched')).toEqual(['holds 2 nodes (2 assets)', '1 queued · 1 undecided', '10s of gap across nodes (node-time) · 1 with no estimate'])
   })
 
   it('says what clears each root in the server\'s words', () => {

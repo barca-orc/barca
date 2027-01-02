@@ -14,6 +14,8 @@ partition_selection.selection.k[] : string
 partition_selection.skipped_nodes : array
 phases : integer
 run_id : string
+sinks_mode : object
+sinks_mode.mode : string
 status : string
 steps : array
 steps[] : object

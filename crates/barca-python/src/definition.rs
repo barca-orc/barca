@@ -50,8 +50,8 @@ pub(crate) struct Rule {
     pub reason: &'static str,
 }
 
-/// A stacked `@sink(...)` decorator.
-pub(crate) const SINK: &str = "@sink(...)";
+/// A separate terminal publication.
+pub(crate) const SINK: &str = "sink(...)";
 /// A decorator that is not one of barca's (`@functools.cache`, a wrapper of your own).
 pub(crate) const OTHER_DECORATOR: &str = "any other decorator";
 /// A keyword argument of `@asset` / `@sensor` / `@task` that is not in the list, a positional
@@ -80,9 +80,8 @@ pub(crate) const RULES: &[Rule] = &[
     },
     Rule {
         part: SINK,
-        counts: Counts::Yes,
-        reason: "a cached step writes a sink only when it holds another run hash's output \
-                 (`barca docs sinks`), so a new or edited sink has to run the asset to be written",
+        counts: Counts::No,
+        reason: "a sink reads the cached result and has its own publication identity",
     },
     Rule {
         part: OTHER_DECORATOR,

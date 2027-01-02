@@ -55,6 +55,9 @@ pub struct View {
     pub files: Vec<ViewFile>,
     /// The code or inputs changed since the result was computed: the view shows the last one.
     pub stale: bool,
+    /// Upstream bytes are needed to establish freshness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cutoff_pending: bool,
     /// The run hash the node's code and inputs give now, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_hash: Option<String>,
@@ -525,6 +528,7 @@ async fn resolve_nodes(
             format,
             files,
             stale,
+            cutoff_pending: n.cache.reason == "cutoff_pending",
             run_hash: n.cache.run_hash.clone(),
             fallback_keys: None,
             absent_keys: None,
@@ -767,7 +771,7 @@ async fn answer(
         let counted = match (v.fallback_keys, v.absent_keys) {
             (Some(fallback), absent) => {
                 let absent = absent.unwrap_or(0);
-                if fallback > 0 {
+                if fallback > 0 && !v.cutoff_pending {
                     let shown = v.files.len();
                     let has = if fallback == 1 { "has" } else { "have" };
                     notes.push(format!(
@@ -802,7 +806,11 @@ async fn answer(
             }
             (None, _) => false,
         };
-        if v.stale && !counted {
+        if v.cutoff_pending {
+            notes.push(format!(
+                "'{name}' awaits upstream content: the view shows the latest successful results. Run `barca get {name}` to check them."
+            ));
+        } else if v.stale && !counted {
             notes.push(format!(
                 "'{name}' is stale (its code or inputs changed since it ran): the view shows its \
                  last result. Run `barca get {name}` to refresh it."
@@ -1226,6 +1234,7 @@ mod lists_views_tests {
             format: "json".into(),
             files: vec![file("a"), file("b"), file("c")],
             stale: true,
+            cutoff_pending: false,
             run_hash: None,
             fallback_keys: Some(2),
             absent_keys: Some(0),

@@ -6,6 +6,10 @@ editUrl: https://github.com/barca-orc/barca/edit/main/crates/barca-cli/docs/part
 
 <!-- Generated from crates/barca-cli/docs/partitions.md (barca docs partitions). Edit that file, then regenerate: BARCA_UPDATE_SNAPSHOTS=1 cargo test -p barca site_pages_tests:: (or scripts/update-cli-snapshots.sh). -->
 
+If an upstream list stops returning a key, `get` omits it. Its cached result remains
+subject to normal cache retention and its published dataset files stay in place.
+
+
 Partitions split one asset into independent steps, one per key; the keys run in parallel.
 Each key is cached on its own: it has its own run hash, so a re-run serves unchanged keys from
 cache and executes only keys with no successful materialization (a new key, or a key whose
@@ -145,9 +149,8 @@ def summary(all_sales: list[dict]) -> dict:
   key. (Up to 0.11 this silently passed the list, like `collect`.)
 - An unpartitioned asset in `inputs=` is passed whole to every key, for example
   `@asset(inputs={"m": multiplier}, partitions={"k": partitions(["a", "b"])})` calls the
-  function with `k` and `m`. It runs once, before any key, and its run hash is part of every
-  key's run hash: changing it, or `--refresh multiplier`, re-runs every key (and, with the
-  default cascade, everything downstream of them).
+  function with `k` and `m`. It runs once. A change to its output bytes invalidates every
+  key by default. Refreshing it with identical output leaves the keys cached.
 - A partitioned asset in `inputs=` of a step partitioned on the same dimension with other
   keys (`first` on `z, a, m` and `second` on `q, a`, each a list or `partitions_from` another
   source) is read key for key where it has the reader's key and whole where it does not:
@@ -226,9 +229,9 @@ def summary(all_sales: list[dict]) -> dict:
 ## Updating only what changed, across many partitions
 
 With many keys (10k, 200k retailers), poll once for all of them and let each key's value say
-whether it changed. One sensor runs one query that returns every retailer and its version;
+whether it changed. One sensor query returns each retailer’s count and latest timestamp;
 `partitions_from(retailer_versions)` makes one key per retailer, and each key is computed
-again only when its version changed:
+again when its count or timestamp changes:
 
 ```python
 import duckdb
@@ -237,19 +240,17 @@ from barca import Schedule, asset, partitions_from, sensor
 
 @sensor(freshness=Schedule("*/5 * * * *"))
 def retailer_versions() -> dict:
-    rows = duckdb.connect("warehouse.duckdb", read_only=True).execute(
-        "select retailer, max(updated_at)::varchar from orders group by retailer"
-    ).fetchall()
-    return dict(rows)                       # {"r000001": "2026-10-22 09:14:03", ...}
+    with duckdb.connect("warehouse.duckdb", read_only=True) as db:
+        rows = db.execute(
+            "select retailer, count(*), max(updated_at)::varchar from orders group by retailer"
+        ).fetchall()
+    return {key: {"rows": count, "as_of": stamp} for key, count, stamp in rows}
 
 
 @asset(partitions={"retailer": partitions_from(retailer_versions)})
-def cleaned(retailer: str, retailer_versions: str) -> dict:
-    # retailer_versions is this retailer's value only: its max(updated_at)
-    orders = duckdb.connect("warehouse.duckdb", read_only=True).execute(
-        "select * from orders where retailer = ?", [retailer]
-    ).df()
-    return {"retailer": retailer, "rows": len(orders), "as_of": retailer_versions}
+def cleaned(retailer: str, retailer_versions: dict) -> dict:
+    # The sensor supplies this retailer's count and timestamp in one observation.
+    return {"retailer": retailer, **retailer_versions}
 
 
 @asset(partitions={"retailer": partitions_from(cleaned)})
@@ -310,13 +311,14 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
   anything that reads a sensor ([The Cache](/reference/cache/)). Its `freshness=` does not count.
 - The source may be an asset instead of a sensor. With `@asset(cutoff=True)` on it, each key
   folds in its own value only, not the source's run hash, so when the asset reruns (an upstream
-  changed) only the keys whose value changed run. Without `cutoff`, every rerun of the asset
-  reruns every key.
+  changed) only the keys whose value changed run.
 - A removed key runs nothing; `barca get scored` returns the remaining keys. A new key runs
   that key only. A `collect(scored)` downstream runs whenever a key is added, removed or
-  recomputed, since its inputs changed.
-- Return only what identifies a retailer's data (a version, a max timestamp, an etag), not the
-  data itself: the whole dict is written once per poll and read by every worker that runs a
+  changed in content.
+  For `partitions_from`, Barca keeps the missing key's published files and
+  protects its latest cached result during automatic cleanup. A local copy
+  backed by the store remains evictable. See [Disk Use](/reference/disk/) for explicit cleanup.
+- Return the smallest observation the asset needs, such as a count and a timestamp: the whole dict is written once per poll and read by every worker that runs a
   key.
 - The cost of a tick grows with the number of keys even when one changed: each key is hashed
   and looked up. Measured on one loaded machine (`benchmarks/HISTORY.md`, "Keyed
@@ -332,10 +334,9 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
 
 ### A global step every key reads
 
-An unpartitioned asset that every key reads (a rate table, a dimension, a model) reruns every
-key below it whenever it reruns, even when it wrote the same bytes. Mark it
-`@asset(cutoff=True)` and what reads it folds in the bytes it wrote instead of its run hash: a
-rerun that writes the same bytes leaves every key cached, new bytes rerun all of them. Before
+By default every key that reads a global asset (a rate table, a dimension, a model)
+depends on its output bytes. A rerun with identical bytes leaves these keys cached.
+Before
 it runs, a dry run reports the keys below it `unknown` (reason `cutoff_pending`). On a
 partitioned asset, `cutoff=True` applies per key. [External Data and Early Cutoff: Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue), has the
 details.
@@ -347,22 +348,29 @@ fewer calls of the function (experimental, 0.32.0, RFC-0013). The function then 
 list of its call's keys, so the same code serves one key, a batch of 20, or every key:
 
 ```python
+import csv
 import json
 import pathlib
 
 import duckdb
+import pyarrow as pa
 from barca import asset, partitions_from, sensor
 
 @sensor()
 def retailer_versions() -> dict:
-    # {"r01": "2026-10-22 09:14:03", ...}: one version per retailer, from one query
-    return json.loads(pathlib.Path("versions.json").read_text())
+    versions = json.loads(pathlib.Path("versions.json").read_text())
+    observed = {key: {"version": version, "amounts": []} for key, version in versions.items()}
+    with open("orders.csv", newline="") as source:
+        for row in csv.DictReader(source):
+            observed[row["retailer"]]["amounts"].append(int(row["amount"]))
+    return observed
 
 @asset(partitions={"retailer": partitions_from(retailer_versions)}, batch="all")
-def orders(retailer: list[str]) -> duckdb.DuckDBPyRelation:
-    # One scan for every retailer of the call; barca splits the result by `retailer`.
+def orders(retailer: list[str], retailer_versions: dict) -> pa.Table:
     print(f"reading orders of {len(retailer)} retailers")
-    return duckdb.sql(f"select * from 'orders.csv' where list_contains({retailer!r}, retailer)")
+    rows = [{"retailer": key, "amount": amount}
+            for key in retailer for amount in retailer_versions[key]["amounts"]]
+    return pa.Table.from_pylist(rows, schema=pa.schema([("retailer", pa.string()), ("amount", pa.int64())]))
 
 @asset(partitions={"retailer": partitions_from(orders)}, batch="all")
 def scored(retailer: list[str], orders: duckdb.DuckDBPyRelation) -> duckdb.DuckDBPyRelation:

@@ -45,27 +45,28 @@ from pathlib import Path
 from barca import asset, collect, partitions
 
 
-@asset(partitions={{"k": partitions([f"{{i:06d}}" for i in range({keys})])}}, batch=5000)
+@asset(cutoff=True, partitions={{"k": partitions([f"{{i:06d}}" for i in range({keys})])}}, batch=5000)
 def wide(k: list) -> dict:
     return {{key: int(key) for key in k}}
 
 
-@asset(inputs={{"values": collect(wide)}})
+@asset(cutoff=True, inputs={{"values": collect(wide)}})
 def total(values: list) -> int:
     return len(values)
 
 
-@asset()
+@asset(cutoff=True)
 def slow() -> int:
-    Path("slow.started").write_text("")
-    deadline = time.time() + 120
-    while not Path("release").exists() and time.time() < deadline:
-        time.sleep(0.05)
     return 7
 
 
 @asset(inputs={{"slow": slow, "total": total}})
 def held(slow: int, total: int) -> int:
+    # Stop the server only after the last cache lookup.
+    Path("slow.started").write_text("")
+    deadline = time.time() + 120
+    while not Path("release").exists() and time.time() < deadline:
+        time.sleep(0.05)
     return slow + total
 
 
@@ -141,7 +142,7 @@ def run_until_the_server_is_gone(team: Team, root: Path) -> str:
     """`get held` on `root` with the server stopped while the run works: the run succeeds and
     its post stays on this machine (`unsynced`). The run id."""
     proc = subprocess.Popen(
-        [_find_binary(), "get", "held", "--json"],
+        [_find_binary(), "get", "--ledger", "held", "--json"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -443,7 +444,8 @@ def test_a_413_names_the_size_and_leaves_the_run_for_the_next_command(proxied):
     # The same answer to a lookup ends the command before it runs anything (exit 3): a run
     # decided without the ledger would stop agreeing with everyone else's.
     proxy.max_body, proxy.limited = 100_000, "/ledger/lookup"
-    (team.a / "pipeline.py").write_text(pipeline(6000).replace("int(key)", "int(key) + 1"))
+    for root in (team.a, team.server_root):
+        (root / "pipeline.py").write_text(pipeline(6000).replace("int(key)", "int(key) + 1"))
     out = barca(team.a, "get", "total", "--json", timeout=600)
     assert out.returncode == 3, out.stderr
     error = json.loads(out.stderr.strip().splitlines()[-1])

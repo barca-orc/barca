@@ -126,7 +126,7 @@ when a node is out of date and when it is expected fresh or only rechecked are `
   |---|---|
   | `code` | the function, from `def` on |
   | `decorator argument NAME` | an argument of `@asset` / `@sensor` / `@task` that counts (`serializer`, `inputs`, ...; `barca docs cache`) |
-  | `decorator NAME` | another decorator that counts (`@sink`, `@functools.lru_cache`, ...) |
+  | `decorator NAME` | another decorator that counts (`sink`, `@functools.lru_cache`, ...) |
   | `helper FILE:NAME` | a definition the function uses, in its own file or a project module (`pipelines/common.py:bucket_ltv`); `helper FILE` for a module it uses whole |
   | `input ID` | an upstream's run hash: its code or its own inputs changed |
   | `sensor ID` | a sensor it reads returned a new value (or its code changed) |
@@ -159,7 +159,7 @@ when a node is out of date and when it is expected fresh or only rechecked are `
   whose artifact is missing").
 - `evicted`: the same, because the cache size limit deleted the artifact file (`barca docs disk`). A result the artifact store holds is not stale: a run downloads it again.
 
-- `sink_owed`: the result is cached and one of the node's `@sink`s was not published (its
+- `sink_owed`: the result is cached and one of the node's `sink`s was not published (its
   destination refused it, or the run ended first); `detail` names the sink. The next `get` or
   `run` that reaches the node publishes it from the cached result (`barca docs sinks`,
   "Computed and published"). A partitioned node has it when a sink of any of its keys is owed.
@@ -494,7 +494,7 @@ prints all of the failed step's stderr. JSON is `{run, steps, hint?}`: `run` is 
 `barca history --json` lists it, and each step has `node_id`, `partition_key`, `status`
 (`success` or `failed`), `attempts`, `elapsed_seconds`, `cpu_seconds`, `max_rss_bytes`,
 `rows` (rows of a tabular result, `null` when not counted: `barca docs status-fields`, "Row
-counts"), `sink_seconds` (the time its `@sink`s took after its own `elapsed_seconds`, which
+counts"), `sink_seconds` (the time its `sink`s took after its own `elapsed_seconds`, which
 excludes it; `null` without sinks: `barca docs sinks`), `run_hash`, `artifact_path`, `artifact_format`, `artifact_size_bytes`, `error` (as recorded),
 `error_type`, `error_message`, `error_traceback`, `error_phase` (where it failed: `user_code`,
 or barca's own `load_inputs`, `split_output`, `write_output` or `sink`; `null` when unknown),

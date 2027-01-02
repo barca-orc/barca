@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// The run row of a ledger post: a finished run on the machine that posts it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LedgerRun {
+    /// The graph captured at computation, retained through multipart retries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub graph_digest: String,
     /// The run id on the posting machine. The server records it as `client_run_id` and
     /// answers a repeated post of the same run with the run it already recorded.
     pub run_id: String,

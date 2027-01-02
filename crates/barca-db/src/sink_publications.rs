@@ -1,17 +1,16 @@
-//! Which run hash each `@sink` last published (#662).
+//! Which publication hash each sink last committed (#662).
 //!
 //! A sink is written by the step that computes its asset. A step served from cache computes
 //! nothing, so a sink would keep whatever the last computed run hash wrote: after code
 //! A -> B -> A, the third run is a cache hit on A while the sink still holds B. This table
 //! records, per step (a partitioned asset's key is a step of its own) and per declared sink
-//! path, the run hash whose output the sink holds. A cache hit whose run hash differs is
+//! path, the producer run hash combined with the encoding settings. A different publication is
 //! republished from the cached artifact without running the step
 //! (`python -m barca._sinks republish`); one that matches writes nothing.
 //!
 //! Rows are written with the run's ledger: one per sink of every step that ran and wrote its
-//! sinks, every cache hit republished, and every cache hit found to match. A database from
-//! before this table has no rows: the latest successful `materializations` row of the step that
-//! wrote sinks (`sinks_json`) stands in for them, since the sinks are part of the run hash.
+//! sinks and every cache hit republished. Legacy materialization rows cannot identify
+//! encoding settings, so the publisher rechecks a destination before adopting it.
 //!
 //! A sink path on this machine's disk is only trusted from a row this host wrote (a metadata DB
 //! restored on another machine says nothing about that machine's files); a remote sink URI is
@@ -35,6 +34,49 @@ pub(crate) const CREATE: &str = "CREATE TABLE IF NOT EXISTS sink_publications (
     published_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY (node_id, sink)
 )";
+
+/// A trusted handoff changes destinations independently of this server's
+/// materializations. Check the imported boundary and invalidate old receipts
+/// before writing so even a partial failure cannot certify obsolete bytes.
+pub async fn begin_handoff(
+    db_path: &str,
+    nodes: &[String],
+    imports: &BTreeMap<String, String>,
+) -> Result<bool, BarcaError> {
+    let _g = db::db_guard_for(db_path).await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "server publication", async {
+        for (id, hash) in imports {
+            let mut rows = conn
+                .query(
+                    "SELECT run_hash FROM materializations WHERE node_id=?1 AND status='success'
+                 ORDER BY id DESC LIMIT 1",
+                    [id.clone()],
+                )
+                .await
+                .map_err(failed("checking imported input"))?;
+            let latest = rows
+                .next()
+                .await
+                .map_err(failed("reading imported input"))?;
+            if latest.and_then(|r| r.get::<String>(0).ok()).as_ref() != Some(hash) {
+                return Ok(false);
+            }
+        }
+        conn.execute(CREATE, ())
+            .await
+            .map_err(failed("creating publication table"))?;
+        for node in nodes {
+            db::sink_publications::invalidate_for_handoff(&conn, node)
+                .await
+                .map_err(failed("invalidating old publications"))?;
+        }
+        // A fresh proof can skip the publication check on a cached result.
+        db::pins::forget_proofs(&conn).await?;
+        Ok(true)
+    })
+    .await
+}
 
 /// The `run_hash` recorded for a sink that was not published (#1006): it matches no run hash,
 /// so the sink is stale for whatever its step computes or holds, and is published again.

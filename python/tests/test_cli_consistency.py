@@ -20,7 +20,7 @@ PIPELINE = """
 from barca import Manual, Schedule, asset, collect, partitions, sensor, task
 
 
-@asset()
+@asset(cutoff=True)
 def src() -> dict:
     return {"n": 1}
 
@@ -102,6 +102,15 @@ def test_list_freshness_is_a_lowercase_string_like_kind(project):
     assert {k for n in trimmed["nodes"] for k in n} <= {"id", "schedule"}
 
 
+def test_sensor_default_matches_python_and_cli(project):
+    import inspect
+
+    assert inspect.signature(barca.sensor).parameters["freshness"].default is barca.Always
+    (project / "pipeline.py").write_text(PIPELINE.replace("@sensor(freshness=Manual)", "@sensor"))
+    nodes = ok(barca_cli(project, "list", "pipeline.py", "--json"))["nodes"]
+    assert next(n for n in nodes if n["kind"] == "sensor")["freshness"] == "always"
+
+
 def test_stats_names_the_node_id(project):
     ok(barca_cli(project, "get", "total", "pipeline.py", "--json"))
     stats = ok(barca_cli(project, "stats", "total", "pipeline.py", "--json"))
@@ -151,12 +160,12 @@ def test_a_failed_agent_run_names_the_step_and_does_not_say_done(project):
     )
 
 
-def test_warnings_are_lowercase(project):
+def test_no_stale_warning_for_unchanged_bytes(project):
     assert barca_cli(project, "get", "total", "pipeline.py", "--json").returncode == 0
     proc = barca_cli(
         project, "get", "total", "pipeline.py", "--json", "--refresh", "src", "--no-cascade"
     )
-    assert "[barca] warning: " in proc.stderr
+    assert "[barca] warning: " not in proc.stderr
     assert "[barca] Warning" not in proc.stderr
 
 

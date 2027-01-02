@@ -59,6 +59,8 @@ pub struct LedgerKey {
 /// The body of `POST /ledger/lookup`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LookupRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub graph_digest: String,
     pub hashes: Vec<LedgerKey>,
     /// Historical partition identities needed to prepare a refresh before execution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -86,6 +88,8 @@ pub struct LookupEntry {
 /// The answer to `POST /ledger/lookup`: one entry per pair asked, in the order asked.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LookupResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_digest: Option<String>,
     pub results: Vec<LookupEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identities: Option<Vec<String>>,
@@ -94,6 +98,8 @@ pub struct LookupResponse {
 /// Supersede old successes before a remote computation can change their inputs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefreshRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub graph_digest: String,
     pub run_id: String,
     /// Unix seconds of the request. A server of 0.63.9 or earlier invalidates only what it
     /// recorded before this; a later one invalidates what it holds and does not read it
@@ -305,6 +311,23 @@ impl Ledger {
         barca_model::config::AttachedLedger::new(&url, self)
     }
 
+    pub async fn check_graph(&self, digest: String) -> Result<(), BarcaError> {
+        let head = self
+            .transport()
+            .lookup(&LookupRequest {
+                graph_digest: digest.clone(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| unreachable_error(self.url(), "POST /ledger/lookup", &e))?;
+        if head.graph_digest.as_deref() != Some(digest.as_str()) {
+            return Err(BarcaError::Usage(
+                "the server did not confirm this graph. Upgrade the server and sync its sources, or use --local.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn transport(&self) -> &dyn LedgerTransport {
         self.inner.transport.as_ref()
     }
@@ -509,6 +532,7 @@ impl Ledger {
                 request
             } else {
                 part = RefreshRequest {
+                    graph_digest: request.graph_digest.clone(),
                     run_id: request.run_id.clone(),
                     accepted_at: request.accepted_at,
                     nodes: request.nodes[range].to_vec(),
@@ -1189,6 +1213,7 @@ async fn build_post(
     Ok(Some(Outgoing {
         post: LedgerPost {
             run: LedgerRun {
+                graph_digest: dag.ledger_digest(),
                 run_id: run.run_id,
                 command: run.command,
                 files: run.files,
@@ -1720,6 +1745,7 @@ pub async fn lookup(
 ) -> Result<LookupResponse, BarcaError> {
     if !std::path::Path::new(&cfg.db_path).exists() {
         return Ok(LookupResponse {
+            graph_digest: None,
             results: request
                 .hashes
                 .iter()
@@ -1754,6 +1780,7 @@ pub async fn lookup(
         Some(ids)
     };
     Ok(LookupResponse {
+        graph_digest: None,
         results,
         identities,
     })
@@ -1886,6 +1913,16 @@ pub async fn accept(
     store: &dyn ObjectStat,
     post: &LedgerPost,
 ) -> Result<PostAccepted, Rejection> {
+    accept_checked(cfg, store, post, async { Ok(()) }).await
+}
+
+/// Recheck the deployed graph after potentially slow object verification.
+pub async fn accept_checked(
+    cfg: &barca_model::config::ResolvedConfig,
+    store: &dyn ObjectStat,
+    post: &LedgerPost,
+    check: impl std::future::Future<Output = Result<(), Rejection>>,
+) -> Result<PostAccepted, Rejection> {
     if !cfg.remote_artifacts() {
         return Err(Rejection::Usage(
             "this barca server has no artifact store, so it cannot verify a ledger post\n\
@@ -1977,6 +2014,7 @@ pub async fn accept(
             }
         }
     }
+    check.await?;
     barca_db::recording::record_checked_post(&cfg.db_path, post, &by_size)
         .await?
         .map_err(Rejection::from)
@@ -2005,6 +2043,7 @@ mod tests {
     fn post(bytes_unchecked: &[&str]) -> LedgerPost {
         LedgerPost {
             run: LedgerRun {
+                graph_digest: String::new(),
                 run_id: "r1".to_string(),
                 command: "get".to_string(),
                 files: Vec::new(),
@@ -2521,6 +2560,7 @@ mod tests {
             .map(|i| format!("pipeline.py:wide[k={i:06}]"))
             .collect();
         let request = RefreshRequest {
+            graph_digest: String::new(),
             run_id: "r1".to_string(),
             accepted_at: 1_750_000_000.5,
             nodes: nodes.clone(),
@@ -2759,6 +2799,7 @@ mod tests {
             let node = post_of("a", b"").steps[0].node_id.clone();
             let answer = || async {
                 let request = LookupRequest {
+                    graph_digest: String::new(),
                     hashes: vec![LedgerKey {
                         node_id: node.clone(),
                         run_hash: "h".to_string(),
@@ -2780,6 +2821,7 @@ mod tests {
             let write = |bytes: &[u8]| *store.bytes.lock().unwrap() = bytes.to_vec();
 
             let refresh = RefreshRequest {
+                graph_digest: String::new(),
                 run_id: "a".to_string(),
                 accepted_at: 1.0,
                 nodes: vec![node.clone()],

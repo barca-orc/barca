@@ -9,18 +9,20 @@ can be in, incremental runs and environments. Forcing a recompute and `--dry-run
 
 | What changed | What runs again |
 |---|---|
-| Nothing | No asset: each is served from cache. Sensors and tasks in the run still run |
-| An asset's code, or helper code it calls | That asset and everything downstream of it |
-| A value a `@sensor` returns | The assets that read the sensor, and everything downstream |
-| A variable listed in the asset's `env=[...]` | That asset and everything downstream |
-| `inputs=`, `serializer=`, a partition dimension name or `partitions_from` source, a `@sink(...)`, or another decorator wrapping the function | That asset and everything downstream |
+| Nothing | No asset: each is served from cache. Tasks run and sensors poll unless a server has a current scheduled observation |
+| An asset's code, or helper code it calls | That asset, then consumers if the bytes change |
+| A value a `@sensor` returns | Direct consumers, then downstream steps as their inputs change |
+| A variable listed in the asset's `env=[...]` | That asset, then consumers if the bytes change |
+| `inputs=`, `serializer=`, a partition dimension name or `partitions_from` source or another decorator wrapping the function | That asset, then consumers if the bytes change |
 | `retries=`, `timeout_seconds=`, `freshness=` or another option that does not change the result, or formatting | Nothing (`barca docs hashing`, "Which decorator arguments count") |
 | A file, table or bucket the asset reads in its own body, or an environment variable it does not list | Nothing: barca cannot see it. Read it through a `@sensor` (`barca docs external-data`) or list it in `env=` |
 | A new partition key | That key's steps, and any `collect()` of the asset |
-| An `@asset(cutoff=True)` reran and wrote the same bytes | Nothing below it (`barca docs external-data`, "Early cutoff") |
-| Nothing, but you want a recompute | `--refresh name` reruns it and what is downstream; `--refresh-all` reruns the cone (`barca docs refresh`) |
+| An asset reran with the default `cutoff=True` and wrote the same bytes | Nothing below it (`barca docs external-data`, "Early cutoff") |
+| Nothing, but you want a recompute | `--refresh name` reruns it and checks downstream inputs; `--refresh-all` reruns the cone (`barca docs refresh`) |
 
-Tasks and sensors are never served from cache: they run every time they are in a run.
+Tasks never reuse a previous result. Runs poll the sensors they need. A server request
+can reuse the latest scheduled observation of an unpartitioned sensor when it is still
+current (see `barca docs scheduling`, "A request reads what the scheduler polled").
 `barca status` says which state each node is in and why, and `--dry-run` shows what would run.
 Both decide by the rules a run follows: a `Manual` or pinned node is read as it is, so what is
 below one is `cached` while it is up to date against that node's current result, and the
@@ -28,16 +30,13 @@ below one is `cached` while it is up to date against that node's current result,
 
 ## What is cached
 
-Each asset step has a **run hash**: a hash of the function's definition, its inputs' run hashes,
-the output of any sensor or `Manual` asset it reads (and, in place of the run hash, the output
-of an `@asset(cutoff=True)` it reads: `barca docs external-data`, "Early cutoff"), for partitioned assets the partition key,
-and the values of any environment variables it declares with `env=[...]`. If the hash matches a
-previous successful materialization, the artifact is reused and the function does not run.
-Change the function's code, any upstream, a sensor's or `Manual` asset's output or a declared
-environment variable and the hash changes, so only the affected subgraph re-runs.
+Each asset step has a **run hash** covering its definition, sensor observations,
+asset input digests, partition key and the values of variables declared with `env=[...]`.
+An asset input contributes its output bytes (see `barca docs external-data`, "Early cutoff").
+A matching successful materialization lets Barca reuse the artifact. A change in an
+upstream definition alone can leave every consumer cached.
 
-- Tasks and sensors are never served from cache. Partitioned assets are cached per key (see
-  `barca docs partitions`).
+- Partitioned assets are cached per key (see `barca docs partitions`).
 - Each successful materialization also records a short digest of each part of its hash (the
   function, each decorator argument that counts, each helper, each input, each declared env
   var), so `barca status` and `--dry-run` can say which part changed since then
@@ -423,7 +422,7 @@ results from the refreshed inputs instead of reviving pre-refresh successes, eve
 restart or another failed retry. New successes remain reusable.
 
 Partition selection, cutoff boundaries, held nodes and explicit pins still constrain the
-scope. `--no-cascade` and consumers outside the requested cone remain unchanged. Historical
+scope. Consumers outside the requested cone check the new bytes on their next run. Historical
 rows stay available for inspection and explicit pins. Against a remote ledger, the server
 must acknowledge invalidation before computation starts; upgrade an older server that does
 not support it. Ordinary cache reads do not need this handshake.

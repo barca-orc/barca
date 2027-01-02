@@ -18,32 +18,32 @@ PIPELINE = """
 from barca import asset, collect, partitions, task
 
 
-@asset(partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b", "c"])})
 def base(k: str) -> int:
     return {"a": 1, "b": 2, "c": 3}[k]
 
 
-@asset(partitions={"day": partitions(["d1", "d2"])})
+@asset(cutoff=True, partitions={"day": partitions(["d1", "d2"])})
 def rate(day: str) -> int:
     return {"d1": 10, "d2": 20}[day]
 
 
-@asset(inputs={"values": collect(base)})
+@asset(cutoff=True, inputs={"values": collect(base)})
 def total(values: list) -> int:
     return sum(values)
 
 
-@asset(inputs={"b": base, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, inputs={"b": base, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
 def share(k: str, b: int, t: int) -> str:
     return f"{k}: {b} of {t}"
 
 
-@asset(inputs={"s": share}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, inputs={"s": share}, partitions={"k": partitions(["a", "b", "c"])})
 def report(k: str, s: str) -> str:
     return s.upper()
 
 
-@asset(
+@asset(cutoff=True,
     inputs={"b": base, "t": total, "rates": collect(rate)},
     partitions={"k": partitions(["a", "b", "c"]), "day": partitions(["d1", "d2"])},
 )
@@ -116,7 +116,7 @@ def test_an_uncached_upstream_is_refused_before_anything_runs_and_names_the_flag
         assert e["kind"] == "usage"
         assert e["error"] == (
             "--partition: the selected keys read 'base', 'total' whole, and bringing them up to "
-            "date would run 3 steps outside the selection (base: 2 keys; total)."
+            "date would run 2 steps outside the selection (base: 2 keys), and what total would run is not known before the run."
         )
         assert "--with-upstream" in e["remediation"]
     assert not (project / ".barca" / "artifacts").exists()
@@ -124,13 +124,14 @@ def test_an_uncached_upstream_is_refused_before_anything_runs_and_names_the_flag
 
 def test_the_flag_computes_the_fan_in_whole_and_only_the_selected_key(project, tmp_path):
     dry = cli(project, *SELECT_A, "--with-upstream", "--dry-run", "--json")
-    assert ran(doc(dry)) == {
+    expected = {
         "base": ALL_KEYS,
         "total": None,
         "share": ["k=a"],
         "report": ["k=a"],
     }
-    assert doc(dry)["summary"]["will_run"] == 6
+    assert ran(doc(dry)) == {"base": ALL_KEYS}
+    assert doc(dry)["summary"]["will_run"] == 3
     assert not (project / ".barca" / "artifacts").exists()
 
     proc = cli(project, *SELECT_A, "--with-upstream", "--json", "-o", "value")
@@ -138,7 +139,7 @@ def test_the_flag_computes_the_fan_in_whole_and_only_the_selected_key(project, t
     assert d["final_output"] == {"k=a": "A: 1 OF 6"}
     # Exactly what the dry run listed: every key of what the fan-in collects, the fan-in, and
     # the selected key of the nodes below it. No other key of `share` or `report`.
-    assert ran(d) == ran(doc(dry))
+    assert ran(d) == expected
     assert d["steps_executed"] == 6
     sel = d["partition_selection"]
     assert sel["upstream_nodes"] == ["pipeline.py:base", "pipeline.py:total"]
@@ -173,7 +174,7 @@ def test_a_cached_upstream_needs_no_flag_and_costs_only_cache_hits(project):
     dry = doc(
         cli(project, "get", "report", "pipeline.py", "--partition", "k=b", "--dry-run", "--json")
     )
-    assert ran(dry) == {"share": ["k=b"], "report": ["k=b"]}
+    assert ran(dry) == {"share": ["k=b"]}
     d = doc(
         cli(project, "get", "report", "pipeline.py", "--partition", "k=b", "--json", "-o", "value")
     )
@@ -190,7 +191,7 @@ def test_a_cached_upstream_needs_no_flag_and_costs_only_cache_hits(project):
     source = (project / "pipeline.py").read_text()
     (project / "pipeline.py").write_text(source.replace('"c": 3}', '"c": 4}'))
     e = error(cli(project, "get", "report", "pipeline.py", "--partition", "k=a", "--json", code=2))
-    assert "would run 3 steps outside the selection (base: 2 keys; total)" in e["error"]
+    assert "would run 2 steps outside the selection (base: 2 keys)" in e["error"]
     d = doc(cli(project, *SELECT_A, "--with-upstream", "--json", "-o", "value"))
     assert d["final_output"] == {"k=a": "A: 1 OF 7"}
 
@@ -201,7 +202,7 @@ def test_a_target_partitioned_differently_from_its_input_reads_it_whole(project,
     needed, and one key of `detail`."""
     select = ("get", "detail", "pipeline.py", "--partition", '{"k": "a", "day": "d1"}')
     e = error(cli(project, *select, "--json", code=2))
-    assert "would run 4 steps outside the selection" in e["error"]
+    assert "would run 3 steps outside the selection" in e["error"]
     for part in ("base: 2 keys", "rate: 1 key", "total"):
         assert part in e["error"], e["error"]
     d = doc(cli(project, *select, "--with-upstream", "--json", "-o", "value"))
@@ -310,7 +311,7 @@ def test_a_target_without_selected_keys_beside_one_with_them_is_refused_for_what
         source
         + """
 
-@asset(inputs={"t": total})
+@asset(cutoff=True, inputs={"t": total})
 def doubled(t: int) -> int:
     return t * 2
 """
@@ -351,12 +352,12 @@ def feed(k: str) -> int:
     return {"a": 1, "b": 2, "c": 3}[k]
 
 
-@asset(inputs={"values": collect(feed)})
+@asset(cutoff=True, inputs={"values": collect(feed)})
 def total(values: list) -> int:
     return sum(values)
 
 
-@asset(inputs={"f": feed, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
+@asset(cutoff=True, inputs={"f": feed, "t": total}, partitions={"k": partitions(["a", "b", "c"])})
 def share(k: str, f: int, t: int) -> str:
     return f"{k}: {f} of {t}"
 """

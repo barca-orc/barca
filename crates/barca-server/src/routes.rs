@@ -18,6 +18,7 @@ pub fn router(state: AppState) -> Router {
     let reads = Router::new()
         .route("/health", get(state_routes::health))
         .route("/project", get(inspect::project))
+        .route("/project/version", get(inspect::graph_version))
         .route("/plan", get(assets::plan))
         .route("/groups", get(assets::groups))
         // Inspection in the CLI's `--json` shapes.
@@ -62,6 +63,11 @@ pub fn router(state: AppState) -> Router {
         .route_layer(axum::middleware::from_fn(etag));
     Router::new()
         .merge(reads)
+        .route(
+            "/publish",
+            post(crate::publication::publish)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/dynamic", post(crate::dynamic::submit))
         .route("/dynamic/{revision}", get(crate::dynamic::document))
         .route("/cached", post(crate::cached::get))

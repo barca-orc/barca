@@ -34,7 +34,7 @@ def run(cwd: Path, *args: str, env: dict | None = None):
 
 
 def get(cwd: Path, target: str, env: dict | None = None) -> tuple[dict, str]:
-    proc = run(cwd, "get", target, "pipeline.py", "--json", env=env)
+    proc = run(cwd, "get", target, "pipeline.py", "--sinks", "declared", "--json", env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return json.loads(proc.stdout), proc.stderr
 
@@ -75,9 +75,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("exports/first.json")
 def first() -> dict:
     return {"n": 1}
+sink("exports/first.json", asset=first)
 
 
 @asset(inputs={"first": first})
@@ -113,9 +113,9 @@ KEYS = [f"r{{i:02d}}" for i in range(40)]
 
 
 @asset(partitions={{"retailer": partitions(KEYS)}}{batch})
-@sink("exports/scored/")
 def scored(retailer: {annotation}) -> pd.DataFrame:
     {body}
+sink("exports/scored/", asset=scored)
 """
 
 
@@ -153,9 +153,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("exports/report.json")
 def report() -> dict:
     return {"rows": 3}
+sink("exports/report.json", asset=report)
 """
 
 
@@ -203,7 +203,7 @@ def test_an_owed_sink_is_reported_and_published_by_the_next_run(tmp_path):
 def test_a_sink_that_cannot_be_prepared_still_fails_its_step(tmp_path):
     (tmp_path / "pipeline.py").write_text(OWED.replace("report.json", "report.parquet"))
 
-    proc = run(tmp_path, "get", "report", "pipeline.py", "--json")
+    proc = run(tmp_path, "get", "report", "pipeline.py", "--sinks", "declared", "--json")
 
     assert proc.returncode == 1, proc.stderr
     envelope = json.loads([line for line in proc.stderr.splitlines() if line.startswith("{")][-1])
@@ -287,3 +287,27 @@ def test_a_step_publishes_its_own_sinks_past_the_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(_sinks, "_waiting", (0.0, 0))
     monkeypatch.setenv("BARCA_SINK_STAGING_BUDGET", "99")
     assert _sinks.over_budget(staging)
+
+
+def test_write_only_sink_reuses_only_confirmed_bytes(tmp_path, monkeypatch):
+    from barca import _sinks
+
+    monkeypatch.chdir(tmp_path)
+    writes = []
+    target = "s3://reports/out.json"
+    source = tmp_path / "result.json"
+
+    class WriteOnly:
+        def open(self, *args):
+            raise PermissionError("write-only")
+
+    def upload(src, dest):
+        writes.append((dest, src.read_bytes()))
+        return src.stat().st_size
+
+    monkeypatch.setattr(_sinks._storage, "get_fs", lambda uri: WriteOnly())
+    monkeypatch.setattr(_sinks, "copy_file", upload)
+    for contents in [b"1", b"1", b"2", b"2"]:
+        source.write_bytes(contents)
+        assert _sinks._publish_file(source, target) == 1
+    assert writes == [(target, b"1"), (target, b"2")]

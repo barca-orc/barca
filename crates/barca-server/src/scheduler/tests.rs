@@ -92,6 +92,7 @@ fn insert_run(
         RunState {
             handle: handle.to_string(),
             db_run_id: None,
+            cached_versions: Default::default(),
             command: command.into(),
             target: target.map(str::to_string),
             nodes: node.map(str::to_string).into_iter().collect(),
@@ -222,6 +223,41 @@ fn invalid_and_empty_crons_are_dropped() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].id, "f.py:good");
     assert_eq!(jobs[0].kind, NodeKind::Asset);
+}
+
+#[tokio::test]
+async fn refresh_only_targets_automatic_assets_outside_cron_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pipeline.py");
+    std::fs::write(
+        &source,
+        r#"
+from barca import asset, task, Manual, Schedule
+
+@asset()
+def automatic(): return 1
+
+@task()
+def effect(): pass
+
+@asset(freshness=Manual)
+def held(): return 2
+
+@asset(freshness=Schedule("0 5 * * *"))
+def daily(): return 3
+
+@asset(inputs={"value": daily})
+def covered(value): return value
+"#,
+    )
+    .unwrap();
+    let mut config = app_state().config.as_ref().clone();
+    config.files = vec![source.to_string_lossy().into()];
+    let state = AppState::new(config);
+    let graph = state.reads.sources.loaded_graph().await.unwrap();
+    let targets = refresh_targets(&graph.dag);
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert!(targets[0].ends_with(":automatic"));
 }
 
 #[test]

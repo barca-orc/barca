@@ -33,6 +33,9 @@ pub struct RunState {
     /// The same id, once the run has written its database row.
     #[serde(skip)]
     pub db_run_id: Option<String>,
+    /// Fast cache reads have no execution ledger. Keep the versions beside the listed outputs.
+    #[serde(skip)]
+    pub cached_versions: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     pub command: String,
     /// The targets as given, comma-separated (`None`: every asset and sensor).

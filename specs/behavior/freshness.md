@@ -12,6 +12,18 @@ digests](../interfaces/materialization-digests.md).
 Approved changes to revision ordering and shared execution are separate in
 [approved ownership](current-state-and-execution.md).
 
+A writable scheduling server checks automatic assets outside explicit tick
+coverage every 60 seconds. A check uses normal cache and pause decisions,
+does not catch up missed intervals, and never independently targets a task.
+The [deployment integration test](../../python/tests/test_deployment.py)
+exercises an idle project without cron declarations.
+
+Server pauses can also name `*` or `sink=PATH`. The first holds every server asset
+at its existing result and skips ticks. The second holds writes to that declared
+destination while allowing its producer to refresh. Both use persistent pause rows
+and apply to subsequent plans until resumed. See
+[server pause tests](../../python/tests/test_serve_asset_pauses.py).
+
 ## Entities and state
 
 Entities are sensor observations, partition domains, computation identities and current
@@ -76,6 +88,8 @@ against its inputs as they are then
 
 ### Freshness policy
 
+Assets, sensors and tasks default to `Always` when freshness is omitted.
+
 | Context | Meaning |
 | --- | --- |
 | Explicit `get` / `run` | Resolve the requested dependency cone; reuse matching asset results; run requested tasks and required sensors |
@@ -83,7 +97,7 @@ against its inputs as they are then
 | `Manual` asset/task | Pin its existing successful result unless explicitly refreshed; a never-produced pin blocks readers |
 | Asset pinned with `barca pin` (0.41.0) | Read as its pinned materialization by every run and route, deprecated triggers included, even when targeted or refreshed; never computed until unpinned; consumers hash its pinned run hash; a pin whose result is gone blocks readers (exit 2, `blocked` under a tick). Unpartitioned assets only. Conformance: `python/tests/test_pins.py`, `freshness.rs` walk tests, `crates/barca-server/tests/openapi.rs` |
 | Sensor | Poll whenever required by a run, regardless of its declared freshness. With a `Schedule`, its own ticks target the `Always` nodes below it; without one, every tick that polls it does. Exception (0.49.0, #1160): a requested run of a server whose scheduler is running reads the last observation of an unpartitioned sensor that some schedule's ticks poll, when it was recorded at or after the latest instant one of those ticks was due and the run has no refresh; the step is `cached` and held as `Polled`. Conformance: `python/tests/test_server_reads_polled_sensors.py`, `freshness.rs` (`a_polled_sensor_has_the_latest_instant_a_tick_that_polls_it_was_due`) |
-| `Always` node neither below a scheduled node nor below an unscheduled sensor some tick polls | No tick targets it. It is computed by a tick only as an input of a target (an asset with no cached result); otherwise by a request |
+| `Always` node outside explicit schedule coverage | With scheduling enabled the server checks uncovered automatic assets and their eligible sinks every minute. This implicit refresh never targets tasks. Manual boundaries and pauses remain in force. |
 | Partitioned `Manual` | Current limitation: follows ordinary computation rather than pinning |
 
 The canonical run interface (`POST /runs`, also used by `--server`) follows CLI freshness

@@ -25,26 +25,30 @@ def test_following_the_nodes_of_a_run_costs_the_same_for_each_whatever_their_num
         root.mkdir()
         (root / "barca.toml").write_text("")
         width = 10
-        lines = ["from barca import asset", ""]
+        lines = ["from barca import task", ""]
         for layer in range(layers):
             for i in range(width):
                 if layer == 0:
-                    lines += ["@asset()", f"def n0_{i}() -> int:", "    return 1", ""]
+                    lines += ["@task()", f"def n0_{i}() -> None:", "    pass", ""]
                 else:
                     a, b = f"n{layer - 1}_{i}", f"n{layer - 1}_{(i + 1) % width}"
                     lines += [
-                        f'@asset(inputs={{"a": {a}, "b": {b}}})',
-                        f"def n{layer}_{i}(a: int, b: int) -> int:",
-                        "    return a + b",
+                        f'@task(inputs={{"_a": {a}, "_b": {b}}})',
+                        f"def n{layer}_{i}(_a: None, _b: None) -> None:",
+                        "    pass",
                         "",
                     ]
-        last = ", ".join(f'"x{i}": n{layers - 1}_{i}' for i in range(width))
-        params = ", ".join(f"x{i}: int" for i in range(width))
-        lines += [f"@asset(inputs={{{last}}})", f"def done({params}) -> int:", "    return 0"]
+        last = ", ".join(f'"_x{i}": n{layers - 1}_{i}' for i in range(width))
+        params = ", ".join(f"_x{i}: None" for i in range(width))
+        lines += [
+            f"@task(inputs={{{last}}})",
+            f"def done({params}) -> None:",
+            "    pass",
+        ]
         (root / "p.py").write_text("\n".join(lines) + "\n")
         proc = barca(
             root,
-            "get",
+            "run",
             "done",
             "p.py",
             "--json",

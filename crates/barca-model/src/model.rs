@@ -30,9 +30,7 @@ pub enum NodeKind {
     Asset,
     /// `@sensor` — observes external state, returns `(updated: bool, output)`.
     Sensor,
-    /// `@task` — never cached, always re-runs; may appear anywhere in the DAG.
-    /// May depend on assets/sensors/tasks, but must not be upstream of an
-    /// asset or sensor (that would poison caching).
+    /// `@task` — never cached. Only ordering edges may leave a task.
     Task,
 }
 
@@ -52,11 +50,16 @@ pub enum Freshness {
 }
 
 impl Freshness {
+    /// A sensor may report no change without returning its prior observation.
+    /// Like a Manual result, that observation cannot be reconstructed on demand.
+    pub fn retain_current_result(&self, kind: NodeKind) -> bool {
+        kind == NodeKind::Sensor || *self == Self::Manual
+    }
+
     /// Default freshness for a given node kind.
     pub fn default_for(kind: NodeKind) -> Self {
         match kind {
-            NodeKind::Asset | NodeKind::Task => Freshness::Always,
-            NodeKind::Sensor => Freshness::Manual,
+            NodeKind::Asset | NodeKind::Task | NodeKind::Sensor => Freshness::Always,
         }
     }
 }
@@ -248,8 +251,9 @@ impl PartitionKey {
     /// `"test.py:foo[region=us,tier=1]"` → `("test.py:foo", PartitionKey({region: "us", tier: "1"}))`
     /// `"test.py:foo"` → `("test.py:foo", PartitionKey({}))`
     pub fn parse_from_id(id: &str) -> (&str, PartitionKey) {
-        if let Some(bracket) = id.find('[') {
-            let base = &id[..bracket];
+        let base = crate::names::base_id(id);
+        if base.len() < id.len() {
+            let bracket = base.len();
             let inner = id[bracket + 1..].trim_end_matches(']');
             // Parse key=value pairs. Keys (dimension names) never contain `=` or `,`,
             // but values might. We detect pair boundaries by finding `,<ident>=` patterns:
@@ -497,6 +501,9 @@ impl NodeRef {
 /// A `@sink` decorator stacked on an `@asset`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinkDecl {
+    /// Publish only when the run is hosted by a long-running server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_only: bool,
     /// Output path (local, s3://, gs://, etc.). A path ending in `/` is a dataset sink.
     pub path: String,
     /// Serializer kind override.
@@ -514,12 +521,24 @@ pub struct SinkDecl {
     pub dims: Vec<String>,
     /// Set on a sink a run redirected (`--sinks local:<dir>`, #1389): the path the code
     /// declares, while `path` is where this run writes it. Absent on a sink as declared, so
-    /// a declared sink serializes as it always did (it is part of the run hash).
+    /// a declared sink serializes as it always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<Box<str>>,
 }
 
 impl SinkDecl {
+    /// Bind publication to the encoding as well as the asset result. The path is
+    /// already a primary key in the publication ledger.
+    pub fn publication_hash(&self, run_hash: &str) -> String {
+        crate::keyed::value_hash(&serde_json::json!([
+            run_hash,
+            self.serializer,
+            self.partition_by,
+            self.rows_per_file,
+            self.dims
+        ]))
+    }
+
     /// A path ending in `/` is a dataset prefix, written as a Hive-partitioned dataset.
     pub fn is_dataset(&self) -> bool {
         self.path.ends_with('/')

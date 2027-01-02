@@ -151,6 +151,40 @@ pub(super) async fn prepare_run(
     )
     .await?;
     let cone: Option<Vec<String>> = cone.map(|c| c.into_iter().map(str::to_string).collect());
+    // Destination holds suppress worker writes, cached republishing and dataset
+    // pruning alike. Keep the declarations for the existing cache identity.
+    let mut dag = dag;
+    let held: HashSet<_> = paused
+        .iter()
+        .filter_map(|id| id.strip_prefix("sink="))
+        .collect();
+    let server = request.options.host.server_owned();
+    if paused.contains("*")
+        || !held.is_empty()
+        || (!server
+            && dag
+                .graph
+                .node_weights()
+                .any(|n| n.decl.sinks.iter().any(|s| s.server_only)))
+    {
+        for node in std::sync::Arc::make_mut(&mut dag).graph.node_weights_mut() {
+            let decl = &mut node.decl;
+            if decl.sinks.is_empty() {
+                continue;
+            }
+            let keep = |s: &barca_model::SinkDecl| {
+                (server || !s.server_only)
+                    && !paused.contains("*")
+                    && !held.contains(s.declared.as_deref().unwrap_or(&s.path))
+            };
+            if !decl.sinks.iter().all(keep) {
+                if decl.declared_sinks.is_none() {
+                    decl.declared_sinks = Some(decl.sinks.clone().into_vec().into_boxed_slice());
+                }
+                decl.sinks.retain(|s| keep(s));
+            }
+        }
+    }
     let target_ids: Vec<&str> = targets.iter().map(|(_, id)| id.as_str()).collect();
     // A tick reports as its scheduled node's job, as a skipped tick does.
     let job_name = match &request.rules.tick {

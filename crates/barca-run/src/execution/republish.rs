@@ -1,8 +1,8 @@
 //! Republishing the sinks of cache hits (#662).
 //!
 //! A step served from cache does not run, so its `@sink`s are not written by a worker. Each
-//! sink records the run hash it last published (`barca_db::sink_publications`); a cache hit whose
-//! run hash differs (code A -> B -> A) is republished from the cached artifact by
+//! sink records its publication hash (`barca_db::sink_publications`). A cache hit whose
+//! hash differs (code A -> B -> A or a new encoding) is republished from the cached artifact by
 //! `python -m barca._sinks republish`, without running the step. One that matches writes
 //! nothing. A sink that cannot be republished is owed, as one that is not published when its
 //! step runs is (#1006): the step keeps its result, and the next run tries again.
@@ -65,17 +65,9 @@ pub(super) async fn republish_sinks<'p>(
         };
         let mut sinks = Vec::new();
         for sink in &node.decl.sinks {
-            match published.verdict(&host, id, &sink.path, run_hash) {
+            match published.verdict(&host, id, &sink.path, &sink.publication_hash(run_hash)) {
                 Verdict::Current => {}
-                // A redirected sink (`--sinks local:<dir>`) has no history: the step's
-                // earlier runs wrote the declared path, or another directory.
-                Verdict::Adopt if sink.declared.is_some() => sinks.push(sink.clone()),
-                Verdict::Adopt => session.state.results.publications.push(Publication {
-                    node_id: id.clone(),
-                    sink: sink.path.clone(),
-                    run_hash: run_hash.clone(),
-                }),
-                Verdict::Stale => sinks.push(sink.clone()),
+                Verdict::Adopt | Verdict::Stale => sinks.push(sink.clone()),
             }
         }
         if !sinks.is_empty() {
@@ -121,6 +113,59 @@ pub(super) async fn republish_sinks<'p>(
     }
     session.state.read_paths.extend(paths);
 
+    let mut native = Vec::new();
+    if session.request.cfg.sinks.is_declared() {
+        for (id, sinks) in &mut stale {
+            let Some(node) = dag.get_node(recover::base_of(id)) else {
+                continue;
+            };
+            if node.invoke.runtime != barca_engine::runtime::duckdb::RUNTIME {
+                continue;
+            }
+            let Some(output) = session.state.results.outputs.get(id) else {
+                continue;
+            };
+            let mut answers = Vec::new();
+            for sink in sinks
+                .iter()
+                .filter(|s| super::publisher::local_file(&s.path))
+            {
+                let dest = barca_engine::runtime::duckdb::destination(&sink.path, id);
+                let src = output.path.clone();
+                let dataset = sink.is_dataset().then(|| (sink.clone(), id.clone()));
+                let error = tokio::task::spawn_blocking(move || {
+                    if let Some((decl, step)) = dataset {
+                        return barca_engine::runtime::duckdb::dataset::publish(
+                            std::path::Path::new(&src),
+                            &decl,
+                            &step,
+                        );
+                    }
+                    super::publisher::publish_local(
+                        std::path::Path::new(&src),
+                        std::path::Path::new(&dest),
+                    )
+                })
+                .await
+                .map_err(|e| BarcaError::Other(e.to_string()))?
+                .err()
+                .map(|e| e.to_string());
+                answers.push(SinkAnswer {
+                    path: sink.path.clone(),
+                    error,
+                    warning: None,
+                });
+            }
+            sinks.retain(|s| !super::publisher::local_file(&s.path));
+            if !answers.is_empty() {
+                native.push(ItemAnswer {
+                    node_id: id.clone(),
+                    sinks: answers,
+                });
+            }
+        }
+        stale.retain(|(_, s)| !s.is_empty());
+    }
     let items: Vec<serde_json::Value> = stale
         .iter()
         .filter_map(|(id, sinks)| {
@@ -152,12 +197,16 @@ pub(super) async fn republish_sinks<'p>(
         None => cmd.env_remove(barca_model::sinks_mode::ENV_VAR),
     };
     cmd.arg("republish").kill_on_drop(true);
-    let answer = barca_proc::helper_proc::run_json::<Answer>(
-        cmd,
-        &serde_json::json!({ "items": items }),
-        None,
-    )
-    .await;
+    let answer = if items.is_empty() {
+        Ok(Answer { items: vec![] })
+    } else {
+        barca_proc::helper_proc::run_json::<Answer>(
+            cmd,
+            &serde_json::json!({ "items": items }),
+            None,
+        )
+        .await
+    };
     if session.started.cancel.is_cancelled() {
         return Ok(());
     }
@@ -194,7 +243,7 @@ pub(super) async fn republish_sinks<'p>(
 
     // (sink, node) -> how many of the node's steps it was republished for.
     let mut done: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for item in answers {
+    for item in answers.into_iter().chain(native) {
         let Some(run_hash) = session
             .state
             .decide_state
@@ -220,8 +269,14 @@ pub(super) async fn republish_sinks<'p>(
                         .or_default() += 1;
                     session.state.results.publications.push(Publication {
                         node_id: item.node_id.clone(),
+                        run_hash: session
+                            .prepared
+                            .dag
+                            .get_node(recover::base_of(&item.node_id))
+                            .and_then(|n| n.decl.sinks.iter().find(|s| s.path == sink.path))
+                            .map(|s| s.publication_hash(&run_hash))
+                            .unwrap_or_else(|| barca_db::sink_publications::OWED.to_string()),
                         sink: sink.path,
-                        run_hash: run_hash.clone(),
                     });
                 }
             }

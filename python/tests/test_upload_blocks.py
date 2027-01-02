@@ -124,6 +124,9 @@ class _RecordingFs:
     def put(self, lpaths, rpaths, **kwargs):
         self.calls.append(("put", lpaths, rpaths, kwargs))
 
+    def open(self, path, mode):
+        raise FileNotFoundError(path)
+
     def invalidate_cache(self, *a):
         pass
 

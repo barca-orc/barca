@@ -79,7 +79,8 @@ The numeric fields can be polled as monitoring gauges:
 - `evicted_files`, `evicted_bytes`: progress in this pass; predicted for a dry run.
 - `protected_bytes`, `protected_by_reason`: disjoint bytes excluded from this plan. Reasons
   are `read_write_or_pin` (command/run hashes, explicit pins and pending uploads),
-  `active_nodes`, `manual_without_store`, `unknown_manual_policy`, `restricted`,
+  `active_nodes`, `manual_without_store` (including paused nodes and, during
+  automatic cleanup, upstream keys), `unknown_manual_policy`, `restricted`,
   `active_staging`, `active_unreferenced`, `active_unpacked` (copies written out of packs, kept
   while a run is in progress) and `metadata_unowned_or_grace` (metadata, unowned
   files, live staging and files within their safety grace period). Backups are excluded.
@@ -108,10 +109,16 @@ protection without stopping the server or taking its metadata lock from a second
 - with a run in progress in **another process** on this `.barca/` (the `running` rows of
   `barca history`, any environment), only tiers 1 and 2, and no staging directory (that process
   may be in another container, where a pid that looks dead here is alive);
+- the last observation of each sensor when the store has no copy. A sensor
+  reporting `False` reuses that value without providing it again.
 - the current result of a `freshness=Manual` node that the store does not hold: nothing but a
   person recomputes a `Manual` node. Barca finds `Manual` nodes by reading the project's source
   files (no import); if one of them does not parse, no current result without a store copy is
   evicted;
+- during automatic cleanup, the latest result of each key declared with
+  `partitions_from` when the store has no copy. Barca cannot assume a missing
+  key will return. To reclaim these results explicitly, review
+  `barca gc --dry-run` and run `barca gc` with the same size limit.
 - the current result of a paused node that the store does not hold, until `barca resume`.
   Nothing recomputes a paused node. A run reads its last result as it is, and a keyed step
   downstream reads it as its partition source. If the pauses cannot be read, no current result
@@ -563,7 +570,7 @@ evicts only that environment's results (leftovers are shared; every environment'
 which files are named). A file that cannot be deleted is skipped with one warning; `barca gc`
 exits 3 only when a metadata DB cannot be read.
 
-In a project where `barca serve` is running, `barca gc` is run by the server (`POST /gc`): the
+In a project where `barca serve` is running, `barca gc --server=project` is run by the server (`POST /gc`): the
 command sends its flags over the project's socket and prints the server's result. The eviction
 then takes its turn with the server's own writes instead of waiting on the database lock from
 outside, where behind a server that was recording runs it could wait 60 seconds and fail

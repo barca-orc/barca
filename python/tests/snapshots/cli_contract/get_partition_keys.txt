@@ -8,6 +8,8 @@ final_output.<key>._barca_artifact.path : string
 final_output.<key>._barca_artifact.size_bytes : integer
 phases : integer
 run_id : string
+sinks_mode : object
+sinks_mode.mode : string
 status : string
 steps : array
 steps[] : object

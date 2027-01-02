@@ -908,7 +908,11 @@ async fn state_reports_every_node_without_creating_a_db() {
     let nodes = json.as_array().expect("array of node states");
     assert_eq!(nodes.len(), 2);
     for n in nodes {
-        assert_eq!(n["cache"]["state"], "never_run", "{n}");
+        if n["id"].as_str().is_some_and(|id| id.ends_with(":second")) {
+            assert_eq!(n["cache"]["reason"], "cutoff_pending", "{n}");
+        } else {
+            assert_eq!(n["cache"]["state"], "never_run", "{n}");
+        }
         assert!(n["last_materialization"].is_null());
         assert!(n["durations"].is_null());
         assert!(n["next_run"].is_null(), "unscheduled: {n}");
@@ -1419,6 +1423,33 @@ fn runnable_config(dir: &std::path::Path) -> ServeConfig {
 
 /// Send `body` as JSON.
 async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    mut body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    if matches!(uri, "/ledger/runs" | "/ledger/refresh") {
+        let (_, head) = send_raw_json(
+            app,
+            "POST",
+            "/ledger/lookup",
+            serde_json::json!({"hashes":[]}),
+        )
+        .await;
+        let row = if uri == "/ledger/runs" {
+            &mut body["run"]
+        } else {
+            &mut body
+        };
+        if let Some(row) = row.as_object_mut() {
+            row.entry("graph_digest")
+                .or_insert_with(|| head["graph_digest"].clone());
+        }
+    }
+    send_raw_json(app, method, uri, body).await
+}
+
+async fn send_raw_json(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -2120,6 +2151,24 @@ async fn lookup_one(app: &axum::Router, node: &str, run_hash: &str) -> serde_jso
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"].as_array().unwrap().len(), 1, "{body}");
     body["results"][0].clone()
+}
+
+#[tokio::test]
+async fn ledger_rejects_missing_or_stale_graph_before_verifying_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(ledger_config(dir.path()));
+    for digest in [None, Some("obsolete")] {
+        let mut post = ledger_post("old", "pipeline.py:first", "hash", "missing.json", b"1");
+        if let Some(digest) = digest {
+            post["run"]["graph_digest"] = digest.into();
+        }
+        let (status, error) = send_raw_json(&app, "POST", "/ledger/runs", post).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert!(
+            error.to_string().contains("ledger graph mismatch"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3259,7 +3308,7 @@ async fn a_kept_state_shows_a_new_run_and_an_edit_at_once() {
 
     let (status, tag, nodes) = state_again(&app, None).await;
     assert_eq!(status, StatusCode::OK, "{nodes}");
-    assert_eq!(cache_state(&nodes, "second"), "never_run");
+    assert_eq!(cache_state(&nodes, "second"), "unknown");
     let tag = settled_state_tag(&app, tag.expect("an ETag"), nodes).await;
 
     // A run: the next answer has it, with no wait.

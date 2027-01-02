@@ -1,6 +1,6 @@
 """A run-level switch for sinks (#1389): `--sinks off` and `--sinks local:<dir>`.
 
-To run a pipeline as an experiment its `@sink`s must stay away from the destinations the code
+To run a pipeline as an experiment its sinks must stay away from the destinations the code
 declares, without editing the code. These tests check that:
 
 - no sink is written under `off`, and every sink is written under `<dir>` at the documented
@@ -42,17 +42,17 @@ from barca import asset, partitions, sink
 
 
 @asset()
-@sink("exports/report.json")
-@sink("s3://barca-test-no-such-bucket/exports/report.json")
 def report() -> dict:
     return {"n": 1}
+sink("exports/report.json", asset=report)
+sink("s3://barca-test-no-such-bucket/exports/report.json", asset=report)
 
 
 @asset(partitions={"k": partitions(["a", "b"])})
-@sink("exports/scored/")
-@sink("exports/by_key.csv")
 def scored(k: str) -> pd.DataFrame:
     return pd.DataFrame({"k": [k], "n": [1]})
+sink("exports/scored/", asset=scored)
+sink("exports/by_key.csv", asset=scored)
 """
 
 LOCAL_ONLY = """
@@ -60,9 +60,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("exports/report.json")
 def report() -> dict:
     return {"n": 1}
+sink("exports/report.json", asset=report)
 """
 
 # Loaded by every Python process of a run (PYTHONPATH): a remote filesystem that is asked for,
@@ -187,7 +187,7 @@ def test_the_tripwire_is_on_the_path_of_a_run_that_writes_sinks_as_declared(tmp_
     remote filesystem and writes the local paths."""
     cwd = project(tmp_path)
 
-    result, _ = get(cwd)
+    result, _ = get(cwd, "--sinks", "declared")
 
     assert "sinks_mode" not in result
     tripped = (tmp_path / "tripped.txt").read_text()
@@ -320,7 +320,7 @@ def test_a_later_run_still_writes_the_declared_destination(tmp_path, mode):
     assert "exports/report.json is not published" in cache["detail"], cache
     assert ("off" if mode == "off" else "redirected to") in cache["detail"], cache
 
-    result, stderr = get(cwd)
+    result, stderr = get(cwd, "--sinks", "declared")
 
     assert result["steps_executed"] == 0, result  # the run hash is the same in every mode
     assert "sink exports/report.json: republished the cached result of report" in stderr
@@ -328,15 +328,17 @@ def test_a_later_run_still_writes_the_declared_destination(tmp_path, mode):
     assert status_of(cwd, "pipeline.py:report")["state"] == "cached"
     # And a third run has nothing left to do.
     written = (cwd / "exports/report.json").stat().st_mtime_ns
-    result, stderr = get(cwd)
+    result, stderr = get(cwd, "--sinks", "declared")
     assert "republished" not in stderr
     assert (cwd / "exports/report.json").stat().st_mtime_ns == written
 
 
 def test_a_result_cached_by_an_ordinary_run_is_still_written_under_the_directory(tmp_path):
     cwd = project(tmp_path, LOCAL_ONLY)
-    get(cwd)
-    get(cwd)  # proven fresh: the next ordinary run would not look at it again
+    get(cwd, "--sinks", "declared")
+    get(
+        cwd, "--sinks", "declared"
+    )  # proven fresh: the next ordinary run would not look at it again
     declared = tree(cwd / "exports")
 
     result, stderr = get(cwd, "--sinks", "local:out")
@@ -356,14 +358,14 @@ def test_a_result_cached_by_an_ordinary_run_is_still_written_under_the_directory
     assert (cwd / "other/_rel/exports/report.json").exists()
     # The declared destination was current throughout: it is not owed.
     assert status_of(cwd, "pipeline.py:report")["state"] == "cached"
-    _, stderr = get(cwd)
+    _, stderr = get(cwd, "--sinks", "declared")
     assert "republished" not in stderr
     assert tree(cwd / "exports") == declared
 
 
 def test_off_on_a_cached_result_changes_nothing(tmp_path):
     cwd = project(tmp_path, LOCAL_ONLY)
-    get(cwd)
+    get(cwd, "--sinks", "declared")
     declared = tree(cwd / "exports")
 
     result, _ = get(cwd, "--sinks", "off")
@@ -380,7 +382,7 @@ def test_the_history_shows_where_a_run_wrote_its_sinks(tmp_path):
     cwd = project(tmp_path, LOCAL_ONLY)
     off, _ = get(cwd, "--sinks", "off")
     local, _ = get(cwd, "--sinks", "local:out", "--refresh-all")
-    declared, _ = get(cwd)
+    declared, _ = get(cwd, "--sinks", "declared")
 
     proc = run(cwd, "history", "--json")
     assert proc.returncode == 0, proc.stderr
@@ -445,7 +447,7 @@ def test_the_flag_comes_before_the_variable_and_the_variable_before_the_file(tmp
 
     # The file's setting is the environment's own: another environment is not redirected.
     other, _ = get(cwd, "--env", "other")
-    assert "sinks_mode" not in other
+    assert other["sinks_mode"] == {"mode": "off"}
 
 
 @pytest.mark.parametrize(
@@ -655,7 +657,9 @@ def test_a_server_follows_its_own_setting_for_every_run(tmp_path, serve):
     """A `barca serve` started with the mode applies it to the runs it executes, and answers
     no request from the cache alone: the directory is filled."""
     cwd = project(tmp_path, LOCAL_ONLY)
-    get(cwd)  # an ordinary run first: the result is cached, the declared sink written
+    get(
+        cwd, "--sinks", "declared"
+    )  # an explicit publication first: the result is cached, the declared sink written
     declared = tree(cwd / "exports")
     env = clean_env(
         BARCA_SINKS="local:out",
@@ -689,7 +693,7 @@ def test_a_dry_run_writes_nothing_and_says_where_the_run_would(tmp_path):
     assert json.loads(proc.stdout)["sinks_mode"] == {"mode": "off"}
 
     proc = run(cwd, "get", "pipeline.py", "--dry-run", "--json")
-    assert "sinks_mode" not in json.loads(proc.stdout) and "[barca] sinks" not in proc.stderr
+    assert json.loads(proc.stdout)["sinks_mode"] == {"mode": "off"}
 
 
 def test_an_empty_variable_is_no_setting(tmp_path):
@@ -697,8 +701,8 @@ def test_an_empty_variable_is_no_setting(tmp_path):
 
     result, stderr = get(cwd, env={"BARCA_SINKS": ""})
 
-    assert "sinks_mode" not in result and "[barca] sinks" not in stderr
-    assert (cwd / "exports/report.json").exists()
+    assert result["sinks_mode"] == {"mode": "off"}
+    assert not (cwd / "exports/report.json").exists()
 
 
 def test_a_directory_that_is_a_file_is_a_usage_error_before_any_step(tmp_path):
@@ -734,7 +738,7 @@ def test_a_directory_inside_a_declared_sink_is_a_usage_error(tmp_path, dir_, sin
     proc = run(cwd, "get", "pipeline.py", "--json", "--sinks", f"local:{dir_}")
 
     assert proc.returncode == 2, proc.stdout + proc.stderr
-    assert f'at or inside the declared @sink(\\"{sink}\\")' in proc.stderr, proc.stderr
+    assert f'at or inside the declared sink(\\"{sink}\\")' in proc.stderr, proc.stderr
     assert not (cwd / "exports").exists() and not (tmp_path / "tripped.txt").exists()
     # Beside the declared sinks it is fine.
     result, _ = get(cwd, "--sinks", "local:exports/experiment")
@@ -746,7 +750,7 @@ def test_sql_reads_the_mode_of_each_run(tmp_path):
     pytest.importorskip("duckdb")
     cwd = project(tmp_path, LOCAL_ONLY)
     get(cwd, "--sinks", "local:out")
-    get(cwd, "--refresh-all")
+    get(cwd, "--refresh-all", "--sinks", "declared")
 
     proc = run(
         cwd,
@@ -771,9 +775,9 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"a": partitions(["1", "2"]), "b": partitions(B)})
-@sink("exports/ds2/")
 def d2(a: str, b: str) -> pd.DataFrame:
     return pd.DataFrame({"a": [a], "b": [b], "n": [1]})
+sink("exports/ds2/", asset=d2)
 """
 
 
@@ -871,9 +875,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("exports/a.json")
 def a() -> dict:
     return {"at": time.time_ns()}
+sink("exports/a.json", asset=a)
 
 
 @asset(inputs={"a": a})
@@ -894,7 +898,7 @@ def test_a_run_killed_with_sinks_off_leaves_the_declared_sink_owed(tmp_path):
     import time
 
     cwd = project(tmp_path, KILLED)
-    get(cwd)
+    get(cwd, "--sinks", "declared")
     published = json.loads((cwd / "exports/a.json").read_text())
 
     def rows_of_a() -> int:
@@ -935,7 +939,7 @@ def test_a_run_killed_with_sinks_off_leaves_the_declared_sink_owed(tmp_path):
     cache = status_of(cwd, "pipeline.py:a")
     assert (cache["state"], cache["reason"]) == ("unsynced", "sink_owed"), cache
 
-    proc = run(cwd, "get", "a", "pipeline.py", "--json")
+    proc = run(cwd, "get", "a", "pipeline.py", "--sinks", "declared", "--json")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "sink exports/a.json: republished the cached result of a" in proc.stderr, proc.stderr
     now = json.loads((cwd / "exports/a.json").read_text())
@@ -955,9 +959,9 @@ from barca import asset, sensor, sink
 
 
 @asset()
-@sink("exports/report.json")
 def report() -> dict:
     return {"n": 1}
+sink("exports/report.json", asset=report)
 
 
 @sensor()
@@ -975,7 +979,8 @@ def summary(seen: dict) -> dict:
 @pytest.mark.parametrize(
     "args, path",
     [
-        ([], "exports/report.json"),
+        ([], None),
+        (["--sinks", "declared"], "exports/report.json"),
         (["--sinks", "local:out"], "{cwd}/out/_rel/exports/report.json"),
         (["--sinks", "off"], None),
     ],

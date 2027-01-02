@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
-from typing import Any
+from typing import Any, BinaryIO
 
 from barca.api import BarcaError
 
@@ -198,7 +198,9 @@ class _Connection:
     def _open(self, req):
         return self._opener.open(req, timeout=self.timeout)
 
-    def _send(self, method: str, path: str) -> bytes:
+    def _send(
+        self, method: str, path: str, *, dest: BinaryIO | None = None, partitioned: bool = False
+    ) -> bytes:
         url = f"{self.base_url}{path}"
         if not _server_scope(self.base_url, url):
             raise BarcaError("server request left the configured origin or proxy path")
@@ -206,6 +208,15 @@ class _Connection:
         req = urllib.request.Request(url, method=method, headers=headers)
         try:
             with self._open(req) as resp:
+                if partitioned and resp.headers.get("X-Barca-Partitioned") != "1":
+                    raise BarcaError(
+                        "the server did not confirm this key. Upgrade it or pass partition=."
+                    )
+                if dest is not None:
+                    import shutil
+
+                    shutil.copyfileobj(resp, dest, length=65536)
+                    return b""
                 body = resp.read()
         except urllib.error.HTTPError as e:
             # The API returns {"error": "..."} bodies on failure.

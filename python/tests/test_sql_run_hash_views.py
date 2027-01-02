@@ -21,7 +21,7 @@ pytest.importorskip("duckdb")
 SOURCE = """from barca import asset, partitions
 
 
-@asset
+@asset(cutoff=True)
 def scale() -> dict:
     return {"by": BY}
 
@@ -120,7 +120,7 @@ def test_keys_with_no_result_for_the_current_code_fall_back_with_one_count(proj)
     write(proj, 100)
     none = cli(proj, "sql", "select k, x from part order by k")
     assert ok(none)["rows"] == ok(mixed)["rows"]
-    assert len(notes(none)) == 1 and "'part': 3 of the 3 keys in the view have no" in none.stderr
+    assert len(notes(none)) == 1 and "'part' awaits upstream content" in none.stderr
 
     # A current key that never ran has no row; the keys beside it are B's again.
     write(proj, 10, keys=[*KEYS, "k4"])
@@ -141,7 +141,7 @@ def test_keys_with_no_result_for_the_current_code_fall_back_with_one_count(proj)
 DERIVED = """from barca import asset, partitions_from
 
 
-@asset
+@asset(cutoff=True)
 def scale() -> dict:
     return {"by": BY}
 
@@ -151,7 +151,7 @@ def names() -> list:
     return ["k1", "k2", "k3", "k4", "k5"]
 
 
-@asset(inputs={"scale": scale}, partitions={"k": partitions_from(names)})
+@asset(cutoff=True, inputs={"scale": scale}, partitions={"k": partitions_from(names)})
 def part(scale: dict, k: str) -> list[dict]:
     return [{"k": k, "x": scale["by"]}]
 
@@ -186,7 +186,7 @@ def test_keys_read_from_a_source_are_read_by_run_hash_held_or_by_window(proj, wi
     mixed = sql("select k, x from twice order by k")
     assert [row["x"] for row in ok(mixed)["rows"]] == [20, 20, 200, 20, 20]
     assert len(notes(mixed)) == 1
-    assert "'twice': 4 of the 5 keys in the view have no result" in mixed.stderr
+    assert "'twice' awaits upstream content" in mixed.stderr
 
 
 def test_a_refreshed_key_is_read_at_its_new_result(proj):
@@ -216,7 +216,7 @@ def test_an_unpartitioned_asset_is_read_at_the_current_code_too(proj):
     write(proj, 100)
     stale = cli(proj, "sql", "select x from total")
     assert ok(stale)["rows"] == [{"x": 10}]
-    assert len(notes(stale)) == 1 and "barca: 'total' is stale" in stale.stderr
+    assert len(notes(stale)) == 1 and "barca: 'total' awaits upstream content" in stale.stderr
 
 
 def test_a_partitioned_task_is_read_at_its_latest_successful_results(proj):
@@ -276,9 +276,7 @@ def test_views_resolved_by_a_server_follow_its_deployed_code(tmp_path):
         assert ok(none)["rows"] == [{"s": 30, "n": 3}]
         assert ok(none)["view_notes"] == [note("part", 3, 0, 3)]
         assert [n for n in notes(none) if "'part'" in n] == [
-            "barca: 'part': 3 of the 3 keys in the view have no result for the current code "
-            "and inputs (stale): the view shows the latest successful result of each. Run "
-            "`barca get part` to refresh them."
+            "barca: 'part' awaits upstream content: the view shows the latest successful results. Run `barca get part` to check them."
         ]
     finally:
         team.stop()

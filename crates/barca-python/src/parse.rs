@@ -19,7 +19,7 @@ use crate::extracted::{DeclaredInput, ExtractedNode, ParallelCall};
 use crate::file_names::{FileNames, dotted_expr};
 use crate::syntax_problem::SyntaxProblem;
 use barca_model::model::{
-    CronExpr, Freshness, NodeKind, NodeRef, PartitionSpec, PartitionValue, SinkDecl, ValueType,
+    CronExpr, Freshness, NodeKind, NodeRef, PartitionSpec, PartitionValue, ValueType,
 };
 
 /// Error from parsing a Python source file.
@@ -98,6 +98,7 @@ pub fn extract_nodes(source: &str, file_path: &str) -> Result<Vec<ExtractedNode>
             nodes.push(extracted);
         }
     }
+    attach_sinks(&module.body, &names, &mut nodes, source, file_path)?;
     fill_lines(&mut nodes, source);
 
     Ok(nodes)
@@ -392,6 +393,8 @@ pub(crate) fn extract_pipeline(
             nodes.push(node);
         }
     }
+    attach_sinks(body, &names, &mut nodes, source, file)
+        .map_err(|e| barca_model::BarcaError::Parse(e.to_string()))?;
     fill_lines(&mut nodes, source);
     // A `group(...)` whose name is in doubt is not left undeclared in silence either. The
     // statements are the ones `groups` reads.
@@ -425,6 +428,108 @@ pub(crate) fn extract_pipeline(
     ))
 }
 
+fn attach_sinks(
+    body: &[Stmt],
+    names: &FileNames,
+    nodes: &mut [ExtractedNode],
+    source: &str,
+    file: &str,
+) -> Result<(), ParseError> {
+    for stmt in body {
+        let Stmt::Expr(statement) = stmt else {
+            continue;
+        };
+        let Expr::Call(call) = statement.value.as_ref() else {
+            continue;
+        };
+        if let Some(shadowed) = names.barca.shadowed_by_star(&call.func)
+            && shadowed.export == "sink"
+        {
+            return Err(star_doubt(
+                file,
+                "sink",
+                source,
+                call.func.range().start().to_usize(),
+                &shadowed,
+            ));
+        }
+        if names.barca.recognized(&call.func) != Some("sink") {
+            continue;
+        }
+        let fail = |message: &str| ParseError::InvalidArguments {
+            file: file.into(),
+            function: "sink".into(),
+            line: source[..call.range().start().to_usize()]
+                .matches('\n')
+                .count()
+                + 1,
+            message: message.into(),
+            fix: "Use sink(\"out.json\", asset=report) after defining the asset in this file."
+                .into(),
+        };
+        let signature = crate::decorator_args::Signature::named("sink").unwrap();
+        if let Some(problem) = crate::decorator_args::check_call(call, signature) {
+            return Err(ParseError::InvalidArguments {
+                file: file.into(),
+                function: "sink".into(),
+                line: source[..problem.offset].matches('\n').count() + 1,
+                message: problem.message,
+                fix: problem.fix,
+            });
+        }
+        let mut input = None;
+        let mut seen = std::collections::HashSet::new();
+        for kw in &call.arguments.keywords {
+            if !seen.insert(kw.arg.as_deref()) {
+                return Err(fail("duplicate sink argument"));
+            }
+            if kw.arg.as_deref() == Some("asset")
+                && let Expr::Name(name) = &kw.value
+            {
+                input = Some(name.id.as_str());
+            }
+        }
+        let name = input.ok_or_else(|| fail("sink requires asset=NAME"))?;
+        let node = nodes
+            .iter_mut()
+            .find(|n| n.kind == NodeKind::Asset && n.function_name == name)
+            .ok_or_else(|| fail("a sink must read an asset defined in this file"))?;
+        let mut sink = try_extract_sink(&statement.value, &names.barca)
+            .ok_or_else(|| fail("a sink requires a literal path"))?;
+        let dims = body
+            .iter()
+            .take_while(|s| s.range().start() < statement.range().start())
+            .find_map(|s| {
+                let Stmt::FunctionDef(f) = s else { return None };
+                if f.name.as_str() != name {
+                    return None;
+                }
+                f.decorator_list.iter().find_map(|d| {
+                    match_node_decorator(&d.expression, &names.barca)
+                        .map(|(_, kw)| crate::sink_args::dimension_order(&kw))
+                })
+            })
+            .ok_or_else(|| fail("define the asset before declaring its sink"))?;
+        if let Some(problem) = crate::sink_args::check_call(call, &dims, source) {
+            return Err(ParseError::InvalidArguments {
+                file: file.into(),
+                function: name.into(),
+                line: source[..problem.offset].matches('\n').count() + 1,
+                message: problem.message,
+                fix: problem.fix,
+            });
+        }
+        if sink.is_dataset() {
+            sink.dims = dims
+        }
+        if node.sinks.iter().any(|s| s.path == sink.path) {
+            return Err(fail("duplicate sink path"));
+        }
+        node.sinks.push(sink);
+    }
+    Ok(())
+}
+
 fn try_extract_function(
     func: &ast::StmtFunctionDef,
     file_path: &str,
@@ -433,19 +538,12 @@ fn try_extract_function(
 ) -> Result<Option<ExtractedNode>, ParseError> {
     let mut kind = None;
     let mut keywords: Vec<&Keyword> = Vec::new();
-    let mut sinks: SmallVec<[SinkDecl; 2]> = SmallVec::new();
     let mut is_unsafe = false;
 
     for decorator in &func.decorator_list {
         // Check for @unsafe
         if is_unsafe_decorator(&decorator.expression, &names.barca) {
             is_unsafe = true;
-            continue;
-        }
-
-        // Check for @sink(...)
-        if let Some(sink) = try_extract_sink(&decorator.expression, &names.barca) {
-            sinks.push(sink);
             continue;
         }
 
@@ -464,6 +562,17 @@ fn try_extract_function(
         star_doubt(file_path, func.name.as_str(), source, offset, &shadowed)
     };
     let Some(kind) = kind else {
+        if let Some(problem) =
+            crate::sink_args::check(&func.decorator_list, &names.barca, &[], source)
+        {
+            return Err(ParseError::InvalidArguments {
+                file: file_path.to_string(),
+                function: func.name.to_string(),
+                line: source[..problem.offset].matches('\n').count() + 1,
+                message: problem.message,
+                fix: problem.fix,
+            });
+        }
         if let Some((decorator, shadowed)) = func.decorator_list.iter().find_map(|d| {
             let shadowed = names.barca.node_decorator_shadowed_by_star(&d.expression)?;
             Some((d, shadowed))
@@ -546,9 +655,6 @@ fn try_extract_function(
             fix: problem.fix,
         });
     }
-    for sink in sinks.iter_mut().filter(|s| s.is_dataset()) {
-        sink.dims = dims.clone();
-    }
     let explicit_name = optional_string(&keywords, "name", source).map_err(rejected)?;
     let description = optional_string(&keywords, "description", source).map_err(rejected)?;
     let timeout_seconds = whole_number(&keywords, "timeout_seconds", source)
@@ -591,7 +697,8 @@ fn try_extract_function(
             function: func.name.to_string(),
             line: source[..offset].matches('\n').count() + 1,
             message,
-            fix: "write cutoff=True or cutoff=False (see `barca docs cache`)".to_string(),
+            fix: "remove cutoff= to use mandatory content-based caching (see `barca docs cache`)"
+                .to_string(),
         }
     })?;
     let drop_extra_keys = extract_extra_keys(&keywords, source).map_err(|(offset, message)| {
@@ -678,12 +785,12 @@ fn try_extract_function(
         schedule_timeout,
         inputs,
         partitions,
-        sinks,
+        sinks: SmallVec::new(),
         timeout_seconds,
         retries,
         weight,
         deterministic,
-        cutoff,
+        cutoff: kind == NodeKind::Asset && cutoff,
         drop_extra_keys,
         sort_by,
         retry_backoff_seconds,
@@ -1391,10 +1498,6 @@ fn extract_deterministic(keywords: &[&Keyword], source: &str) -> Result<bool, (u
     ))
 }
 
-/// `cutoff=True|False` on `@asset` (#628): a boolean literal, `False` when not written.
-/// Anything else is refused with the byte offset of the value: a cutoff that silently did
-/// nothing would rerun everything below the asset, and one read as on by mistake would change
-/// what its consumers' run hashes fold in.
 /// `batch=` (RFC-0013), checked against the node: only a partitioned node takes it, and its
 /// partition parameter receives a list, so it cannot be annotated as a scalar.
 fn extract_batch(

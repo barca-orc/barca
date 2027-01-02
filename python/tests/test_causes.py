@@ -27,12 +27,12 @@ def inbox() -> int:
     return 1
 
 
-@asset(inputs={"n": inbox}, freshness=Always)
+@asset(cutoff=True, inputs={"n": inbox}, freshness=Always)
 def orders(n: int) -> dict:
     return {"n": n, "version": VERSION}
 
 
-@asset(inputs={"o": orders}, freshness=Always)
+@asset(cutoff=True, inputs={"o": orders}, freshness=Always)
 def clean(o: dict) -> dict:
     return o
 
@@ -42,12 +42,12 @@ def reviewed(c: dict) -> dict:
     return c
 
 
-@asset(freshness=Always)
+@asset(cutoff=True, freshness=Always)
 def ledger() -> dict:
     return {}
 
 
-@asset(inputs={"l": ledger}, freshness=Always)
+@asset(cutoff=True, inputs={"l": ledger}, freshness=Always)
 def totals(l: dict) -> dict:
     return l
 """
@@ -148,10 +148,10 @@ def test_status_says_why_each_node_is_not_fresh_and_what_explains_it(project):
     assert _why(doc["nodes"]) == {
         "inbox": (None, None),
         "orders": ("no_refresh_path", "scheduler_off"),
-        "clean": ("no_refresh_path", "scheduler_off"),
-        "reviewed": ("no_refresh_path", "no_schedule:pipeline.py:reviewed"),
+        "clean": ("undecided", "scheduler_off"),
+        "reviewed": ("undecided", "no_schedule:pipeline.py:reviewed"),
         "ledger": ("no_refresh_path", "no_schedule:pipeline.py:ledger"),
-        "totals": ("no_refresh_path", "no_schedule:pipeline.py:ledger"),
+        "totals": ("undecided", "no_schedule:pipeline.py:ledger"),
     }
     held = json.loads(
         _ok(
@@ -167,7 +167,7 @@ def test_status_says_why_each_node_is_not_fresh_and_what_explains_it(project):
             )
         )
     )
-    assert {n["name"] for n in held["nodes"]} == {"ledger", "totals"}
+    assert {n["name"] for n in held["nodes"]} == {"ledger"}
     assert held["rollup"]["health"] == doc["rollup"]["health"]
     healthy = json.loads(_ok(barca(project, "status", "--health", "ok", "--fields", "name")))
     assert [n["name"] for n in healthy["nodes"]] == ["inbox"]
@@ -180,10 +180,10 @@ def test_status_says_why_each_node_is_not_fresh_and_what_explains_it(project):
     assert total["causes"] == {
         "catching_up": 0,
         "queued": 0,
-        "no_refresh_path": 5,
+        "no_refresh_path": 2,
         "overdue": 0,
         "failing": 0,
-        "undecided": 0,
+        "undecided": 3,
     }
     assert total["asset_causes"] == total["causes"]
     assert total["unbounded"] == 5 and total["fresh_by"] is None
@@ -222,7 +222,7 @@ def test_status_says_why_each_node_is_not_fresh_and_what_explains_it(project):
 
     # The table says how far the project is from fresh in one line.
     table = _ok(barca(project, "status", "pipeline.py", "--pretty", timeout=QUICK))
-    assert "Gap: 5 no refresh path (nodes); 5 with no estimate" in table, table
+    assert "Gap: 2 no refresh path · 3 undecided (nodes); 5 with no estimate" in table, table
 
     # The rollup lists what holds them, with what clears each.
     rollup = json.loads(
@@ -271,7 +271,7 @@ def test_status_says_why_each_node_is_not_fresh_and_what_explains_it(project):
         "clean": (None, None),
         "reviewed": (None, None),
         "ledger": ("no_refresh_path", "no_schedule:pipeline.py:ledger"),
-        "totals": ("no_refresh_path", "no_schedule:pipeline.py:ledger"),
+        "totals": ("undecided", "no_schedule:pipeline.py:ledger"),
     }
 
     once = roots["no_schedule:pipeline.py:ledger"]["action"]["run_once"]
@@ -293,10 +293,10 @@ def test_a_server_roots_a_stale_chain_at_the_change_on_every_route(project, serv
     expected = {
         "inbox": (None, None),
         "orders": ("catching_up", "code:pipeline.py:orders"),
-        "clean": ("catching_up", "code:pipeline.py:orders"),
-        "reviewed": ("no_refresh_path", "no_schedule:pipeline.py:reviewed"),
+        "clean": ("undecided", "code:pipeline.py:orders"),
+        "reviewed": ("undecided", "no_schedule:pipeline.py:reviewed"),
         "ledger": ("no_refresh_path", "no_schedule:pipeline.py:ledger"),
-        "totals": ("no_refresh_path", "no_schedule:pipeline.py:ledger"),
+        "totals": ("undecided", "no_schedule:pipeline.py:ledger"),
     }
     wait_until(lambda: _why(served()[0]) == expected, "the server to read the edit")
     state, listed, rollup = served()
@@ -308,10 +308,10 @@ def test_a_server_roots_a_stale_chain_at_the_change_on_every_route(project, serv
             assert node[key] == by_name[node["name"]][key], (node["name"], key)
     _held(rollup, state)
     nodes = server.get("/nodes")
-    assert nodes["as_of"].endswith("Z") and nodes["rollup"]["causes"]["catching_up"] == 2
+    assert nodes["as_of"].endswith("Z") and nodes["rollup"]["causes"]["catching_up"] == 1
     code = next(r for r in rollup["roots"] if r["id"] == "code:pipeline.py:orders")
     assert code["detail"] == "the code of orders changed"
-    assert code["causes"]["catching_up"] == 2 and code["unbounded"] == 0
+    assert code["causes"]["catching_up"] == 1 and code["unbounded"] == 1
     assert code["action"]["kind"] == "wait" and code["action"]["command"] is None
     # Catching up has an estimate, so a gap ahead: the next tick is tomorrow at the latest.
     assert code["fresh_by"] and code["gap_seconds"] > 0
@@ -340,7 +340,7 @@ def test_a_server_roots_a_stale_chain_at_the_change_on_every_route(project, serv
             )
         )
     )
-    assert {n["name"] for n in progress["nodes"]} == {"orders", "clean"}
+    assert {n["name"] for n in progress["nodes"]} == {"orders"}
     before = int(time.time())
     current = json.loads(
         _ok(barca(project, "status", "--rollup", "--now", "--server", server.url, "--json"))
@@ -354,7 +354,7 @@ def test_a_server_roots_a_stale_chain_at_the_change_on_every_route(project, serv
     # clears that.
     server.post("/schedule/inbox/pause", {})
     paused = ("no_refresh_path", "schedule_paused:pipeline.py:inbox")
-    wait_until(lambda: _why(served()[0])["clean"] == paused, "the pause to show as the cause")
+    wait_until(lambda: _why(served()[0])["orders"] == paused, "the pause to show as the cause")
     root = next(r for r in served()[2]["roots"] if r["kind"] == "schedule_paused")
     assert root["detail"] == "inbox's schedule is paused"
     assert (root["nodes"], root["action"]["kind"]) == (2, "resume_schedule")
@@ -392,7 +392,7 @@ def pulse() -> int:
     return 1
 
 
-@asset(inputs={"p": pulse}, freshness=Always)
+@asset(cutoff=True, inputs={"p": pulse}, freshness=Always)
 def beat(p: int) -> dict:
     return {"p": p, "version": VERSION}
 
@@ -402,7 +402,7 @@ def feed() -> float:
     return time.time()
 
 
-@asset(inputs={"f": feed}, freshness=Always)
+@asset(cutoff=True, inputs={"f": feed}, freshness=Always)
 def feed_rows(f: float) -> dict:
     time.sleep(3.0)
     return {"f": f}
@@ -487,11 +487,11 @@ def test_poller_never_sees_a_freshness_promise_through_a_pause(tmp_path, serve):
     source.write_text(
         QUEUE
         + """
-@asset(inputs={"value": beat}, freshness=Always)
+@asset(cutoff=True, inputs={"value": beat}, freshness=Always)
 def summary(value: dict) -> dict:
     return value
 
-@asset(inputs={"value": summary}, freshness=Always)
+@asset(cutoff=True, inputs={"value": summary}, freshness=Always)
 def report(value: dict) -> dict:
     return value
 """
@@ -526,4 +526,6 @@ def report(value: dict) -> dict:
     )
     promises = [row for poll in samples for row in poll if row[2] is not None]
     assert not promises, promises[:5]
-    assert all(row[3] == "paused" for poll in samples for row in poll)
+    assert all(row[3] == "paused" for poll in samples for row in poll if row[0] == "beat"), samples[
+        -1
+    ]

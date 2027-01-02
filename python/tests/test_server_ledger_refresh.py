@@ -40,22 +40,23 @@ from pathlib import Path
 from barca import asset, collect, partitions
 
 
-@asset(partitions={{"k": partitions([str(i) for i in range({KEYS})])}})
+@asset(cutoff=True, partitions={{"k": partitions([str(i) for i in range({KEYS})])}})
 def noisy(k: str) -> str:
     return os.urandom(8).hex()
 
 
-@asset()
+@asset(cutoff=True)
 def slow() -> int:
-    Path("slow.started").write_text("")
-    deadline = time.time() + 120
-    while not Path("release").exists() and time.time() < deadline:
-        time.sleep(0.05)
     return 7
 
 
 @asset(inputs={{"slow": slow, "values": collect(noisy)}})
 def held(slow: int, values: list) -> int:
+    # Stop the server only after the last cache lookup.
+    Path("slow.started").write_text("")
+    deadline = time.time() + 120
+    while not Path("release").exists() and time.time() < deadline:
+        time.sleep(0.05)
     return slow + len(values)
 """
 
@@ -194,7 +195,17 @@ def test_a_refresh_post_that_arrives_after_another_machines_never_leaves_a_wrong
         # `a` refreshes; its post waits at the proxy.
         proxy.gate.clear()
         refresh = subprocess.Popen(
-            [_find_binary(), "get", "noisy", "--refresh", "noisy", "-o", "value", "--json"],
+            [
+                _find_binary(),
+                "get",
+                "--ledger",
+                "noisy",
+                "--refresh",
+                "noisy",
+                "-o",
+                "value",
+                "--json",
+            ],
             cwd=team.a,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

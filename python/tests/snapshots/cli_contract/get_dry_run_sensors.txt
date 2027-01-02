@@ -12,6 +12,8 @@ sensors.nodes[].id : string
 sensors.nodes[].observed_at : string
 sensors.nodes[].value : string
 sensors.values : string
+sinks_mode : object
+sinks_mode.mode : string
 steps : array
 steps[] : object
 steps[].action : string

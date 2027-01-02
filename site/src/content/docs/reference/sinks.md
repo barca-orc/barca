@@ -1,13 +1,41 @@
 ---
 title: "Sinks"
-description: "@sink exports results to local or remote paths, as one file or a partitioned dataset."
+description: "A sink exports results to local or remote paths, as one file or a partitioned dataset."
 editUrl: https://github.com/barca-orc/barca/edit/main/crates/barca-cli/docs/sinks.md
 ---
 
 <!-- Generated from crates/barca-cli/docs/sinks.md (barca docs sinks). Edit that file, then regenerate: BARCA_UPDATE_SNAPSHOTS=1 cargo test -p barca site_pages_tests:: (or scripts/update-cli-snapshots.sh). -->
 
-`@sink` writes an asset's output to an extra location whenever the asset materializes, for
-example to export a file for another system. It is stacked on top of `@asset`.
+When a step recomputes, Barca compares encoded bytes before replacing a readable
+destination. Equal file contents or an identical dataset key leave the existing files
+in place, with or without `cutoff=True`. Remote comparisons can require reading the
+objects. A destination that cannot be compared may still need a write.
+
+**Local `get` leaves sinks off by default.** Use
+`barca get report --sinks declared` or `barca.get("report", sinks="declared")`
+to publish. A long-running server publishes by default, including when a
+notebook sends it a request. Use `barca.get("report", server=False, sinks="off")`
+for local computation without publication even if the project enables sinks.
+Explicit settings override the defaults. The `run` command still publishes
+by default. Evaluation always keeps sinks off.
+
+A sink is a terminal node that publishes the result of one asset. Declare it
+after the asset in the same module. A local call with `--sinks declared`
+writes only the first file. A server writes both.
+
+```python
+from barca import asset, sink
+
+@asset()
+def report():
+    return {"orders": 42}
+
+sink("report.json", asset=report)
+sink("published.json", asset=report, server_only=True)
+```
+
+Declare each destination separately. Stacking a sink decorator on a function
+is an error. Move the declaration below the function and pass `asset=` explicitly.
 
 ```python
 import pandas as pd
@@ -15,16 +43,16 @@ from barca import asset, sink
 
 
 @asset()
-@sink("./exports/orders.parquet")
-@sink("s3://my-bucket/exports/orders.parquet")
 def orders() -> pd.DataFrame:
     return pd.DataFrame({"id": [1, 2], "amount": [9.5, 20.0]})
+sink("./exports/orders.parquet", asset=orders)
+sink("s3://my-bucket/exports/orders.parquet", asset=orders)
 
 
 @asset()
-@sink("./exports/summary.json")
 def summary() -> dict:
     return {"orders": 2}
+sink("./exports/summary.json", asset=summary)
 ```
 
 - Paths are local or any fsspec URI (`abfss://`, `s3://`, `gs://`). Remote schemes need the
@@ -41,17 +69,17 @@ def summary() -> dict:
 - A CSV sink writes a header with no pandas index. CSV readers infer types; see [Output Formats and Types](/reference/types/).
 - A parquet or CSV sink needs a DataFrame, Arrow table or DuckDB relation. Anything else is a sink
   failure: barca never writes pickle bytes under a `.parquet` or `.csv` name.
-- Several `@sink` decorators may be stacked on one asset.
-- A sink is written when its asset runs. Adding a `@sink` or editing one (its path or
-  `serializer=`) changes the asset's run hash, so the next run executes the asset and writes
-  the sink ([The Cache](/reference/cache/)). A cache hit writes a sink only when the sink holds another run
-  hash's output ("Cache hits" below).
-- What `@sink` takes is in the table in [Assets, Sensors and Inputs: Accepted arguments](/reference/assets/#accepted-arguments). A path
-  passed as `path=`, no path, a second positional argument (`@sink("out.txt", "json")`) or any
-  other keyword is an error when the file is read, exit 2. Up to 0.18.1 `@sink(path=...)`
-  declared no sink and `@sink("out.txt", "json")` ignored the format.
+- Several sinks may read one asset.
+- Adding or changing a sink keeps the asset’s run hash. The next eligible run can
+  publish from its cached artifact. Each destination tracks the producer version,
+  format and dataset layout separately. The first eligible hit after upgrading
+  checks older records again and compares encoded bytes before rewriting.
+- What `sink` takes is in the table in [Assets, Sensors and Inputs: Accepted arguments](/reference/assets/#accepted-arguments). A path
+  passed as `path=`, no path, a second positional argument (`sink("out.txt", "json")`) or any
+  other keyword is an error when the file is read, exit 2. Up to 0.18.1 `sink(path=...)`
+  declared no sink and `sink("out.txt", "json")` ignored the format.
 - The path is a string literal, read from the source. A constant, an f-string or a
-  concatenation (`@sink(EXPORT_PATH)`, `@sink(f"exports/{name}.parquet")`) is an error when the
+  concatenation (`sink(EXPORT_PATH)`, `sink(f"exports/{name}.parquet")`) is an error when the
   file is read, exit 2 ([Assets, Sensors and Inputs: Values barca reads](/reference/assets/#values-barca-reads)). Up to 0.33.1 such a sink was
   dropped without a message and never written.
 - Writes are staged and finalized atomically, so a crash never leaves a partial file.
@@ -95,8 +123,8 @@ run's other steps go on (from 0.48.0, #1006):
    on `s3://`, `gs://` or `abfs://` are therefore bound by the store, not by one request after
    another, whatever the worker pool and with or without `batch=`. A dataset prefix's marker
    is read once per run.
-3. **The run waits at its end** for everything it prepared, before the keys an asset no longer
-   has are deleted and before the run is recorded: when `barca get` returns, each sink is at
+3. **The run waits at its end** for everything it prepared, before pruning removed static keys
+   on a full publication and before the run is recorded: when `barca get` returns, each sink is at
    its path or reported as owed. A wait of over 10 seconds prints `[barca] still publishing
    sinks (12s)`.
 
@@ -110,7 +138,7 @@ What follows from that:
   result, the run exits 0, and:
 
   ```
-  [barca] warning: 1 sink not published (pipeline.py:report -> exports/report.json): IsADirectoryError: ...; the steps' results are recorded, and the next run publishes the sink
+  [barca] warning: 1 sink not published (pipeline.py:report -> exports/report.json): IsADirectoryError: ...; the steps' results are recorded, and the next eligible run publishes the sink
   ```
 
   The run's JSON gains `"sinks": {"owed": 1, "error": "...", "nodes": ["pipeline.py:report"]}`
@@ -133,12 +161,12 @@ What follows from that:
 
 ## Cache hits
 
-Barca records which run hash each sink last published: per sink, per partition key of a
-partitioned asset. When the asset is served from cache:
+Barca records a publication hash per destination and partition key. It includes
+the producer run hash and the sink settings. When the asset is served from cache:
 
-- If the sink holds the cached run hash's output, nothing is written.
-- If it holds another one, the sink is written again from the cached artifact, and the step
-  does not run. Code A, then B, then A again: the third run is a cache hit on A, and the sink,
+- If the publication hash matches, nothing is written.
+- When the hash changes, Barca publishes from the cached artifact and skips
+  replacing identical bytes at readable destinations. Code A, then B, then A again: the third run is a cache hit on A, and the sink,
   which held B, holds A again. Each sink that was written prints a line on stderr:
 
   ```
@@ -155,21 +183,21 @@ partitioned asset. When the asset is served from cache:
 - A sink that cannot be written this way is owed, like a sink that is not published when the
   step runs ("Computed and published" above): a warning, `sinks` in the run's JSON, exit 0,
   and the next run tries again. Up to 0.47 it failed the step.
-- barca does not look at what is at the path: a sink file deleted or edited by hand is not
-  written again while its run hash stays the same. `--refresh` naming the asset runs it, which
+- A matching record skips destination inspection. A file deleted or edited by
+  hand stays that way until the next publication check. `--refresh` naming the asset runs it, which
   writes the sink.
 - The record is per machine. A sink on this machine's disk counts as published only by runs on
   this machine; a `s3://`, `gs://` or `abfss://` sink written by another machine (another
   laptop, a server) is not known here, so a run here may write it again, and a run here that
   matches its own record does not see what another machine wrote there since.
-- A metadata DB from before 0.34.0 has no record. The asset's last run that wrote sinks stands
-  in for it, so upgrading writes nothing that is current.
+- Older records contain only the run hash or lack publication history, so
+  the first eligible run after an upgrade can check a sink again.
 
 ## Redirecting or disabling sinks for a run
 
 Experimental (new in 0.64.0, #1389). To run a pipeline as an experiment, its sinks must stay away
 from the destinations the code declares. `--sinks` does that for one run, without editing a
-`@sink`:
+`sink`:
 
 ```
 barca get pipeline.py --sinks off                    # no sink is written anywhere
@@ -182,12 +210,12 @@ barca run deploy pipeline.py --sinks off
   (the table below). `<dir>` is on this machine; a relative one is under the project root. It
   is created when the first sink is written. A `<dir>` that is a file (or below one), and a
   `<dir>` at or inside a sink the graph declares on this machine (`--sinks
-  local:exports/scored/try` with `@sink("exports/scored/")`), are usage errors (exit 2)
+  local:exports/scored/try` with `sink("exports/scored/", asset=scored)`), are usage errors (exit 2)
   before any step runs: inside a declared dataset the directory is an entry barca did not
   write there, and the next run that writes sinks as declared would remove it when it prunes
   the dataset.
-- `declared`: sinks are written where the code declares them, which is the default. It is
-  there to override the two settings below for one run.
+- `declared`: publish to the declared paths. This is the default for servers and
+  `run`. Local `get` defaults to `off`.
 
 The same value comes from `BARCA_SINKS`, and from `sinks` under `[env.<name>]` in barca.toml,
 which holds for every run in that environment:
@@ -203,14 +231,14 @@ no setting: the file, or the default, decides. A run that changes where its sink
 on stderr before its first step, and so does its `--dry-run`:
 
 ```
-[barca] sinks: redirected to /work/proj/out/experiment/ for this run (--sinks); no @sink writes its declared destination
+[barca] sinks: redirected to /work/proj/out/experiment/ for this run (--sinks); no sink writes its declared destination
 ```
 
 **Where `local:<dir>` writes.** The scheme and the bucket (or container) are directories of
 their own, so two sinks that declare different paths never share one, and a path is found
 from its declaration:
 
-| `@sink(...)` declares | written at |
+| `sink(...)` declares | written at |
 |---|---|
 | `s3://bucket/a/b/` | `<dir>/s3/bucket/a/b/` |
 | `gs://bucket/x.parquet` | `<dir>/gs/bucket/x.parquet` |
@@ -246,8 +274,8 @@ that cannot be published; a dataset with such a link is not pruned at all until 
 removed. Nothing is read from a declared destination either: no store is listed, and no
 credentials for it are needed.
 
-**The cache.** A step's run hash is made of the sinks it declares, in every mode, so a run
-with `--sinks` reads and writes the same cached results as any other run. What differs is
+**The cache.** A step's run hash excludes sinks and publication mode. A run with
+`--sinks` reads and writes the same cached results as any other run. What differs is
 the record of what each destination holds, which is kept per path:
 
 - *A step that such a run computes* leaves its declared sinks **owed**: `barca status` shows
@@ -298,9 +326,9 @@ from barca import asset, sensor, sink
 
 
 @asset()
-@sink("exports/report.json")
 def report() -> dict:
     return {"n": 1}
+sink("exports/report.json", asset=report)
 
 
 @sensor()
@@ -312,7 +340,7 @@ def report_file():
 `barca.sink_path(declared)` (experimental) returns where this run writes the sink declared at
 `declared`: the path itself in a run that writes sinks as declared (and outside a run), the
 path under `<dir>` with `--sinks local:<dir>`, and `None` with `--sinks off`. It works in a
-step and in a sensor. It maps the string it is given: pass what `@sink(...)` declares. For a
+step and in a sensor. It maps the string it is given: pass what `sink(...)` declares. For a
 partitioned asset's file sink add the key yourself, as barca does (`out_region_emea.parquet`).
 It does not make the reader depend on the sink: a reader that is cached stays cached when the
 file changes, and a sink is published after its step, so a step that must see the data takes
@@ -345,7 +373,7 @@ the asset as an input.
     say ...; ... it starts no run until it is restarted`. Restart `barca serve`, with or
     without `--watch`, or put the setting back. A command in the server's own project is
     refused earlier, by the comparison above.
-- Only `@sink` is covered. What a step writes itself (a file it opens, an API it calls) is
+- Only `sink` is covered. What a step writes itself (a file it opens, an API it calls) is
   not a sink, and runs as written.
 - The record of what `<dir>` holds is this machine's, like that of any local sink.
 
@@ -361,12 +389,12 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"retailer": partitions(["r1", "r2"])})
-@sink("./exports/scored/", partition_by=["order_date"])
 def scored(retailer: str) -> pd.DataFrame:
     return pd.DataFrame({
         "order_date": ["2026-10-21", "2026-10-22", "2026-10-22"],
         "amount": [1.0, 2.0, 3.0],
     })
+sink("./exports/scored/", partition_by=["order_date"], asset=scored)
 ```
 
 ```
@@ -427,8 +455,9 @@ the same layout and file names:
   object store, which has no renames, the new files are uploaded first (each object is
   replaced whole) and the key's old files that the new write does not have are deleted after:
   a reader listing the key during the upload can see some new files and some old ones.
-- *The dataset mirrors the asset.* When a key disappears from the asset (a value removed from
-  `partitions([...])`, or a `partitions_from` source that no longer lists it), the run deletes
+- *Upstream omissions keep published keys.* A `partitions_from` key that disappears leaves
+  its cached result and dataset directory in place. Remove the files explicitly if you
+  no longer want them. Removing a key from a fully static list in source still deletes
   its directory after the steps have run: `[barca] dataset sink exports/scored/: deleted 1 key
   its asset no longer has`. An unpartitioned asset's dataset is replaced whole, so a
   `partition_by` value that is gone disappears with the write. A run narrowed with
@@ -473,6 +502,14 @@ only that directory; a column nobody filters on only adds directories.
   reads back as a date and `7` as an integer in DuckDB. Use strings, integers and dates;
   floats and timestamps make awkward, lossy names. A null becomes
   `__HIVE_DEFAULT_PARTITION__`.
+
+## Write-only destinations
+
+When a remote object cannot be read because access is denied or reads are
+unsupported, Barca can compare staged bytes with the digest of its last
+confirmed upload in `.barca/publications`. A failed upload supplies no receipt.
+Receipts are local to this project and cannot detect a change made by another
+writer. Give Barca read access for direct comparison.
 
 See also: [Output Formats and Types](/reference/types/), [Partitions](/reference/partitions/).
 

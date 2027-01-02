@@ -3,7 +3,7 @@
 from barca import asset, task
 
 
-@asset()
+@asset(cutoff=True)
 def invoices() -> list[dict]:
     """Failing: it succeeded once, and its last two attempts failed."""
     rows = [{"invoice": 1, "total": -3.0}]
@@ -12,13 +12,13 @@ def invoices() -> list[dict]:
     return rows
 
 
-@asset(inputs={"invoices": invoices})
+@asset(cutoff=True, inputs={"invoices": invoices})
 def invoice_totals(invoices: list) -> dict:
     """Blocked by a failed upstream: `invoices`."""
     return {"total": sum(r["total"] for r in invoices)}
 
 
-@asset(inputs={"totals": invoice_totals})
+@asset(cutoff=True, inputs={"totals": invoice_totals})
 def ledger(totals: dict) -> dict:
     """Blocked two steps below the failure, never run."""
     return {"balance": totals["total"]}

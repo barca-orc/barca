@@ -224,7 +224,6 @@ pub async fn explain(
         let partitioned = !node.decl.partitions.is_empty();
         if !matches!(node.kind(), NodeKind::Asset | NodeKind::Sensor)
             || (node.kind() == NodeKind::Asset && matches!(node.decl.freshness, Freshness::Manual))
-            || crate::cache::is_cutoff(dag, id)
             || (node.kind() == NodeKind::Asset && (!partitioned || node.decl.partitions.len() != 1))
             || (node.kind() == NodeKind::Sensor && (partitioned || !dag.upstream(id).is_empty()))
         {

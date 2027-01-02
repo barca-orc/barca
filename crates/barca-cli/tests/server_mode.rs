@@ -17,7 +17,7 @@ const PIPELINE: &str = r#"
 from barca import asset, task
 
 
-@asset()
+@asset(cutoff=True)
 def numbers() -> list:
     return [1, 2, 3]
 
@@ -77,9 +77,16 @@ fn normalized_status(stdout: String) -> String {
     let as_of = chrono::DateTime::parse_from_rfc3339(status["as_of"].as_str().unwrap()).unwrap();
     let gap = barca_service::causes::gap_instant(as_of.timestamp()) - SOURCE_MTIME as i64;
     let nodes = status["nodes"].as_array_mut().unwrap();
-    let total = gap * nodes.len() as i64;
+    let mut total = 0;
     for node in nodes {
-        assert_eq!(node["gap_seconds"], gap);
+        // Only the never-run root has a measured gap. Consumers await its bytes.
+        let expected = if node["id"].as_str().unwrap().ends_with(":numbers") {
+            gap
+        } else {
+            0
+        };
+        assert_eq!(node["gap_seconds"], expected, "{node}");
+        total += expected;
         node["gap_seconds"] = Value::Null;
     }
     let rollup = &mut status["rollup"];
@@ -169,7 +176,12 @@ fn server_mode_without_python() {
         vec!["stats", "total", "pipeline.py", "--json"],
         vec!["status", "total", "pipeline.py", "--json"],
     ] {
-        let here = barca(&local, &args);
+        let mut local_args = args.clone();
+        // Align the publication policy for output comparisons. Local get defaults to off.
+        if args[0] == "get" {
+            local_args.extend(["--sinks", "declared"]);
+        }
+        let here = barca(&local, &local_args);
         let mut remote_args = args.clone();
         remote_args.extend(["--server", url.as_str()]);
         let there = barca(&local, &remote_args);

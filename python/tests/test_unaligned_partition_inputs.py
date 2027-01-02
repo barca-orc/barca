@@ -31,17 +31,17 @@ def write(project: Path, right: list[str], sleep: float = 0.0) -> None:
     (project / "pipeline.py").write_text(f"""
 import time
 from barca import asset, collect, partitions, partitions_from
-@asset
+@asset(cutoff=True)
 def right() -> list:
     time.sleep({sleep!r})
     return {right!r}
-@asset(partitions={{"k": partitions({FIRST!r})}})
+@asset(cutoff=True, partitions={{"k": partitions({FIRST!r})}})
 def first(k: str) -> str:
     return k + "!"
-@asset(partitions={{"k": partitions_from(right)}}, inputs={{"value": first}})
+@asset(cutoff=True, partitions={{"k": partitions_from(right)}}, inputs={{"value": first}})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(inputs={{"values": collect(second)}})
+@asset(cutoff=True, inputs={{"values": collect(second)}})
 def total(values: list) -> int:
     return sum(len(value) for value in values)
 """)
@@ -124,16 +124,16 @@ def write_empty(project: Path, source: list[str], signature: str = "k: str, valu
     (project / "barca.toml").touch()
     (project / "pipeline.py").write_text(f"""
 from barca import asset, collect, partitions, partitions_from
-@asset
+@asset(cutoff=True)
 def source() -> list:
     return {source!r}
-@asset(partitions={{"k": partitions_from(source)}})
+@asset(cutoff=True, partitions={{"k": partitions_from(source)}})
 def up(k: str) -> str:
     return k + "!"
-@asset(partitions={{"k": partitions(["q", "a"])}}, inputs={{"value": up}})
+@asset(cutoff=True, partitions={{"k": partitions(["q", "a"])}}, inputs={{"value": up}})
 def mid({signature}):
     return value
-@asset(inputs={{"values": collect(mid)}})
+@asset(cutoff=True, inputs={{"values": collect(mid)}})
 def out(values: list) -> list:
     return values
 """)
@@ -211,20 +211,20 @@ def write_batched(project: Path, batch: str, late: str = "") -> None:
 from barca import asset, batches, batches_by, collect, partitions, partitions_from
 def label(k: str) -> str:
     return "one" if k in ("q", "a") else "two"
-@asset
+@asset(cutoff=True)
 def up_keys() -> list:
     return {UP!r}
-@asset
+@asset(cutoff=True)
 def mid_keys() -> list:
     return {MID!r}
-@asset(partitions={{"k": {keys["up"]}}})
+@asset(cutoff=True, partitions={{"k": {keys["up"]}}})
 def up(k: str) -> str:
     return k + "!"
-@asset(partitions={{"k": {keys["mid"]}}}, inputs={{"value": up}}, batch={batch})
+@asset(cutoff=True, partitions={{"k": {keys["mid"]}}}, inputs={{"value": up}}, batch={batch})
 def mid(k: list, value) -> dict:
     assert isinstance(value, dict) and list(value) == k, (k, value)
     return {{key: value[key] for key in k}}
-@asset(inputs={{"values": collect(mid)}})
+@asset(cutoff=True, inputs={{"values": collect(mid)}})
 def out(values: list) -> list:
     return values
 """)
@@ -270,10 +270,10 @@ def test_a_lazy_table_over_a_key_the_upstream_lacks_is_an_error_naming_it(tmp_pa
 import duckdb
 import pyarrow as pa
 from barca import asset, partitions
-@asset(partitions={{"k": partitions({UP!r})}})
+@asset(cutoff=True, partitions={{"k": partitions({UP!r})}})
 def up(k: str) -> pa.Table:
     return pa.table({{"n": [1]}})
-@asset(partitions={{"k": partitions({MID!r})}}, inputs={{"value": up}}, batch="all")
+@asset(cutoff=True, partitions={{"k": partitions({MID!r})}}, inputs={{"value": up}}, batch="all")
 def mid(k: list, value: duckdb.DuckDBPyRelation) -> dict:
     return {{key: 1 for key in k}}
 """)
@@ -294,16 +294,16 @@ def test_an_ordering_only_input_of_a_partitioned_step_is_none(tmp_path, cached, 
     (tmp_path / "barca.toml").touch()
     (tmp_path / "pipeline.py").write_text("""
 from barca import asset, collect, partitions
-@asset(partitions={"k": partitions(["a", "b"])})
+@asset(cutoff=True, partitions={"k": partitions(["a", "b"])})
 def up(k: str) -> str:
     return k + "!"
-@asset
+@asset(cutoff=True)
 def lone() -> int:
     return 1
-@asset(partitions={"k": partitions(["q", "a"])}, inputs={"_value": up, "_lone": lone})
+@asset(cutoff=True, partitions={"k": partitions(["q", "a"])}, inputs={"_value": up, "_lone": lone})
 def mid(k: str, _value, _lone) -> list:
     return [k, _value, _lone]
-@asset(inputs={"values": collect(mid)})
+@asset(cutoff=True, inputs={"values": collect(mid)})
 def out(values: list) -> list:
     return values
 """)
@@ -324,19 +324,19 @@ def test_a_dry_run_counts_each_key_once(tmp_path, pool):
     (tmp_path / "barca.toml").touch()
     (tmp_path / "pipeline.py").write_text(f"""
 from barca import asset, collect, partitions
-@asset(partitions={{"k": partitions({FIRST!r})}})
+@asset(cutoff=True, partitions={{"k": partitions({FIRST!r})}})
 def first(k: str) -> str:
     return k + "!"
-@asset(partitions={{"k": partitions({FIVE!r})}}, inputs={{"value": first}})
+@asset(cutoff=True, partitions={{"k": partitions({FIVE!r})}}, inputs={{"value": first}})
 def second(k: str, value) -> list:
     return value if isinstance(value, list) else [value]
-@asset(inputs={{"values": collect(second)}})
+@asset(cutoff=True, inputs={{"values": collect(second)}})
 def total(values: list) -> int:
     return sum(len(value) for value in values)
 """)
     report = run(tmp_path, "total", "pipeline.py", "--dry-run", pool=pool)
     second = next(step for step in report["steps"] if step["id"] == "pipeline.py:second")
-    assert second["partitions"]["will_run"] == len(FIVE), second
+    assert second["reason"] == "cutoff_pending"
     done = run(tmp_path, "total", "pipeline.py", pool=pool)
     assert done["steps_executed"] == len(FIRST) + len(FIVE) + 1, done
     assert values(tmp_path, "total") == 3 + 2 * len(FIRST)

@@ -41,13 +41,13 @@ The DAG orders nodes by ID independently of submission order.
 | `description`, `tags` | Optional string and string-to-string object. |
 | `inputs`, `partitions` | Objects keyed by input and dimension name, both empty by default. Names use the same characters as node IDs. |
 | `output_format` | Optional explicit serializer. The names are `json`, `parquet`, `csv`, `pickle`, `text` and `yaml`. Omission delegates serialization to the runtime. |
-| `freshness` | `{"type":"Always"}`, `{"type":"Manual"}` or `{"type":"Schedule","value":"* * * * *"}`. Sensors default to Manual. Assets and tasks default to Always. |
+| `freshness` | `{"type":"Always"}`, `{"type":"Manual"}` or `{"type":"Schedule","value":"* * * * *"}`. All three node kinds default to `Always`. |
 | `schedule` | Optional for Schedule freshness. Fields are `max_failures` (positive 32-bit integer), `timeout_seconds` (unsigned 64-bit integer, zero means unlimited) and `batch` (the per-run batch override string). Omitted values use scheduler defaults. |
 | `batch` | `{"type":"size","size":64}`, `{"type":"all"}` or `{"type":"groups","groups":[["delivery=A","delivery=B"]],"strict":false}`. Sizes are positive. Groups contain distinct key labels. Omission gives one key per call. |
-| `sinks` | Array of objects with `path` and optional `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
+| `sinks` | Array of objects with `path` and optional `server_only` (default false), `serializer`, `partition_by` (column names) and `rows_per_file` (positive integer). Dataset paths end in `/` and use Parquet. The model fills dataset dimension order alphabetically. |
 | `env` | List of declared environment names, empty by default. The run hash incorporates resolved values. |
 | `execution` | Object with `weight` (default 1), `retries` (total attempts, default 1), `retry_backoff_seconds` (default 0), `timeout_seconds` (default 0). Weight and attempts are positive integers. Retry backoff is a nonnegative number whose attempt-scaled delay must fit a duration. Timeout is a nonnegative integer in seconds. |
-| `deterministic`, `cutoff` | Booleans, default `true` and `false` respectively. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
+| `deterministic`, `cutoff` | Booleans, both default `true` for assets. An asset cannot set `cutoff` to `false`. The DAG applies the existing determinism warning and downstream content-cutoff policy. |
 | `drop_extra_keys` | Batched output control, default `false`. It requires `batch`. |
 | `sort_by` | List of column names a returned table is sorted by before it is written, empty by default: each key's rows of a batched call's table, or the one table of a node without `batch`. |
 
@@ -94,11 +94,20 @@ axes are unsupported by the existing planner. Submit resolved static keys and
 resolved groups for computed partition and batching rules. Python expressions
 are outside the document grammar.
 
+## Terminal sinks
+
+The envelope accepts `sinks` entries such as
+`{"asset":"summary","destination":{"path":"report.json","server_only":true}}`.
+The asset belongs to this document. The compiler lowers this edge to the same
+publication plan as a node’s nested `sinks` array. Sink settings are separate
+from computation identity. A cache hit can publish a new destination. The
+dynamic HTTP endpoint refuses both forms of sink declarations.
+
 ## Fingerprints and runtime capabilities
 
 Barca hashes canonical JSON for the definition fingerprint. It includes the
 document version domain, graph ID, kind, runtime, payload, producer code digest,
-declared input bindings and partition definitions, output format, sinks and
+declared input bindings and partition definitions, output format and
 sort columns. Object key order and graph node order do not affect the hash.
 Array order is significant. Changing batch size, retries, backoff, timeouts,
 weight, or freshness keeps the definition hash stable. Upstream results and
@@ -111,6 +120,30 @@ and whether its features implement the accepted structure. Graph ID contributes
 to the definition fingerprint. Node IDs still address the existing DAG and
 its storage. Revision pinning, graph ID scoping, and submission ownership
 remain open interface decisions.
+
+## Local DuckDB runtime
+
+For local execution, `runtime` can be `duckdb`. The payload is an object with
+one nonempty string field `sql` containing a query.
+
+Use one trusted query per asset. Each Parquet input becomes a temporary view.
+Partitioned steps read their key with `getvariable('barca_area')` for a dimension
+named `area`. Use `mode: "collect"` to read all selected input partitions together.
+`sort_by` orders the output. File sinks support Parquet, including a separate
+file per key. Each batch uses one DuckDB process and executes the query once
+per selected key, with a separate cached output for each. The query can read
+the number of selected keys in its batch with `getvariable('barca_batch_size')`.
+
+A destination ending in `/` writes a Hive-partitioned Parquet dataset. Asset
+dimensions precede `partition_by` columns. Full runs over static domains prune
+obsolete key directories. Subset runs and disappearing upstream keys preserve
+other directories. Remote artifact storage and redirected publication can
+require Python helpers.
+
+Local SQL runs with your account’s access to files and services. For submission,
+list a trusted query file such as `approved.sql` in `[server] operations` and use
+`"content":{"source_file":"approved.sql"}`. The server rejects inline SQL and
+reads the query from its own deployment. Submitted nodes cannot declare sinks.
 
 ## Deliveries example
 

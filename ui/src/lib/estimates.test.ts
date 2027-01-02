@@ -74,9 +74,9 @@ describe('the estimates of the generated project', () => {
     expect(row('orders_enriched')).toMatchObject({ cause: 'queued', expected_fresh_at: '2026-11-17T14:57:10Z', no_estimate: null })
     expect(words('orders_enriched')).toMatchObject({ kind: 'fresh', text: 'fresh ~14:58' })
     // Below it, a tick will look at `revenue_hourly`, and the server promises nothing of it.
-    expect(row('revenue_hourly')).toMatchObject({ cause: 'queued', expected_fresh_at: null, recheck_at: '2026-11-17T15:00:00Z', no_estimate: 'not_promised' })
+    expect(row('revenue_hourly')).toMatchObject({ cause: 'undecided', expected_fresh_at: null, recheck_at: '2026-11-17T15:00:00Z', no_estimate: 'undecided' })
     expect(words('revenue_hourly')).toMatchObject({ kind: 'rechecked', text: 'rechecked 15:00' })
-    expect(words('revenue_hourly').title).toContain('no estimate: a result above it may come out unchanged')
+    expect(words('revenue_hourly').title).toContain('no estimate: undecided until a run reports')
   })
 
   it('says why not, for each reason the server gives', () => {

@@ -6,7 +6,7 @@ use crate::config::ResolvedConfig;
 use crate::planner::ResourceConfig;
 use crate::results::PlanResult;
 use crate::selection::PartitionSelection;
-use crate::submitted::python_content;
+use crate::submitted::{check_duckdb, python_content};
 use barca_engine::interrupt::Interrupt;
 use barca_model::dag::Dag;
 pub use barca_model::graph_document::parse_document;
@@ -21,6 +21,12 @@ pub struct GraphRequest {
 }
 
 impl GraphRequest {
+    pub fn sql_only(&self) -> bool {
+        self.dag
+            .graph
+            .node_weights()
+            .all(|n| n.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME)
+    }
     pub fn parse(
         document: &str,
         targets: &[String],
@@ -29,11 +35,43 @@ impl GraphRequest {
         if targets.is_empty() {
             return Err(BarcaError::Usage("name at least one graph target".into()));
         }
-        let dag = barca_model::graph_document::parse_json(document)
+        let mut dag = barca_model::graph_document::parse_json(document)
             .map_err(|e| BarcaError::Usage(format!("graph document: {e}")))?;
         for node in dag.graph.node_weights() {
             python_content(node)?;
+            check_duckdb(&dag, node)?;
         }
+        // Resolve a terminal publication to its input, preserving the producer's
+        // cache identity. Only the selected destination is eligible, even on
+        // upstream nodes. Run-wide redirection and suppression still apply.
+        let publication = targets
+            .iter()
+            .find_map(|target| target.strip_prefix("sink="));
+        let selected;
+        let targets = if let Some(path) = publication {
+            if targets.len() != 1 {
+                return Err(BarcaError::Usage(
+                    "request one sink target at a time".into(),
+                ));
+            }
+            let mut inputs = dag.sink_nodes().filter(|s| s.destination.path == path);
+            let sink = inputs
+                .next()
+                .ok_or_else(|| BarcaError::Usage(format!("no sink declares '{path}'")))?;
+            if inputs.next().is_some() {
+                return Err(BarcaError::Usage(format!(
+                    "ambiguous sink destination '{path}'"
+                )));
+            }
+            selected = [sink.input.to_owned()];
+            drop(inputs);
+            for node in dag.graph.node_weights_mut() {
+                node.decl.sinks.retain(|sink| sink.path == path);
+            }
+            &selected[..]
+        } else {
+            targets
+        };
         let targets = crate::targets::resolve_targets(&dag, targets, "").map_err(|error| {
             BarcaError::Usage(format!(
                 "graph target: {error}\nChoose a node ID from the graph document."

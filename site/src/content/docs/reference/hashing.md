@@ -13,7 +13,7 @@ full rule for the part of that hash that comes from code. In short:
   function, class, constant and import it uses, followed into helper modules of your project
   ("What counts as a use"). Editing a helper the step does not use re-runs nothing.
 - **Some decorator arguments.** `inputs=`, `serializer=`, the shape of `partitions=` (not its
-  keys), `@sink(...)` and any other decorator count; `retries=`, `timeout_seconds=`,
+  keys) and other wrapping decorators count; `retries=`, `timeout_seconds=`,
   `freshness=`, `name=`, `description=` and the rest do not ("Which decorator arguments count").
 - **Not installed packages, and not code barca cannot see.** Followed only inside the project
   root; dynamic imports and the like are listed under "Not followed".
@@ -62,7 +62,7 @@ re-run, never a stale result.
 | `inputs=` | yes | decides which upstream feeds which parameter |
 | `serializer=` | yes | changes the bytes that are stored |
 | `partitions=` | the shape, not the keys | the dimension names and a `partitions_from` source decide how the function is called; the keys do not count, because each key is part of its own run hash |
-| `@sink(...)` | yes | a cached step writes a sink only when it holds another run hash's output ([Sinks](/reference/sinks/)), so a new or edited sink has to run the asset to be written |
+| `sink(...)` | no | a sink reads the cached result and has its own publication identity |
 | any other decorator | yes | it wraps the function and can change what it returns |
 | any other argument | yes | conservative fallback for unvalidated calls; recognized barca calls reject it |
 | `env=` | no | the declared names and their values are already part of the run hash |
@@ -101,7 +101,7 @@ def sales(region: str) -> dict:
   constant, a comprehension, a function call, or `partitions_from`
   ([Partitions](/reference/partitions/)).
 - Edit the description, add `tags=` or `retries=`, change `freshness=`: nothing runs.
-- Change `serializer=`, add or edit a `@sink`, change which upstream an `inputs=` entry names,
+- Change `serializer=`, change which upstream an `inputs=` entry names,
   rename the partition dimension, or put another decorator on the function: the step runs
   again, and its downstream steps with it.
 - Renaming a node with `name=` gives it a new id, and a result is looked up under its id, so the
@@ -143,9 +143,8 @@ Known limits:
 - A step whose function reads a constant that the decorator also uses for its keys
   (`partitions(REGIONS)` and `REGIONS` in the body) re-runs every key when the constant is
   edited: the body's use puts the constant in the cone.
-- A sink is written when its asset runs, and by a cache hit whose run hash differs from the one
-  the sink last published ([Sinks: Cache hits](/reference/sinks/#cache-hits)). Removing a `@sink` also re-runs
-  the asset once, although nothing new has to be written.
+- A sink checks the run hash and publication settings independently. Removing a
+  sink leaves the computation cached and any existing destination in place.
 
 ## Which file a module name means
 

@@ -11,7 +11,7 @@ PIPELINE = """
 from pathlib import Path
 from barca import asset
 
-@asset(cutoff=False)
+@asset(cutoff=True)
 def raw() -> str:
     return Path("source.txt").read_text()
 
@@ -62,13 +62,11 @@ def report(values):
 """
 
 
-@pytest.mark.parametrize("cutoff", [False, True])
+@pytest.mark.parametrize("cutoff", ["", "cutoff=True"])
 @pytest.mark.parametrize("server", [False, True], ids=["cli", "server"])
 @pytest.mark.parametrize("fail_retry", [False, True], ids=["retry", "retry-fails-again"])
 def test_retry_after_failed_refresh_uses_current_upstream(tmp_path, cutoff, server, fail_retry):
-    (tmp_path / "pipeline.py").write_text(
-        PIPELINE.replace("cutoff=False", "cutoff=True" if cutoff else "")
-    )
+    (tmp_path / "pipeline.py").write_text(PIPELINE.replace("cutoff=True", cutoff))
     (tmp_path / "source.txt").write_text("old")
 
     def request(serve, refresh=False):
@@ -119,7 +117,7 @@ def test_retry_after_failed_refresh_uses_current_upstream(tmp_path, cutoff, serv
 
 @pytest.mark.parametrize("refresh_only_root", [False, True], ids=["no-cascade", "outside-cone"])
 def test_refresh_does_not_invalidate_consumers_outside_its_scope(tmp_path, refresh_only_root):
-    (tmp_path / "pipeline.py").write_text(PIPELINE.replace("cutoff=False", ""))
+    (tmp_path / "pipeline.py").write_text(PIPELINE)
     (tmp_path / "source.txt").write_text("old")
 
     def get(target, *flags):
@@ -136,8 +134,8 @@ def test_refresh_does_not_invalidate_consumers_outside_its_scope(tmp_path, refre
     else:
         get("report", "--refresh", "raw", "--no-cascade")
     get("report")
-    assert (tmp_path / "clean-calls").read_text().splitlines() == ["old"]
-    assert (tmp_path / "report-calls").read_text().splitlines() == ["old clean"]
+    assert (tmp_path / "clean-calls").read_text().splitlines() == ["old", "new"]
+    assert (tmp_path / "report-calls").read_text().splitlines() == ["old clean", "new clean"]
 
 
 @pytest.mark.parametrize("forget_upstream_history", ["none", "raw", "raw-and-clean"])
@@ -169,11 +167,11 @@ def test_failed_refresh_covers_dynamic_keys_and_later_fan_in(
     assert get()["status"] == "success"
     assert (tmp_path / "clean-a").read_text().splitlines() == ["olda", "newa"]
     assert (tmp_path / "clean-b").read_text().splitlines() == (
-        ["oldb"] if one_key and forget_upstream_history != "raw-and-clean" else ["oldb", "newb"]
+        ["oldb"] if one_key and forget_upstream_history == "none" else ["oldb", "newb"]
     )
     assert (tmp_path / "reports").read_text().splitlines() == [
         "olda,oldb",
-        "newa,oldb" if one_key and forget_upstream_history != "raw-and-clean" else "newa,newb",
+        "newa,oldb" if one_key and forget_upstream_history == "none" else "newa,newb",
     ]
 
 
@@ -184,7 +182,7 @@ def test_failed_refresh_with_remote_ledger_does_not_resurrect_old_results(tmp_pa
     client_root = tmp_path / "client"
     for root in (server_root, client_root):
         root.mkdir()
-        (root / "pipeline.py").write_text(PIPELINE.replace("cutoff=False", ""))
+        (root / "pipeline.py").write_text(PIPELINE)
         (root / "barca.toml").write_text(f'[remote]\nuri = "{store}"\n')
     (client_root / "source.txt").write_text("old")
     with Serve(server_root, "--no-schedule", env=clean_env(BARCA_POOL_SIZE="2")) as serve:
@@ -196,6 +194,7 @@ def test_failed_refresh_with_remote_ledger_does_not_resurrect_old_results(tmp_pa
             result = barca(
                 client_root,
                 "get",
+                "--ledger",
                 "report",
                 "pipeline.py",
                 *flags,
@@ -233,7 +232,13 @@ def test_cold_client_refresh_uses_remote_dynamic_history(tmp_path, one_key):
 
         def get(root, *flags):
             result = barca(
-                root, "get", "report", "pipeline.py", *flags, env=clean_env(BARCA_POOL_SIZE="2")
+                root,
+                "get",
+                "--ledger",
+                "report",
+                "pipeline.py",
+                *flags,
+                env=clean_env(BARCA_POOL_SIZE="2"),
             )
             assert result.returncode in (0, 1), result.stderr
             return json.loads(result.stdout)

@@ -4,6 +4,7 @@ version = "0.65.0"
 edition = "2024"
 
 [dependencies]
+base64 = { workspace = true }
 barca-service = { path = "../barca-service" }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "time", "sync", "fs"] }
@@ -12,7 +13,7 @@ notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["rt", "io"] }
 sha2 = { workspace = true }
 getrandom = "0.4"
 subtle = "2"

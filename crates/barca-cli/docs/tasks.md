@@ -29,14 +29,14 @@ def notify(_migrate) -> None:
 
 ## Rules
 
-- A task may depend on assets, sensors or other tasks, and may sit anywhere in the graph.
+- A task is a leaf for data. It can read assets and sensors. To order two effects, use an underscore input as in `notify` above. No task result can feed another step.
 - A task must **not** be an input to an asset or sensor (its output is never cached, so a
   cacheable node downstream of it would be permanently stale).
 - An `inputs` key starting with `_` means "run after, but do not load the data": the
   parameter receives `None` and no artifact is deserialized.
 - `@task(freshness=Schedule("<cron>"))` runs on a timer under `barca serve`.
-- `@task` takes the same arguments as `@asset`; the table is in `barca docs assets`, "Accepted
-  arguments". `partitions=` runs the task once per key, with the key passed as the parameter
+- Only assets accept `deterministic=` and `cutoff=`. See `barca docs assets`, "Accepted
+  arguments", for the full list. `partitions=` runs the task once per key, with the key passed as the parameter
   named in the dict (`barca docs partitions`). `serializer=` forces the format its return value
   is stored in. Any other argument (`when=`, `after=`, a misspelt `input=`) is an error when
   the file is read, exit 2.
@@ -45,7 +45,7 @@ def notify(_migrate) -> None:
 
 ```bash
 barca run send_email pipeline.py                      # task runs; upstream assets come from cache
-barca run send_email pipeline.py --refresh report     # re-materialize report and what is downstream of it
+barca run send_email pipeline.py --refresh report     # refresh report and check downstream inputs
 barca run send_email pipeline.py --refresh report --no-cascade   # re-materialize only report
 barca run send_email pipeline.py --refresh-all        # re-materialize every upstream asset
 ```

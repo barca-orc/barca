@@ -16,25 +16,21 @@ below it cached.
 A blob overwritten at the same path, a table updated in place, a file someone re-exports: the
 asset that reads it has the same code and the same inputs, so its run hash does not change and it
 is served from cache with the old data. Put a `@sensor` in front of it that returns something
-identifying the current version of the data (an etag, a last-modified time, a row count), and
-make the asset read the sensor:
+that contains the data itself. Let the asset transform that observation.
 
 ```python
-import hashlib
 from pathlib import Path
 from barca import asset, sensor
 
 
 @sensor()
-def orders_etag() -> str:
-    # Stands in for a blob's etag. With azure-storage-blob, for example:
-    #   BlobClient.from_blob_url(url, credential).get_blob_properties().etag
-    return hashlib.md5(Path("orders.csv").read_bytes()).hexdigest()
+def orders_csv() -> str:
+    return Path("orders.csv").read_text()
 
 
-@asset(inputs={"etag": orders_etag})
-def bronze(etag: str) -> list:
-    return Path("orders.csv").read_text().splitlines()
+@asset(inputs={"text": orders_csv})
+def bronze(text: str) -> list:
+    return text.splitlines()
 
 
 @asset(inputs={"rows": bronze})
@@ -44,15 +40,15 @@ def silver(rows: list) -> int:
 
 ```bash
 barca get silver pipeline.py     # the sensor runs; bronze and silver run
-barca get silver pipeline.py     # the sensor runs, returns the same etag: bronze and silver cached
-barca get silver pipeline.py     # after orders.csv changes: a new etag, bronze and silver run
+barca get silver pipeline.py     # the sensor runs, returns the same text: bronze and silver cached
+barca get silver pipeline.py     # after orders.csv changes: new text, bronze and silver run
 ```
 
 How it works:
 
 - A sensor always runs. Its output is serialized like any other ([Output Formats and Types](/reference/types/)), and the
   SHA-256 of those bytes is folded into the run hash of every asset that reads the sensor
-  directly. Everything downstream of those assets changes with them, through their run hashes.
+  directly. Further consumers run when their input bytes change by default.
   Assets that do not depend on the sensor are not affected.
 - The sensor's own code counts too. A sensor's run hash covers its function and the helpers it
   reaches, and is part of its consumers' run hashes next to the hash of its output. Editing
@@ -80,19 +76,19 @@ includes the time it was fetched) makes every asset that reads it re-run every t
 
 ```python
 @sensor()
-def orders_etag() -> dict:
+def orders_csv() -> dict:
     props = get_blob_properties()
     return {"etag": props.etag, "checked_at": time.time()}   # re-runs bronze every time
 ```
 
-Return `props.etag` alone. That is the intended meaning: an asset that reads a sensor depends on
+Return only the observation the asset needs. That is the intended meaning: an asset that reads a sensor depends on
 what the sensor returns.
 
 `--dry-run` and `barca status` execute nothing, so they cannot know what a sensor will return.
 They predict with the sensor's **last recorded output**, and the step's `detail` says so:
-`assumes sensor 'orders_etag' returns the same value as its last run`. If the sensor has no
+`assumes sensor 'orders_csv' returns the same value as its last run`. If the sensor has no
 recorded output (it never ran), its consumers and everything downstream of them are `unknown`
-with `reason: "sensor_output_unknown"`. Running the sensor alone (`barca get orders_etag
+with `reason: "sensor_output_unknown"`. Running the sensor alone (`barca get orders_csv
 pipeline.py`, or a scheduled sensor under `barca serve`) records its output, so the next
 `--dry-run` or `barca status` shows its consumers as stale.
 
@@ -104,10 +100,9 @@ asset and records nothing, so it answers "is this up to date?" below a sensor wi
 
 ## Early cutoff: `@asset(cutoff=True)`
 
-An asset's consumers fold in its run hash, so when it reruns (its code, an upstream or a sensor
-it reads changed) everything below it reruns, even when it wrote exactly the bytes it wrote
-before. A global step that every partition key reads is the expensive case: one rerun reruns
-every key. `cutoff=True` makes what reads the asset depend on the bytes it wrote instead:
+Every consumer uses the asset’s output digest. When an edit leaves its bytes
+unchanged, consumers reuse their results. Remove any `cutoff=False` argument
+before upgrading. The first read of an old run-hash dependency may miss once.
 
 ```python
 from pathlib import Path
@@ -164,9 +159,8 @@ How it works:
   a use of the module-level name ([The Run Hash: What counts as a use](/reference/hashing/#what-counts-as-a-use)), which for a
   cutoff asset adds a constant marker, not its code. Calling a cutoff asset as a plain function
   from another step is not supported (read it as an input).
-- **`cutoff` itself does not count in the asset's run hash**: turning it on or off does not
-  rerun the asset. It does change what its consumers fold in, so **the first run after turning
-  it on (or off) reruns everything that reads it, once.**
+- **`cutoff=True` is optional syntax.** Omitting it has the same effect and leaves the
+  asset and consumer cache keys unchanged. Disabling content checks is unsupported.
 - **Dry runs and `barca status`** cannot know the bytes of a cutoff asset that would run. What
   reads it, and everything below that, is `unknown` with reason `cutoff_pending` and a
   `detail` naming the asset (`reads 'rates' (cutoff=True), which would run first: this step
@@ -178,7 +172,7 @@ How it works:
 - **With a server** ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)) the ledger is asked for a consumer's run hash in
   the phase that decides it, once the cutoff asset ran or was found cached; the ledger rows
   carry the digest, so a laptop and the server compute the same consumer hashes.
-- **Sinks** are written when their step runs. A consumer kept cached by cutoff does not write
+- **Sinks** compare encoded bytes before replacing a readable destination. A consumer kept cached by cutoff does not write
   its sinks again; what they hold was written from the same input bytes.
 - **A nondeterministic asset** (a timestamp, a random sample, rows in no fixed order) writes
   new bytes on every rerun, so `cutoff=True` saves nothing on it, though it is legal. Barca does
@@ -188,13 +182,6 @@ How it works:
   never served stale. Sort rows before you return them.
 - Only on `@asset`. A sensor's output already counts below it; a task is never served from
   cache. Experimental ([CLI Contract](/reference/cli-contract/)).
-
-Why opt-in, not automatic for small outputs: turning cutoff on reruns everything below the
-asset once, so turning it on for every asset in an upgrade would rerun every pipeline; and every
-cutoff asset ends its chain and makes what reads it `unknown` in a dry run until it has run.
-Whether an output is small is only known after it ran, so an automatic rule would change the
-plan and the dry run from run to run. You choose where the extra phase pays for itself: a global
-step read by many keys, or one whose inputs change more often than its result.
 
 See also: [The Cache](/reference/cache/), [Assets, Sensors and Inputs: Sensors](/reference/assets/#sensors), [The Run Hash](/reference/hashing/), [barca status](/reference/cli/status/).
 

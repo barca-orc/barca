@@ -5,10 +5,10 @@ title: "Timeouts and Cancelling"
 description: Timeouts, retries and cancellation as they work in barca 0.42.0. Ad hoc runtime parameters are not implemented.
 ---
 
-This page covers timeouts, retries and cancellation. Everything shown was run with barca 0.29.1 and rechecked with 0.42.0.
+This page covers timeouts, retries and cancellation. The retry example uses a task because it writes an attempt log.
 
 **Ad hoc runtime parameters are not implemented.** An earlier version of this page proposed a
-`--param x=7` flag. No such flag exists: `barca get flaky pipeline.py --param x=7` exits 2 with
+`--param x=7` flag. No such flag exists: `barca run flaky pipeline.py --param x=7` exits 2 with
 `unexpected argument '--param' found`. To run one function over a set of values, use
 [partitions](/examples/partitions/). To make a value from outside
 part of the cache key, declare an environment variable with `env=[...]` ([Assets, Sensors and Inputs](/reference/assets/)).
@@ -20,10 +20,10 @@ part of the cache key, declare an environment variable with `env=[...]` ([Assets
 import time
 from pathlib import Path
 
-from barca import asset
+from barca import asset, task
 
 
-@asset(retries=3, retry_backoff=1.0)
+@task(retries=3, retry_backoff=1.0)
 def flaky() -> dict:
     marker = Path("attempts.txt")
     n = int(marker.read_text()) + 1 if marker.exists() else 1
@@ -58,7 +58,7 @@ barca waits `N × retry_backoff` seconds before the next one. Both are accepted 
 `@task` and `@sensor`.
 
 ```bash
-barca get flaky pipeline.py --agent -o value --json
+barca run flaky pipeline.py --agent --json
 ```
 
 ```
@@ -133,7 +133,7 @@ RUN_ID         CMD     TARGET                   STATUS      STEPS CACHED   TIME 
 ------------------------------------------------------------------------------------------------------
 d870c314e71c   get     long_running             cancelled       1      0   2.0s 2026-10-21 21:07:56 UTC
 d8738262e1cc   get     after_slow               failed          1      0   2.0s 2026-10-21 21:07:54 UTC
-d8772824e362   get     flaky                    success         1      0   3.1s 2026-10-21 21:07:50 UTC
+d8772824e362   run     flaky                    success         1      0   3.1s 2026-10-21 21:07:50 UTC
 ```
 
 ```
@@ -141,9 +141,9 @@ NAME          KIND   STATE      WHY           LAST RUN                          
 long_running  asset  never-run  no_record     -                                      -             -
 slow          asset  never-run  failed        failed 2026-10-21 21:07:56 UTC         -             -
 after_slow    asset  never-run  no_record     -                                      -             slow
-flaky         asset  cached     materialized  success 2026-10-21 21:07:54 UTC 0.00s  dict (1 key)  -
+flaky         task   always-runs task          success 2026-10-21 21:07:54 UTC 0.00s  dict (1 key)  -
 
-1 cached, 0 stale, 3 never run, 0 partial, 0 unknown, 0 always run
+0 cached, 0 stale, 3 never run, 0 partial, 0 unknown, 1 always run
 ```
 
 Run statuses in `barca history` are `success`, `failed`, `cancelled`, `running` and

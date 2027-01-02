@@ -5,8 +5,8 @@
 //! same stdout, the same stderr lines and the same exit code, rendered by the same
 //! `barca_service::report` functions. `--local` ignores a configured server.
 //!
-//! Without `--server`, a configured server (`BARCA_SERVER`, else `[server] url`) is still the
-//! ledger: `get` and `run` run here and read and post through it ([`Server`] implements
+//! Without `--server`, a configured server (`BARCA_SERVER`, else `[server] url`) executes `get` and `run`.
+//! With `--ledger` they run here and read and post through it ([`Server`] implements
 //! `barca_service::ledger::LedgerTransport`), and `status`, `history` and `stats` answer from it.
 //! `--local` leaves the configured server untouched.
 //!
@@ -166,7 +166,7 @@ pub(crate) fn choose(flags: &ServerFlags) -> Result<Option<Server>, CliError> {
 }
 
 /// The configured server a command uses without `--server`: `None` with `--local` or when
-/// none is configured. `get` and `run` use it as their ledger; `status`, `history` and `stats`
+/// none is configured. `get --ledger` and `run --ledger` use it as their ledger; `status`, `history` and `stats`
 /// answer from it. Nothing is printed or sent here.
 pub(crate) fn configured(flags: &ServerFlags) -> Result<Option<Server>, CliError> {
     if flags.local || flags.server.is_some() {
@@ -182,21 +182,8 @@ pub(crate) fn configured(flags: &ServerFlags) -> Result<Option<Server>, CliError
     Server::new(url, Some(source), true).map(Some)
 }
 
-/// The `barca serve` running in this project, for a command that named no server and did not
-/// say `--local`: its socket beside the metadata database of the environment the command
-/// uses (`.barca/serve.sock`). `None` when there is no socket file (the usual case, one or two
-/// `stat` calls and nothing else) or when nothing listens on it (a killed server's: ignored).
-/// Call from the project root.
-///
-/// The settings of the waits are read only when the socket is there; an invalid one is a usage
-/// error.
-pub(crate) fn project_server(
-    flags: &ServerFlags,
-    env: Option<&str>,
-) -> Result<Option<Server>, CliError> {
-    if flags.local || flags.server.is_some() {
-        return Ok(None);
-    }
+/// Resolve an explicit `--server=project` after entering the project root.
+pub(crate) fn project_server(env: Option<&str>) -> Result<Option<Server>, CliError> {
     // A command a step starts (`barca.get()` inside a task) runs in that step's process, as it
     // did before the socket. Sent to the server that is executing the step, it would wait for
     // a run slot its own caller holds.

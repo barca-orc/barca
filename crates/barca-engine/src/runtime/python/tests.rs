@@ -637,7 +637,16 @@ async fn the_guard_is_told_each_worker_and_forgets_it_when_the_pool_stops_it() {
     assert_eq!(guard.pid(), Some(guard_pid), "one guard for every worker");
 
     Box::new(pool).shutdown().await;
-    let told = std::fs::read_to_string(&log).unwrap();
+    // Shutdown sends the messages. The separate recording process may still be
+    // writing them, in any order, when the pool returns.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let told = loop {
+        let log = std::fs::read_to_string(&log).unwrap();
+        if log.matches('\n').count() >= 6 || std::time::Instant::now() >= deadline {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
     let mut forgotten: Vec<&str> = told.lines().skip(3).collect();
     forgotten.sort_unstable();
     let mut want = [

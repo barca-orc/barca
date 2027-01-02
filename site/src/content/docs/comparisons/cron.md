@@ -89,7 +89,7 @@ restart after a missed tick fires the job once (barca 0.42.0, a 5-second job eve
 | **Timezone** | system time zone, or `CRON_TZ` per crontab | set in the calendar expression | `--timezone` on `barca serve`: local (default), `utc`, or an IANA name |
 | **Run history** | whatever the job logs | the journal (`journalctl`) | rows in `.barca/metadata.db`, shown by `barca history` |
 | **Schedule status** | none | `systemctl list-timers` | `barca list`, and `GET /schedule` while the server runs |
-| **Dependencies between jobs** | none | `After=` / `Requires=` between units | a scheduled node can take assets, sensors and other tasks as inputs |
+| **Dependencies between jobs** | none | `After=` / `Requires=` between units | tasks read assets and sensors. Ordering-only edges sequence tasks |
 | **Process model** | starts a process per tick | starts a process per tick | one long-running `barca serve` process |
 
 The barca column is from the [Scheduling guide](/scheduling/) and

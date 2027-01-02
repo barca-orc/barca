@@ -11,6 +11,79 @@ fn parse(value: &Value) -> Result<Dag, GraphDocumentError> {
 }
 
 #[test]
+fn sensors_default_to_always_unless_freshness_is_explicit() {
+    let mut doc = fixture();
+    let sensor = doc["nodes"][0].as_object_mut().unwrap();
+    sensor.remove("freshness");
+    sensor.remove("schedule");
+    let freshness = |doc: &Value| {
+        parse(doc)
+            .unwrap()
+            .get_node("manifest")
+            .unwrap()
+            .decl
+            .freshness
+            .clone()
+    };
+    assert_eq!(freshness(&doc), Freshness::Always);
+    doc["nodes"][0]["freshness"] = json!({"type":"Manual"});
+    assert_eq!(freshness(&doc), Freshness::Manual);
+}
+
+#[test]
+fn asset_cannot_opt_out_of_content_identity() {
+    let mut doc = fixture();
+    doc["nodes"][1]["cutoff"] = json!(false);
+    assert!(
+        parse(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("remove cutoff=false")
+    );
+}
+
+#[test]
+fn terminal_sinks_have_independent_publication_identity() {
+    let mut doc = fixture();
+    let before = parse(&doc).unwrap();
+    doc["sinks"] =
+        json!([{"asset":"summary","destination":{"path":"report.json","server_only":true}}]);
+    let after = parse(&doc).unwrap();
+    let sink = after
+        .sink_nodes()
+        .find(|n| n.destination.path == "report.json")
+        .unwrap();
+    assert_eq!(sink.input, "summary");
+    assert!(sink.destination.server_only);
+    assert_eq!(
+        before
+            .get_node("summary")
+            .unwrap()
+            .fingerprint
+            .definition_hash,
+        after
+            .get_node("summary")
+            .unwrap()
+            .fingerprint
+            .definition_hash
+    );
+    doc["sinks"][0]["asset"] = json!("manifest");
+    assert!(
+        parse(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("sinks require an asset")
+    );
+    doc["sinks"][0]["asset"] = json!("missing");
+    assert!(
+        parse(&doc)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown asset")
+    );
+}
+
+#[test]
 fn lowers_keyed_inherited_collected_and_whole_mapping_bindings() {
     let mut document = fixture();
     document["nodes"].as_array_mut().unwrap().push(json!({

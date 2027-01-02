@@ -6,6 +6,8 @@ Arguments:
   [ARGS]...  Target(s), then optional files/directories; omit files to discover the project
 
 Options:
+      --ledger
+          Compute here using the configured server's shared ledger (experimental)
       --cached-only[=<CACHED_ONLY>]
           Read completed results without execution; local excludes every store call [possible values: store, local]
   -o, --output <OUTPUT>
@@ -23,9 +25,9 @@ Options:
       --batch <[NODE=]none|all|N>
           Override declared batching: none, all, N or NODE=N (experimental)
       --refresh <REFRESH>
-          Recompute assets or selected keys and their dependents: --refresh a,b
+          Recompute named assets or keys and check downstream inputs: --refresh a,b
       --no-cascade
-          Refresh only named assets; cached downstream results may be outdated
+          Compatibility flag. Readers always check upstream bytes
       --refresh-all
           Recompute every asset needed by the target
       --dry-run
@@ -39,15 +41,15 @@ Options:
       --env <ENV>
           Use a separate cache and history for this environment
       --sinks <off|local:<dir>|declared>
-          Write no @sink (off) or all under a directory (local:<dir>) (experimental)
+          Choose sink publication: off, local:<dir> or declared (experimental)
       --allow-paused
           Run a target even though it is paused (experimental)
       --queue <PLACE>
           On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) [possible values: next, last, first]
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
   -h, --help
           Show concise command help
       --examples

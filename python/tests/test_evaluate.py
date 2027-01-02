@@ -1,7 +1,7 @@
 """`barca evaluate TARGET... --given NODE=VALUE` (experimental,
 `specs/behavior/evaluate.md`): what the targets would be if each given node had the
-supplied value. The nodes that read a given value are computed in a scratch state; every other
-input is read as the project recorded it, and the project's own state is left as it was.
+supplied value. Scratch computations require every external input from the caller
+and leave the project's own results unchanged.
 """
 
 import hashlib
@@ -94,9 +94,9 @@ def gathered(parts: dict) -> int:
 
 
 @asset(inputs={"raw_form": raw_form})
-@sink("out/form.json")
 def exported(raw_form: dict) -> dict:
     return raw_form
+sink("out/form.json", asset=exported)
 
 
 @asset(inputs={"raw_form": raw_form}, deterministic=False)
@@ -220,13 +220,15 @@ def _state(project):
 
 def test_one_target_is_computed_from_the_given_value(project):
     _get(project, "threshold")
-    out, r = _evaluate(project, "validated", "--given", f"raw_form={FORM}")
+    out, r = _evaluate(
+        project, "validated", "--given", "threshold=18", "--given", f"raw_form={FORM}"
+    )
     assert out["status"] == "success"
     assert out["values"] == {"validated": {"ok": False, "errors": ["age"]}}
     assert out["targets"] == {"validated": {"status": "success"}}
     assert out["steps_executed"] == 2  # normalised, validated
     assert out["warnings"] == [] and out["run_id"] and out["elapsed_seconds"] >= 0
-    # The given node is replaced, not run; the boundary input was read, not computed again.
+    # The given node is replaced, not run; the boundary input was supplied, not computed again.
     assert _calls(project, "raw_form") == 0
     assert _calls(project, "threshold") == 1
 
@@ -234,7 +236,17 @@ def test_one_target_is_computed_from_the_given_value(project):
 def test_several_targets_are_one_evaluation_and_a_shared_node_is_computed_once(project):
     _get(project, "threshold")
     _get(project, "applicant")
-    out, _ = _evaluate(project, "validated", "risk_score", "--given", f"raw_form={FORM}")
+    out, _ = _evaluate(
+        project,
+        "validated",
+        "risk_score",
+        "--given",
+        'applicant={"age":40}',
+        "--given",
+        "threshold=18",
+        "--given",
+        f"raw_form={FORM}",
+    )
     assert list(out["values"]) == ["validated", "risk_score"]
     assert out["values"]["risk_score"] == 0.9
     assert out["steps_executed"] == 3  # normalised once, validated, risk_score
@@ -245,6 +257,8 @@ def test_several_targets_are_one_evaluation_and_a_shared_node_is_computed_once(p
         project,
         "risk_score,validated",
         "--given",
+        "threshold=18",
+        "--given",
         f"raw_form={FORM}",
         "--given",
         "applicant=@a.json",
@@ -254,21 +268,20 @@ def test_several_targets_are_one_evaluation_and_a_shared_node_is_computed_once(p
     assert out["steps_executed"] == 1  # risk_score only: the rest was computed above
 
 
-def test_a_boundary_input_is_read_as_recorded_even_when_it_is_stale(project):
+def test_a_boundary_input_is_required_even_when_recorded(project):
     _get(project, "threshold")
     source = project / "pipeline.py"
     # Its code changes after the run: the project's `threshold` is stale now.
     source.write_text(source.read_text().replace("return 18", "return 99"))
-    out, _ = _evaluate(
-        project, "validated", "--given", '{"email": "a@b", "age": 30}'.join(["raw_form=", ""])
-    )
-    assert out["values"]["validated"] == {"ok": True, "errors": []}, "read at the recorded 18"
+    message = _refused(project, "validated", "--given", f"raw_form={FORM}")
+    assert "--given threshold=VALUE" in message and "validated" in message
+    assert _calls(project, "normalised") == 0
     assert _calls(project, "threshold") == 1, "a boundary input is never computed"
 
 
 def test_a_boundary_input_that_never_ran_is_a_usage_error(project):
     message = _refused(project, "needs_never_run", "--given", "raw_form={}")
-    assert "'never_run'" in message and "no recorded result" in message
+    assert "'never_run'" in message and "is not given" in message
     assert "barca get never_run" in message
     assert _calls(project, "raw_form") == 0
 
@@ -277,15 +290,22 @@ def test_the_same_value_again_is_a_cache_hit(project):
     _get(project, "threshold")
     a = 'raw_form={"email": "a@b", "age": 30}'
     b = 'raw_form={"email": "nobody", "age": 30}'
-    first, _ = _evaluate(project, "validated", "--given", a)
-    second, _ = _evaluate(project, "validated", "--given", b)
-    third, _ = _evaluate(project, "validated", "--given", a)
+    first, _ = _evaluate(project, "validated", "--given", "threshold=18", "--given", a)
+    second, _ = _evaluate(project, "validated", "--given", "threshold=18", "--given", b)
+    third, _ = _evaluate(project, "validated", "--given", "threshold=18", "--given", a)
     assert first["steps_executed"] == 2 and second["steps_executed"] == 2
     assert second["values"]["validated"] == {"ok": False, "errors": ["email"]}
     assert third["steps_executed"] == 0
     assert third["values"] == first["values"] == {"validated": {"ok": True, "errors": []}}
     # The same JSON value written another way is the same value.
-    again, _ = _evaluate(project, "validated", "--given", 'raw_form={"age":30,"email":"a@b"}')
+    again, _ = _evaluate(
+        project,
+        "validated",
+        "--given",
+        "threshold=18",
+        "--given",
+        'raw_form={"age":30,"email":"a@b"}',
+    )
     assert again["steps_executed"] == 0
 
 
@@ -310,7 +330,19 @@ def test_the_projects_own_state_is_untouched(project):
     before = _state(project)
     dump = _dump(database)
     files = _digests(project, skip=transient)
-    out, _ = _evaluate(project, "validated", "risk_score", "--given", f"raw_form={FORM}")
+    exported, _ = _evaluate(project, "exported", "--given", "raw_form={}")
+    assert exported["values"] == {"exported": {}}
+    out, _ = _evaluate(
+        project,
+        "validated",
+        "risk_score",
+        "--given",
+        'applicant={"age":40}',
+        "--given",
+        "threshold=18",
+        "--given",
+        f"raw_form={FORM}",
+    )
     assert out["values"]["validated"] == {"ok": False, "errors": ["age"]}
     _evaluate(project, "strict", "--given", "raw_form={}", code=1)
     assert _state(project) == before
@@ -337,7 +369,6 @@ def test_the_projects_own_state_is_untouched(project):
         (("notify", "--given", "raw_form={}"), "'notify'", "task"),
         (("per_key", "--given", "raw_form={}"), "'per_key'", "it is partitioned"),
         (("gathered", "--given", "raw_form={}"), "'per_key'", "it is partitioned"),
-        (("exported", "--given", "raw_form={}"), "'exported'", "it has a sink"),
         (("snapshot", "--given", "raw_form={}"), "'snapshot'", "deterministic=False"),
         (("after_manual", "--given", "raw_form={}"), "'by_hand'", "it is Manual"),
         (("reads_pickle", "--given", "pickled={}"), "'pickled'", "it writes pickle"),
@@ -389,22 +420,39 @@ def test_a_pinned_node_between_the_given_value_and_the_target_is_refused(project
     _get(project, "validated")
     (project / "n.json").write_text('{"email": "pinned@example.com", "age": 1}')
     assert barca(project, "pin", "normalised", "--from-file", "n.json").returncode == 0
-    message = _refused(project, "validated", "--given", f"raw_form={FORM}")
+    message = _refused(
+        project, "validated", "--given", "threshold=18", "--given", f"raw_form={FORM}"
+    )
     assert "'normalised'" in message and "pinned" in message and "barca unpin" in message
 
 
-def test_a_pinned_boundary_input_is_read_at_its_pin(project):
+def test_a_pinned_boundary_input_must_be_supplied(project):
     _get(project, "threshold")
     (project / "t.json").write_text("50")
     assert barca(project, "pin", "threshold", "--from-file", "t.json").returncode == 0
-    out, _ = _evaluate(project, "validated", "--given", 'raw_form={"email": "a@b", "age": 30}')
+    assert "is not given" in _refused(project, "validated", "--given", f"raw_form={FORM}")
+    out, _ = _evaluate(
+        project,
+        "validated",
+        "--given",
+        "threshold=50",
+        "--given",
+        'raw_form={"email": "a@b", "age": 30}',
+    )
     assert out["values"]["validated"] == {"ok": False, "errors": ["age"]}
 
 
 def test_a_failing_step_exits_1_and_returns_the_targets_that_succeeded(project):
     _get(project, "threshold")
     out, r = _evaluate(
-        project, "validated", "strict", "--given", '{"age": 30}'.join(["raw_form=", ""]), code=1
+        project,
+        "validated",
+        "strict",
+        "--given",
+        "threshold=18",
+        "--given",
+        '{"age": 30}'.join(["raw_form=", ""]),
+        code=1,
     )
     # `normalised` fails for `validated` (no email); `strict` fails on its own.
     assert out["status"] == "failed"
@@ -420,6 +468,8 @@ def test_a_failing_step_exits_1_and_returns_the_targets_that_succeeded(project):
     out, _ = _evaluate(
         project,
         "validated",
+        "--given",
+        "threshold=18",
         "strict",
         "--given",
         'raw_form={"mail": "a@b", "email": 3, "age": 30}',
@@ -442,12 +492,20 @@ def test_given_files_are_read_where_the_command_is_typed(project):
     sub = project / "requests"
     sub.mkdir()
     (sub / "form.json").write_text(FORM)
-    r = barca(sub, "evaluate", "validated", "--given", "raw_form=@form.json")
+    r = barca(
+        sub, "evaluate", "validated", "--given", "threshold=18", "--given", "raw_form=@form.json"
+    )
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["values"]["validated"] == {"ok": False, "errors": ["age"]}
     # Naming the pipeline file skips discovery and gives the same answer.
     out, _ = _evaluate(
-        project, "validated", "pipeline.py", "--given", "raw_form=@requests/form.json"
+        project,
+        "validated",
+        "pipeline.py",
+        "--given",
+        "threshold=18",
+        "--given",
+        "raw_form=@requests/form.json",
     )
     assert out["steps_executed"] == 0
 
@@ -499,17 +557,17 @@ def a() -> int:
 
 
 @asset()
-@sink("out/side.json")
 def side() -> dict:
     return {"side": time.time()}
+sink("out/side.json", asset=side)
 
 
 @asset()
-@sink("out/dataset/")
 def table():
     import pyarrow as pa
 
     return pa.table({"n": [1, 2]})
+sink("out/dataset/", asset=table)
 
 
 @asset(inputs={"a": a, "side": side})
@@ -523,9 +581,9 @@ def rows(a: int, table) -> int:
 
 
 @asset(inputs={"a": a})
-@sink("out/slice.json")
 def sunk(a: int) -> dict:
     return {"a": a}
+sink("out/slice.json", asset=sunk)
 
 
 @asset(inputs={"secret": a})
@@ -553,11 +611,11 @@ def _digests(project: Path, *, skip: tuple[str, ...] = ()) -> dict[str, str]:
     return out
 
 
-def test_a_sink_of_an_input_read_as_recorded_is_never_written(tmp_path: Path):
+def test_a_sink_of_a_given_input_is_never_written(tmp_path: Path):
     pytest.importorskip("pyarrow")
     (tmp_path / "pipeline.py").write_text(SIDE)
     for target in ("d", "rows"):
-        assert barca(tmp_path, "get", target).returncode == 0
+        assert barca(tmp_path, "get", target, "--sinks", "declared").returncode == 0
     # The sinks are changed by hand after the pipeline wrote them: an evaluation that
     # published a sink again would put the recorded result back.
     file_sink = tmp_path / "out" / "side.json"
@@ -568,14 +626,25 @@ def test_a_sink_of_an_input_read_as_recorded_is_never_written(tmp_path: Path):
         path.write_bytes(b"tampered")
     before = _digests(tmp_path, skip=(".barca",))
     for _ in range(2):
-        out, r = _evaluate(tmp_path, "d", "rows", "--given", "a=4")
+        out, r = _evaluate(
+            tmp_path,
+            "d",
+            "rows",
+            "--given",
+            "a=4",
+            "--given",
+            'side={"side":1}',
+            "--given",
+            'table=[{"n":1},{"n":2}]',
+        )
         assert out["values"]["d"]["a"] == 4 and out["values"]["rows"] == 6
         assert "sink" not in r.stderr, r.stderr
         assert _digests(tmp_path, skip=(".barca",)) == before
     assert file_sink.read_text() == '{"tampered": 1}'
-    # A node the evaluation would compute is still refused for its sink, not run without it.
-    message = _refused_any(tmp_path, "sunk", "--given", "a=4")
-    assert "'sunk'" in message and "it has a sink" in message
+    for executed in (1, 0):
+        out, _ = _evaluate(tmp_path, "sunk", "--given", "a=4")
+        assert out["values"] == {"sunk": {"a": 4}}
+        assert out["steps_executed"] == executed
     assert not (tmp_path / "out" / "slice.json").exists()
     # The project's next run finds its sinks as an evaluation left them: owed nothing.
     assert _digests(tmp_path, skip=(".barca",)) == before
@@ -654,20 +723,20 @@ def test_an_evaluation_reports_to_no_telemetry_integration(tmp_path: Path):
         con.close()
 
 
-def test_a_boundary_input_refreshed_in_place_is_read_anew(tmp_path: Path):
+def test_an_explicit_input_is_independent_of_refresh(tmp_path: Path):
     (tmp_path / "pipeline.py").write_text(SIDE)
     assert barca(tmp_path, "get", "d").returncode == 0
-    first, _ = _evaluate(tmp_path, "d", "--given", "a=2")
-    again, _ = _evaluate(tmp_path, "d", "--given", "a=2")
+    first, _ = _evaluate(tmp_path, "d", "--given", "a=2", "--given", 'side={"side":0}')
+    again, _ = _evaluate(tmp_path, "d", "--given", "a=2", "--given", 'side={"side":0}')
     assert again["steps_executed"] == 0 and again["values"] == first["values"]
     # The same code computed again: the result is rewritten under the run hash it had.
     refreshed = barca(tmp_path, "get", "d", "--refresh", "side", "--sinks", "off")
     assert refreshed.returncode == 0, refreshed.stderr
     real = _get(tmp_path, "d")["side"]
     assert real != first["values"]["d"]["side"]
-    second, _ = _evaluate(tmp_path, "d", "--given", "a=2")
-    assert second["values"]["d"] == {"a": 2, "side": real}, "the refreshed input is read"
-    assert second["steps_executed"] == 1
+    second, _ = _evaluate(tmp_path, "d", "--given", "a=2", "--given", 'side={"side":0}')
+    assert second["values"] == first["values"]
+    assert second["steps_executed"] == 0
 
 
 def test_an_inline_value_is_split_at_the_first_equals_sign_only(tmp_path: Path):
@@ -682,7 +751,7 @@ def test_an_inline_value_is_split_at_the_first_equals_sign_only(tmp_path: Path):
     assert out["values"]["echo"]["got"] == "from the file"
 
 
-def test_a_file_store_is_read_from_and_never_written(tmp_path: Path):
+def test_a_file_store_is_untouched(tmp_path: Path):
     from .helpers import clean_env
 
     project = tmp_path / "p"
@@ -693,10 +762,12 @@ def test_a_file_store_is_read_from_and_never_written(tmp_path: Path):
     assert barca(project, "get", "d", "--sinks", "off", env=env).returncode == 0
     before = _digests(store)
     assert before, "the run uploaded its results"
-    r = barca(project, "evaluate", "d", "--given", "a=77", env=env)
+    r = barca(project, "evaluate", "d", "--given", "a=77", "--given", 'side={"side":0}', env=env)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["values"]["d"]["a"] == 77
-    again = barca(project, "evaluate", "d", "--given", "a=77", env=env)
+    again = barca(
+        project, "evaluate", "d", "--given", "a=77", "--given", 'side={"side":0}', env=env
+    )
     assert json.loads(again.stdout)["steps_executed"] == 0
     # Nothing of it in the store or its backups: no object, no backup, no ledger.
     assert _digests(store) == before

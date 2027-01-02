@@ -296,7 +296,7 @@ def _normalize(text: str, roots: list[str]):
 
 
 def _parity_env() -> dict[str, str]:
-    return clean_env(BARCA_POOL_SIZE="1")
+    return clean_env(BARCA_POOL_SIZE="1", BARCA_SINKS="declared")
 
 
 def _first_diff(a, b, path: str = "") -> str | None:
@@ -356,11 +356,24 @@ def _parity(local_root: Path, served_root: Path, table, files: tuple[str, ...]):
     # A hint names the server it read (`barca history RUN_ID`'s `barca logs ... --server URL`).
     named = f" --server {server.url}"
     diffs = []
+    hashes = [{}, {}]
+
+    def comparable(stdout, side):
+        value = _normalize(stdout, roots)
+        if files != ("assets.py",):
+            return value
+        mapping = hashes[side]
+
+        def label(match):
+            return mapping.setdefault(match[0], f"<hash-{len(mapping)}>")
+
+        return json.loads(re.sub(r"\b[0-9a-f]{64}\b", label, json.dumps(value, sort_keys=True)))
+
     for (case, here), (_, there) in zip(local, remote, strict=True):
         there_out = there.stdout.replace(named, "")
         there_err = there.stderr.replace(named, "")
-        a = (here.returncode, _normalize(here.stdout, roots), _normalize(here.stderr, roots))
-        b = (there.returncode, _normalize(there_out, roots), _normalize(there_err, roots))
+        a = (here.returncode, comparable(here.stdout, 0), _normalize(here.stderr, roots))
+        b = (there.returncode, comparable(there_out, 1), _normalize(there_err, roots))
         if a != b:
             diffs.append(
                 f"--- {case}\nexit: {a[0]} local, {b[0]} server\n"
@@ -388,6 +401,8 @@ def test_the_contract_case_table_prints_the_same_locally_and_through_a_server(tm
 def test_the_planning_pipeline_prints_the_same_locally_and_through_a_server(tmp_path):
     local = write_planning_pipeline(tmp_path / "local")
     served = write_planning_pipeline(tmp_path / "served")
+    # Independently generated Parquet metadata can differ. Compare the shape
+    # and consistency of content-derived identifiers across successive commands.
     tasks = ",".join(local.names("task"))
     table = [(case, [tasks if a == "TASKS" else a for a in argv]) for case, argv in PLANNING_TABLE]
     results, diffs = _parity(local.root, served.root, table, ("assets.py",))
@@ -406,7 +421,7 @@ REGIONS = ["emea", "apac"]
 MANY = [f"k{i:04}" for i in range(1203)]
 
 
-@asset(partitions={"day": partitions(DAYS), "region": partitions(REGIONS)})
+@asset(cutoff=True, partitions={"day": partitions(DAYS), "region": partitions(REGIONS)})
 def events(day: str, region: str) -> list:
     if day == "d2" and region == "apac":
         raise ValueError(f"no rows for {region} on {day}")
@@ -569,9 +584,13 @@ def test_a_configured_server_is_announced_once_and_bare_server_uses_it(tmp_path,
     assert out.stderr.count("[barca] server ") == 1
     # `--server` before the target is still bare, not a URL named `total`.
     assert _run(here, ["get", "--server", "total", "--json"]).returncode == 0
-    # Without --server the command runs here, against the configured server's ledger, which
-    # needs the server's store: this project has none, a usage error that names --local.
-    ledger = _run(here, ["get", "total", "--json"])
+    default = _run(here, ["get", "total", "-o", "value", "--json"])
+    assert default.returncode == 0, default.stderr
+    assert json.loads(default.stdout)["final_output"] == {"total": 6}
+    assert default.stderr.count("[barca] server ") == 1
+    assert not (here / ".barca").exists()
+    # Local computation against the server's ledger still requires a shared store.
+    ledger = _run(here, ["get", "total", "--ledger", "--json"])
     assert ledger.returncode == 2, ledger.stderr
     assert "--local" in ledger.stderr and "[remote]" in ledger.stderr
     # --local runs here and touches nothing on the server.

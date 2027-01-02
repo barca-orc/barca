@@ -2,7 +2,7 @@
 
 ## Scope and status
 
-Specification version: 1. Status: implemented, experimental (#1434).
+Specification version: 2. Status: implemented, experimental (#1434).
 Scope: what `barca evaluate`, `barca.evaluate` and `POST /evaluate` compute and read, what they
 refuse, where they record, and what a server keeps of one. The command's flags and JSON are
 owned by the [CLI contract](../../crates/barca-cli/docs/contract.md); the route and its schemas
@@ -19,10 +19,8 @@ each of one or more other nodes). It is a run with a run id.
 - The **slice** is every node that reads a given node, directly or through other nodes of the
   slice, within what the targets read. The walk up from the targets stops at a given node: its
   own inputs are not part of the request.
-- A **boundary** node is an input of a slice node that is neither given nor in the slice. The
-  run holds it at a hash of its recorded run hash and of which materialization is read (the
-  recorded hash of its bytes, else its row), so a result written again under the same run
-  hash is another input. That hash exists only in the scratch.
+- A **boundary** node is an input of a slice node that is neither given nor computed.
+  Any such node makes the request incomplete, even if it has a recorded result.
 - A **given value** is JSON, or a parquet or csv file (on this machine only). Its run hash is
   the SHA-256 of `barca-given\0`, the format, `\0` and the bytes; JSON is hashed in its compact
   re-serialized form, in which the keys of every object are sorted, and that is the form the
@@ -38,25 +36,19 @@ each of one or more other nodes). It is a run with a run id.
 
 ## Rules and transitions
 
-**Deciding.** A given node and each boundary node are held for the one run, as a pinned asset
-is held for every run ([cache decisions](cache-decisions.md)): the given node at the supplied
-value, a boundary node at the result the project's runs read it at (its pinned
-materialization, else its latest successful result), stale or not. Held nodes are not computed
-and nothing above them is planned. The nodes of the slice are decided through the cache
-against those held results and computed when they miss; several targets are one plan. The
-answer does not say which boundary inputs were stale.
+**Deciding.** Hold each given node at the supplied value for the duration of the
+request. Stop traversal there. Decide the slice against those inputs in scratch storage.
+Reject missing inputs before admitting a run, naming the missing node and its reader.
 
 **Refusing.** A request is refused as a usage error, naming the node and the rule, before
 anything runs, when:
 
-- a slice node is not an asset, is partitioned, reads a `collect()`, is batched, has a sink,
+- a slice node is not an asset, is partitioned, reads a `collect()`, is batched,
   is `deterministic=False`, is `freshness=Manual`, or is pinned;
 - a given node is not an unpartitioned asset, or writes pickle (declared, or by its latest
   recorded result), text or yaml; or the value's format is not the node's (JSON rows for a
   parquet or csv node are converted, not refused);
-- a boundary node is partitioned, has no recorded result, or its recorded file is not on the
-  local disk (nothing is fetched from a store, and a packed copy of a store object is not
-  resolved);
+- any input of the slice is missing, including a pinned or cached input;
 - a given node is read by no target, a target reads no given node, a target is itself given,
   or a node is given twice (also twice under one name in the `given` object of a request
   body, where a JSON reader would keep the last);
@@ -77,9 +69,9 @@ ledger, no store and no backup, so nothing of an evaluation is uploaded or poste
 project's metadata database and artifact directory are read and not written. On this machine
 that is everything; `barca history` does not list an evaluation.
 
-**No effect outside the scratch.** The run writes no sink: its sinks mode is off whatever the
-project's is, so the sink of a held node (which a cache hit would otherwise publish again,
-the scratch having no record that it was published) is left as the project's runs left it.
+**No effect outside the scratch.** Sinks are terminal publications outside the
+evaluation slice. Assets with sinks can be evaluated. Every evaluation disables
+publication from given inputs, computed assets and cache hits, on a server or locally.
 It reports to no telemetry integration, whatever the environment and `barca.toml` switch on:
 no Slack post, no Datadog trace of the run or of a step, no notification state. On a server
 too.
@@ -141,7 +133,7 @@ the run ends. Run lists, the activity and the totals leave evaluations out unles
   artifact into the project's own state: `get` returns afterwards what it returned before.
 
 - **INV-EVALUATE-BOUNDARY-01:** An evaluation computes only nodes of its slice. A node outside
-  it is read as recorded or the request is refused; it is never computed and never fetched.
+  it must be supplied or the request is refused; it is never computed and never fetched.
 
 - **INV-EVALUATE-VALUES-01:** A given value and a returned value are never written to the
   project's metadata database, the ledger, the artifact store or a backup. They exist in the
@@ -159,16 +151,16 @@ the run ends. Run lists, the activity and the totals leave evaluations out unles
   sends nothing to a telemetry integration, whatever the project and the environment
   configure.
 
-- **INV-EVALUATE-INPUT-01:** A result computed from a boundary input is a cache hit only
-  while that input's recorded materialization is the one it was computed from.
+- **INV-EVALUATE-INPUT-01:** Changing a supplied input changes its scratch identity.
+  Refreshing a project value cannot substitute it for a supplied input.
 
 ## Failures and recovery
 
-Three refusals depend on recorded state and are found when the run starts, after a server has
-admitted it: a boundary node with no recorded result, a pinned slice node, and a value the
+Two refusals depend on recorded state and are found when the run starts, after a server has
+admitted it: a pinned slice node and a value the
 node cannot take. A waiting request gets 400; with `wait: false` the run ends `failed`.
 
-A given or boundary file removed while the run reads it fails the evaluation with an error
+A given file removed while the run reads it fails the evaluation with an error
 naming the node; nothing is recomputed.
 
 An evaluation is not resumable, because its values are in memory. A server that stops ends the
@@ -187,22 +179,23 @@ evaluation.
 ## Acceptance and evidence
 
 [The command](../../python/tests/test_evaluate.py):
-`test_a_sink_of_an_input_read_as_recorded_is_never_written`,
+`test_a_sink_of_a_given_input_is_never_written`,
+`test_evaluation_never_publishes_computed_assets`,
 `test_an_evaluation_reports_to_no_telemetry_integration`,
-`test_a_boundary_input_refreshed_in_place_is_read_anew`,
+`test_an_explicit_input_is_independent_of_refresh`,
 `test_an_inline_value_is_split_at_the_first_equals_sign_only`,
-`test_a_file_store_is_read_from_and_never_written`,
+`test_a_file_store_is_untouched`,
 `test_an_integer_json_cannot_keep_exactly_is_refused`,
 `test_one_target_is_computed_from_the_given_value`,
 `test_several_targets_are_one_evaluation_and_a_shared_node_is_computed_once`,
-`test_a_boundary_input_is_read_as_recorded_even_when_it_is_stale`,
+`test_a_boundary_input_is_required_even_when_recorded`,
 `test_a_boundary_input_that_never_ran_is_a_usage_error`,
 `test_the_same_value_again_is_a_cache_hit`,
 `test_the_projects_own_state_is_untouched`,
 `test_what_cannot_be_evaluated_is_a_usage_error_naming_the_node`,
 `test_a_given_value_must_be_json_or_a_data_file`,
 `test_a_pinned_node_between_the_given_value_and_the_target_is_refused`,
-`test_a_pinned_boundary_input_is_read_at_its_pin`,
+`test_a_pinned_boundary_input_must_be_supplied`,
 `test_a_failing_step_exits_1_and_returns_the_targets_that_succeeded`,
 `test_given_files_are_read_where_the_command_is_typed`,
 `test_a_table_is_given_as_rows_or_as_a_file_in_the_nodes_format`.
@@ -237,7 +230,7 @@ evaluation.
 `test_the_python_function_evaluates_on_a_server`.
 
 The slice, the scratch generations (their lock, how often one is measured), the given hash,
-the hash a boundary node is held at and the integers refused:
+and the integers refused:
 [the service's tests](../../crates/barca-service/src/evaluate/tests.rs). The given values a
 server holds and for how long, the answer kept for the waiting request, and an evaluation
 that ends at its deadline: `evaluating_tests` in
@@ -253,8 +246,7 @@ example, on this machine, from Python and over HTTP: `test_evaluate_topic_exampl
 the `evaluate` and `evaluate_failed` snapshots of
 [the CLI contract](../../python/tests/test_cli_contract.py).
 
-Not covered by a test: a boundary result recorded only in a remote store (a `file://` store
-is covered); the scratch's deletion under concurrent evaluations in several processes (the
+Not covered by a test: the scratch's deletion under concurrent evaluations in several processes (the
 service's tests cover one process); an evaluation that ends in the instant its deadline
 passes, on a real server (the run model's test covers the decision).
 
@@ -263,8 +255,7 @@ passes, on a real server (the run model's test covers the decision).
 Decided by the implementation, among the questions the proposal left open (the proposal and
 the shapes considered are in the history of PR #1435):
 
-- A stale input outside the slice is read anyway. The answer does not list which were stale,
-  which the proposal drafted.
+- Missing inputs are refused even when the project has a fresh value.
 - A failed step over HTTP is 200 with `status: "failed"`.
 - A step of a run queued `first` goes ahead of a scheduled step past its wait bound
   ([resources](resources.md)).
@@ -279,7 +270,7 @@ Differences from the proposal:
 - A run started by an evaluation is told apart by `triggered_by: "evaluation"`, not by an
   `origin`.
 - Additional refusals: a pinned or `Manual` slice node, a given node that writes text or yaml,
-  a partitioned boundary node, a boundary result that is not on the local disk.
+  a missing input.
 - The bound on the scratch is checked when an evaluation opens it, not continuously, and no
   timer deletes a generation: the last one stays until the next evaluation.
 
@@ -298,5 +289,4 @@ Still open:
 - Multipart or binary values over HTTP (a table is rows of JSON there).
 - Replay of an evaluation, which would need the given values kept.
 - Expiry by time: a generation's age is checked only when an evaluation starts.
-- A boundary input recorded only in a store, or packed there, is refused, not fetched.
 - The command, the route and this behavior are experimental and may change in any release.

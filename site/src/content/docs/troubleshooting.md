@@ -4,8 +4,8 @@ description: "Common surprises (stale data, a file or CSV that changed but did n
 ---
 
 Barca reruns an asset when its **run hash** changes: a hash of its code (and the helper code it
-calls), its inputs' run hashes, what the sensors and `Manual` assets it reads returned (the
-output bytes of a `cutoff=True` asset), its partition key and the environment variables it lists
+calls), observed sensor values, asset output digests,
+its partition key and the environment variables it lists
 in `env=`. Anything outside that list is invisible to the cache.
 [The Cache](/reference/cache/#at-a-glance) has the full table.
 
@@ -46,14 +46,13 @@ That is intended. Options that change only when or how often a step runs (`retri
 `timeout_seconds=`, `freshness=`, `weight=`, `name=`, `description=` and the like) are not part
 of the run hash, and neither is the decorator's formatting. The ones that can change the result
 are: `inputs=`, `serializer=`, the dimension names and `partitions_from` source of `partitions=`,
-`@sink(...)`, and any other decorator wrapping the function. The full table is in
+and non-Barca decorators wrapping the function. Sink declarations only affect publication. The full table is in
 [Which decorator arguments count](/reference/hashing/#which-decorator-arguments-count).
 
 ## Everything downstream reran, although the result did not change
 
-What reads an asset folds in that asset's run hash, so when it reruns, everything below it reruns
-too, even if it wrote the same bytes. Mark it `@asset(cutoff=True)` (experimental) and what reads
-it depends on the bytes it wrote instead. See [Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue).
+Identical bytes keep consumers cached. Check serialization order and file metadata. Equal tables can have
+different encoded bytes. See [Early cutoff](/reference/external-data/#early-cutoff-assetcutofftrue).
 
 ## A step reran although I did not touch it
 
@@ -73,11 +72,10 @@ are still served from cache. Use `@asset` for a result you want reused. See
 
 ## I refreshed an asset but something downstream still has the old data
 
-`--refresh name` reruns `name` and everything downstream of it **within the target you asked
-for**. With `--no-cascade`, or for an asset outside that target's dependencies, the downstream
-asset keeps its old result, and barca prints
-`warning: '…' was served from cache but depends on refreshed '…'`. Refresh again with a target
-below it, or name it in `--refresh`. See [Exactly what --refresh does](/reference/refresh/#exactly-what---refresh-does).
+`--refresh name` recomputes the named asset within the requested graph. By default,
+consumers use the new output digest.
+Request the downstream target and name both assets in `--refresh`, or use
+`--refresh-all`. See [Exactly what --refresh does](/reference/refresh/#exactly-what---refresh-does).
 
 ## Nothing recomputes an asset, even with `--refresh`
 

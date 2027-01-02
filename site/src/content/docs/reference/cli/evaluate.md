@@ -11,19 +11,17 @@ Experimental (#1434): the command, its flags, its JSON, `barca.evaluate`, `POST 
 
 `barca get` returns an asset as the pipeline has it. `barca evaluate` returns what assets
 *would be* if other assets had the values you give: the assets that read a given value on the
-way to a target are computed, every other input is read as the project last recorded it, and
+way to a target are computed, you supply every other input, and
 the project's own results are left as they were.
 
 ```bash
-barca evaluate validated --given raw_form=@form.json
-barca evaluate validated risk_score --given raw_form=@form.json
 barca evaluate validated --given raw_form=@form.json --given blocked_domains=@domains.json
+barca evaluate validated risk_score --given raw_form=@form.json --given blocked_domains=@domains.json
 ```
 
 It is for a rule the pipeline already applies to its data (a validation, a score, a
 normalisation) that is needed again where a person is waiting, such as a backend handling a
-submitted form, and that reads what the pipeline currently knows (a reference table, a
-threshold computed last night).
+submitted form, or for fuzzing each stage with controlled inputs.
 
 It is not a serving layer. Every evaluation is a run on one machine, with a worker started for
 it, so each call pays the worker's start and the imports of the steps it runs ("Measured"
@@ -63,11 +61,11 @@ def risk_score(validated: dict) -> float:
     return 0.1 if validated["ok"] else 0.9
 ```
 
-With `form.json` holding `{"email": "eve@spam.example", "age": 17}`:
+With `domains.json` holding `["spam.example"]` and `form.json` holding `{"email": "eve@spam.example", "age": 17}`:
 
 ```bash
 barca get risk_score pipeline.py
-barca evaluate validated risk_score pipeline.py --given raw_form=@form.json
+barca evaluate validated risk_score pipeline.py --given raw_form=@form.json --given blocked_domains=@domains.json
 ```
 
 The `get` is the pipeline's own run: it computes all four assets (`validated` is
@@ -101,15 +99,14 @@ The `get` is the pipeline's own run: it computes all four assets (`validated` is
 }
 ```
 
-`raw_form` was not computed (its value was given), `blocked_domains` was read as the `get`
-recorded it and not computed, and `validated` and `risk_score` were computed from them. A
+Both inputs were supplied. Only `validated` and `risk_score` ran. A
 `barca get validated pipeline.py -o value` afterwards still prints the pipeline's own
 `{"ok": true, "errors": []}`. The same evaluation again reports `"steps_executed": 0`: its two
 steps are cache hits in the scratch state ("Scratch storage" below).
 
-Before the `get`, the evaluation is refused (exit 2) and nothing runs: `blocked_domains` is not
-given and has no recorded result, and an evaluation never computes such an input. The error
-says `Compute it first: barca get blocked_domains`.
+Omit `blocked_domains` and the command exits 2 before running a step, even after
+a successful `get`. To supply the current value, save the output of
+`barca get blocked_domains -o value` as `domains.json`.
 
 ## What is computed and what is read
 
@@ -121,22 +118,12 @@ A given value is a pin that lasts one request ([barca pin and unpin](/reference/
   through other nodes of the slice, on the way to a target. Each is hashed against the given
   bytes, so the same value given again is a cache hit and a different value is not. JSON is
   hashed in a canonical form: key order and whitespace do not change the hash.
-- **Every other input of the slice is read as recorded**: the result the project's runs read
-  it at, which is its pinned materialization if it is pinned and its latest successful result
-  otherwise. It is read **stale or not**, and it is **never computed**: an evaluation starts no
-  pipeline work. The answer does not say which inputs were stale. One with no recorded result
-  refuses the request. One whose recorded file is not on this machine's disk (evicted, or
-  recorded only in a remote store) refuses it too, naming `barca get NODE` to bring it back:
-  an evaluation fetches nothing from a store, and does not read a result `barca gc` moved
-  into a pack when the result is recorded at a store. With a `file://` store the recorded
-  file is on this machine and is read. An input computed again since (`barca get --refresh
-  NODE`, also when its code is unchanged and its run hash the same) is another input: what
-  was evaluated from its earlier result is not a cache hit.
+- **Supply every other input.** A cached or pinned value never fills a gap.
 - **Several targets are one evaluation**: a node two targets read is computed once.
 - **Nothing changes for anyone else.** No pin is recorded, no run of the project reads the
   given value or a result computed from it, and a schedule's tick is unaffected.
-- **Nothing leaves the scratch.** No `@sink` is written, of a node computed (one with a sink
-  is refused) or of an input read as recorded: an evaluation runs with sinks off whatever
+- **Nothing leaves the scratch.** An asset may have sinks. Evaluating it never publishes
+  those destinations, including on a scratch cache hit. Sinks stay off whatever
   `--sinks`, `BARCA_SINKS` or barca.toml say. Nothing is sent to a telemetry integration,
   whatever `BARCA_TELEMETRY`, `BARCA_SLACK_WEBHOOK_URL` and the `DD_*` variables switch on:
   no Slack post for a failed evaluation, no Datadog trace of the run or of a step. On a
@@ -149,13 +136,13 @@ and the rule, and nothing runs.
 
 | Refused | Why |
 |---|---|
-| A node of the slice that is a task or a sensor, is partitioned, reads a `collect()`, is batched, has a sink, or is `deterministic=False` | The slice must be a function of its inputs with no effect outside the run; partitions are not designed yet |
+| A node of the slice that is a task or a sensor, is partitioned, reads a `collect()`, is batched, or is `deterministic=False` | The slice must be a function of its inputs with no effect outside the run; partitions are not designed yet |
 | A node of the slice with `freshness=Manual`, or one that is pinned | It is read as it was last computed (or as pinned) whatever is given; `barca unpin NODE` removes a pin |
 | A given node that is not an unpartitioned asset | Only an unpartitioned asset can be given a value |
 | A given node that writes pickle (declared, or by its latest recorded result), text or yaml | Loading a pickle a caller sent runs the code it names; a value is given as json, parquet or csv |
 | A value in another format than the node writes | Readers must get what they would from the real node |
 | A partitioned input outside the slice | Not designed yet |
-| An input outside the slice with no recorded result, or whose file is not on this disk | An evaluation never computes or fetches an input |
+| An input outside the slice that was not supplied | An evaluation never computes or fetches an input |
 | A given node no target reads; a target that reads no given node (use `barca get`); a target that is itself given; a node given twice | Most often a misspelled name |
 | A value over 16 MiB | An evaluation is for values the size of a request |
 | A JSON value holding an integer outside -9223372036854775808 to 18446744073709551615 | It would be read as a float and reach the step rounded (`12345678901234567890123` as `1.2345678901234568e+22`); give it as a string, or as a float (`...0.0`) if the rounding is meant |
@@ -207,7 +194,7 @@ cancelled (Ctrl-C, which also cancels it on a server).
 
 `--timeout SECONDS` (default 60; more than 0, at most 86400) is how long the evaluation may
 take, on this machine and on a server. Past it the evaluation is cancelled and the command
-exits 3. `--env NAME` reads the other inputs from that environment's results.
+exits 3. `--env NAME` selects the environment for scratch storage.
 
 ## In Python
 
@@ -215,14 +202,15 @@ exits 3. `--env NAME` reads the other inputs from that environment's results.
 import barca
 
 form = {"email": "eve@spam.example", "age": 17}
-barca.evaluate("validated", "pipeline.py", given={"raw_form": form})
+given = {"raw_form": form, "blocked_domains": ["spam.example"]}
+barca.evaluate("validated", "pipeline.py", given=given)
 # {"ok": False, "errors": ["email", "age"]}
 
-out = barca.evaluate(["validated", "risk_score"], "pipeline.py", given={"raw_form": form})
+out = barca.evaluate(["validated", "risk_score"], "pipeline.py", given=given)
 out["risk_score"]  # 0.9
 ```
 
-`barca.evaluate(targets, *files, given, server=False, queue=None, timeout=None)` runs the
+`barca.evaluate(targets, *files, given, server=None, queue=None, timeout=None)` runs the
 command. A `str` target returns the value; a list returns a dict of target to value, a list of
 one included. Each given value is written with `json.dump(allow_nan=False)`: NaN and infinity
 raise `ValueError`, and so do an empty `given` and an empty list of targets. A failed step
@@ -233,23 +221,22 @@ raises it with `kind == "usage"`; the timeout with `kind == "infra"`. `server=Tr
 ## On a server
 
 ```bash
-barca evaluate validated --given raw_form=@form.json --server
-barca evaluate validated --given raw_form=@form.json --server=https://barca.example.com --queue first
-barca evaluate validated pipeline.py --given raw_form=@form.json --local
+barca evaluate validated --given raw_form=@form.json --given blocked_domains=@domains.json --server
+barca evaluate validated --given raw_form=@form.json --given blocked_domains=@domains.json --server=https://barca.example.com --queue first
+barca evaluate validated pipeline.py --given raw_form=@form.json --given blocked_domains=@domains.json --local
 ```
 
-With `--server` the evaluation runs on that server, against its deployed code and its recorded
-results; files are optional. In a project whose own `barca serve` is running, the command goes
-to it by its socket, as `get` does; `--local` evaluates in this process instead. A server that
-is only configured (`BARCA_SERVER`, `[server] url`) is **not** used without `--server`: the
-evaluation then runs on this machine. A server that does not report `capabilities.evaluate` in
+By default, a configured server (`BARCA_SERVER` or `[server] url`) receives the supplied
+values and evaluates them against its deployed code. Files are optional. Without a URL,
+the command runs locally. Select the socket with `--server=project`. Use `--local` or Python
+`server=False` to keep all supplied values on this machine and bypass both routes. A server that does not report `capabilities.evaluate` in
 `GET /health` (an older barca) is refused before anything is sent.
 
 A server lets a node be given only if its barca.toml lists it:
 
 ```toml
 [server]
-given = ["raw_form"]
+given = ["raw_form", "blocked_domains"]
 ```
 
 Without the list, or with an empty one, the server refuses every evaluation (403): a token
@@ -280,7 +267,7 @@ The request (unknown fields are refused):
 ```json
 {
   "targets": ["validated", "risk_score"],
-  "given": {"raw_form": {"email": "eve@spam.example", "age": 17}},
+  "given": {"raw_form": {"email": "eve@spam.example", "age": 17}, "blocked_domains": ["spam.example"]},
   "timeout_seconds": 10
 }
 ```
@@ -307,7 +294,7 @@ without them). The timeout applies all the same. Who else can read that outcome 
 
 | Status | When |
 |---|---|
-| 400 | A body that is not the request; no target or no given value; a node given twice; a value with an integer outside 64 bits; `"queue": "last"`; a timeout out of range; a slice that cannot be evaluated; an input outside the slice with no recorded result |
+| 400 | A body that is not the request; no target or no given value; a node given twice; a value with an integer outside 64 bits; `"queue": "last"`; a timeout out of range; a slice that cannot be evaluated; an input outside the slice was omitted |
 | 403 | A read-only server (before the body is read, so whatever the body is); `"queue": "first"` without `[server] queue_first`; a given node not in `[server] given` (checked before the graph is read, so also for a name that is no node) |
 | 404 | An unknown target or given node |
 | 409 | A name that matches several nodes; an evaluation another request cancelled |
@@ -316,9 +303,8 @@ without them). The timeout applies all the same. Who else can read that outcome 
 | 503 | The server is shutting down: a new request, and a request that was waiting for an evaluation the stopping server cancelled |
 | 504 | The timeout: the evaluation was cancelled; the message names the run id, and the run is recorded `failed` (also when it ended in the instant after its deadline) |
 
-Errors are the usual envelope ([CLI Contract](/reference/cli-contract/)). Three refusals depend on recorded state
-and are found once the run has started: an input outside the slice with no recorded result, a
-pinned node of the slice, and a value the node cannot take. A waiting request gets them as
+Errors are the usual envelope ([CLI Contract](/reference/cli-contract/)). Two refusals depend on recorded state
+and are found once the run has started: a pinned node of the slice, and a value the node cannot take. A waiting request gets them as
 `400`; with `"wait": false` they are a failed run. A client that disconnects while it waits
 cancels its evaluation, and so does `DELETE /runs/{run_id}`.
 
@@ -383,10 +369,9 @@ the memory of the server that accepted the request. So:
 
 ## Limitations
 
-- Unpartitioned assets only: no partitioned node, `collect()`, batched node, sink, task or
+- Unpartitioned assets only: no partitioned node, `collect()`, batched node, task or
   sensor in the slice, and no partitioned input.
-- Inputs outside the slice are read from local files only, and stale ones are read without
-  a warning.
+- Every input outside the slice must be supplied.
 - Values are JSON or a parquet/csv file; over HTTP and with a server, JSON only (a table as
   rows). There is no binary or multipart body.
 - No named evaluations, and no token scope: on a server, anyone who may start a run may

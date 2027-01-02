@@ -1,4 +1,4 @@
-"""Dataset sinks: ``@sink("exports/scored/")`` writes a Hive-partitioned dataset.
+"""Dataset sinks: ``sink("exports/scored/", asset=scored)`` writes a Hive-partitioned dataset.
 
 A sink path ending in ``/`` is a dataset prefix. Each run of one of the asset's keys writes the
 key's own directory (``retailer=r1/``, one level per partition dimension of the asset, in
@@ -30,10 +30,12 @@ stdlib only at import time: pyarrow, polars and duckdb are imported when a write
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -44,6 +46,7 @@ from urllib.parse import quote
 from barca import _storage
 from barca._artifacts import (
     FORMAT_OF_EXTENSION,
+    _file_sha256,
     copy_file,
     resolve_format,
     safe_node_id,
@@ -592,6 +595,89 @@ def _same_layout(marker: dict, asset: str, layout: dict) -> bool:
     return marker.get("asset") == asset and all(marker.get(k) == v for k, v in layout.items())
 
 
+def _receipt(dest: str | Path) -> Path:
+    # Never put a URL or a credential in the filename or receipt.
+    key = hashlib.sha256(str(dest).encode()).hexdigest()
+    return Path(".barca", "publications", key[:2], key)
+
+
+def _remember_upload(source: Path, dest: str | Path) -> None:
+    """Only successful uploads earn a fallback when the store denies reads."""
+    path = _receipt(dest)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        digest = _file_sha256(source)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp.write(digest.encode())
+        try:
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    except OSError:
+        # A lost optimization must not mark an already published object owed.
+        return
+
+
+def _same_bytes(source: Path, dest: str | Path) -> bool:
+    """Compare the encoded sink bytes, including after a change in the run hash.
+
+    On denied remote reads, compare with this project’s last confirmed upload.
+    """
+    try:
+        local = _storage.local_path_of(dest)
+        if local is not None:
+            if (
+                local.is_symlink()
+                or not local.is_file()
+                or local.stat().st_size != source.stat().st_size
+            ):
+                return False
+            reader = local.open("rb")
+        else:
+            reader = _storage.get_fs(str(dest)).open(str(dest), "rb")
+        with reader as previous, source.open("rb") as current:
+            while True:
+                block = current.read(_storage.MIB)
+                if previous.read(len(block) or 1) != block:
+                    return False
+                if not block:
+                    return True
+    except (PermissionError, NotImplementedError):
+        if _storage.local_path_of(dest) is None:
+            try:
+                return _receipt(dest).read_bytes() == _file_sha256(source).encode()
+            except OSError:
+                pass
+        return False
+    except OSError:
+        return False
+
+
+def _publish_file(source: str | Path, dest: str | Path) -> int:
+    if _same_bytes(Path(source), dest):
+        return Path(source).stat().st_size
+    remote = _storage.local_path_of(dest) is None
+    if remote:
+        _receipt(dest).unlink(missing_ok=True)
+    size = copy_file(source, dest)
+    if remote:
+        _remember_upload(Path(source), dest)
+    return size
+
+
+def _same_tree(stage: Path, dest: Path) -> bool:
+    if not dest.is_dir() or dest.is_symlink():
+        return False
+    files = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
+    existing = set()
+    for path in dest.rglob("*"):
+        if path.is_symlink():
+            return False
+        if path.is_file():
+            existing.add(path.relative_to(dest))
+    return files == existing and all(_same_bytes(stage / name, dest / name) for name in files)
+
+
 class _LocalTarget:
     def __init__(self, prefix: str):
         local = _storage.local_path_of(prefix)
@@ -693,6 +779,8 @@ class _LocalTarget:
             dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
             os.rename(stage, dest)
+            return
+        if _same_tree(stage, dest):
             return
         if _exchange(stage, dest):
             return  # `stage` now holds the old files; drop_stage removes them
@@ -878,15 +966,29 @@ class _RemoteTarget:
         for path in sorted(p for p in stage.rglob("*") if p.is_file()):
             local.append(str(path))
             remote.append(f"{base}/{path.relative_to(stage).as_posix()}")
-        if local:
+        new = {self._key(r) for r in remote}
+        changed = [
+            (src, dst)
+            for src, dst in zip(local, remote, strict=True)
+            if not _same_bytes(Path(src), dst)
+        ]
+        if changed:
+            local, remote = map(list, zip(*changed, strict=True))
             sizes = [os.path.getsize(p) for p in local]
             blocked = sum(n > _storage.AZURE_SINGLE_PUT_MAX for n in sizes)
             options = _storage.upload_options(self.root, max(sizes), blocked)
+            for dst in remote:
+                _receipt(dst).unlink(missing_ok=True)
             self.fs.put(local, remote, **options)
-        new = {self._key(r) for r in remote}
+            for src, dst in zip(local, remote, strict=True):
+                _remember_upload(Path(src), dst)
         old = [o for o in self._objects(base) if self._key(o) not in new]
         old = [o for o in old if self._key(o) != self._key(f"{self.root}/{MARKER}")]
         if old:
+            for obj in old:
+                _receipt(f"{base}/{self._key(obj)[len(self._key(base)) + 1 :]}").unlink(
+                    missing_ok=True
+                )
             self.fs.rm(old)
 
     def _key(self, uri: str) -> str:
@@ -914,6 +1016,8 @@ class _RemoteTarget:
                 doomed.append(obj)
                 keys.add("/".join(levels) if ok else rel)
         if doomed:
+            for obj in doomed:
+                _receipt(f"{self.root}/{self._key(obj)[len(root) + 1 :]}").unlink(missing_ok=True)
             self.fs.rm(doomed)
         self.write_marker({**marker, "keys_digest": digest})
         return {"removed": len(keys)}
@@ -987,7 +1091,7 @@ def write_sink(
     primary_fmt: str,
     source: str | None = None,
 ) -> dict:
-    """Write one `@sink` of a step: a dataset (`write`) or one file at the sink's path.
+    """Write one `sink` of a step: a dataset (`write`) or one file at the sink's path.
 
     `source` is a local file holding this step's artifact bytes (in `primary_fmt`). A file
     sink in that format is a copy of it; any other sink encodes `result`. Without `source`
@@ -1010,7 +1114,7 @@ def write_sink(
     final = _through_symlink(dest)
     _guard(final)
     if source is not None and fmt == primary_fmt:
-        size = copy_file(source, final)
+        size = _publish_file(source, final)
     else:
         if fmt == "parquet" and resolve_format(result, fmt, warn=False) != "parquet":
             # An artifact may fall back to pickle (barca picks its file name), but a sink's
@@ -1019,7 +1123,10 @@ def write_sink(
                 f"a {type(result).__name__} cannot be written as parquet; return a DataFrame, "
                 "Arrow table or DuckDB relation, or sink it as json or pickle"
             )
-        size = serialize(result, final, fmt)
+        with tempfile.TemporaryDirectory() as directory:
+            encoded = Path(directory) / ("value" + _storage.suffix(str(final)))
+            serialize(result, encoded, fmt)
+            size = _publish_file(encoded, final)
     return _note_redirect(
         {
             "path": str(dest),
@@ -1041,7 +1148,7 @@ def _note_redirect(outcome: dict, sink: dict) -> dict:
 def write_sinks(
     result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None = None
 ) -> list[dict]:
-    """Write each @sink declared on the step (`write_sink`).
+    """Write each sink declared on the step (`write_sink`).
 
     Every sink is attempted. If any failed, the step fails with a `SinkError` naming each
     failed sink: a missing export must not pass unnoticed in automation.
@@ -1112,7 +1219,7 @@ def prepare_sink(
     source: str | None,
     root: Path,
 ) -> dict:
-    """Reduce one `@sink` of a step to local files that only need to be moved to the sink's
+    """Reduce one `sink` of a step to local files that only need to be moved to the sink's
     path: the outcome says where they are (`status: "prepared"`, `publish`), and the publisher
     does the rest (`publish_one`, which takes `publish` with the outcome's `sink`, `path` and
     `size_bytes` beside it).
@@ -1192,7 +1299,7 @@ def discard_prepared(outcome: dict) -> None:
 def prepare_sinks(
     result: Any, step: dict, node_id: str, primary_fmt: str, source: str | None, root: Path
 ) -> list[dict]:
-    """Prepare each @sink declared on the step (`prepare_sink`).
+    """Prepare each sink declared on the step (`prepare_sink`).
 
     Every sink is attempted. If any cannot be prepared, the step fails with a `SinkError`
     naming each, and nothing of the step is published.
@@ -1226,7 +1333,17 @@ def publish_one(item: dict) -> dict:
     started = time.perf_counter()
     answer = {key: item.get(key) for key in ("id", "node_id", "sink", "path")}
     try:
-        if item.get("kind") == "dataset":
+        if item.get("kind") == "duckdb_dataset":
+            from barca import _duckdb
+
+            declaration = item["declaration"]
+            _guard(declaration["path"])
+            try:
+                result = _duckdb.connection().read_parquet(item["staged"], hive_partitioning=False)
+                write(result, declaration, item["partition"], item["asset"])
+            finally:
+                Path(item["staged"]).unlink(missing_ok=True)
+        elif item.get("kind") == "dataset":
             target = _target(item["prefix"])
             layout = item["layout"]
             stage = Path(item["staged"])
@@ -1244,7 +1361,7 @@ def publish_one(item: dict) -> dict:
             try:
                 final = _through_symlink(item["path"])
                 _guard(final)
-                copy_file(item["staged"], final)
+                _publish_file(item["staged"], final)
             finally:
                 Path(item["staged"]).unlink(missing_ok=True)
         answer["status"] = "ok"
@@ -1359,6 +1476,8 @@ def republish(request: dict) -> dict:
             # A sink in the artifact's format is a copy of the cached bytes (#1005); the value is
             # read only when some sink is written in another format, or as a dataset.
             needs_value = source is None or not all(copies_artifact(s, fmt) for s in sinks)
+            if needs_value and item.get("copy_only"):
+                raise SinkError("a handed-off pickle can only be copied to a pickle file")
             value = _cached_value(item) if needs_value else None
         except Exception as exc:
             why = _storage.safe_error(

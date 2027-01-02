@@ -64,7 +64,8 @@ command is experimental with it):
 |---|---|
 | `barca history --keys` | new in 0.64.0 (#1387): the lines, their keys and what a run records of its cached keys may change after field use |
 | `barca history --node` | new in 0.64.0 (#1387): as `history --keys` |
-| `barca graph` | local graph document syntax and execution capabilities may evolve |
+| `barca graph` | graph document syntax and execution capabilities may evolve |
+| `barca graph --submit` | submit a document to POST /dynamic without running it |
 | `barca evaluate` | new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use |
 | `barca get --poll-sensors` | new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use |
 | `barca run --poll-sensors` | new in 0.59 (#1160): as `get --poll-sensors` |
@@ -124,23 +125,25 @@ command is experimental with it):
 | `barca status --overview` | new in 0.44.1 (#1036): a partitioned node's keys in one picture (counts, issues and the grid's rows); the JSON shape, the wording of an issue and the bound on the rows may change after field use |
 | `barca get --batch` | new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use |
 | `barca run --batch` | new in 0.32.0 (RFC-0013): batched partitions; the override's forms may change after field use |
+| `barca get --ledger` | Compute locally against a shared ledger and store |
+| `barca run --ledger` | Compute locally against a shared ledger and store |
 | `barca get --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca get --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca get --local` | ignore the configured server and use local project state |
 | `barca run --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca run --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca run --local` | ignore the configured server and use local project state |
 | `barca status --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca status --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca status --local` | ignore the configured server and use local project state |
 | `barca list --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca list --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca list --local` | ignore the configured server and use local project state |
 | `barca history --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca history --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca history --local` | ignore the configured server and use local project state |
 | `barca stats --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca stats --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca stats --local` | ignore the configured server and use local project state |
 | `barca logs --server` | server mode is new (RFC-0007): how the server is chosen and the client's messages may change |
-| `barca logs --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca logs --local` | ignore the configured server and use local project state |
 | `barca sql --server` | new in 0.29.3: the views and barca's tables resolved from a server (GET /sql/views, GET /materializations) may change after field use; new in 0.44.0: a query naming only barca's tables is answered by the server (POST /sql/query), and which queries are sent there, its limits (5 seconds, 10000 rows and 4MB an answer, four queries at once) and its errors may change |
 | `barca sql --file` | new in 0.58.1 (#1220): the JSON document of a file of statements (statements, statements_total, failed, error), the line that names each statement's table and what a failing statement does to the rest may change after field use |
-| `barca sql --local` | server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) |
+| `barca sql --local` | ignore the configured server and use local project state |
 | `barca logs --follow` | new in 0.29.2: how the end of a followed run is reported may change after field use |
 <!-- END GENERATED experimental -->
 
@@ -155,8 +158,8 @@ stability; the row adds the keys and routes that go with it.
 | `barca plan` and its JSON | prints the planner's internal phase/stream layout, which changes with scheduling work (`reason` is an object, `{"type": "initial"}` or `{"type": "fan_in", "node_id": ...}`) |
 | `barca serve` and all its flags | the HTTP API and scheduler are young: opt-in project tokens, routes may change. Its run outcomes (`GET /runs/{run_id}`, `run_finished`) and inspection routes (`/list`, `/nodes`, `/history`, `/stats/{name}`, `/assets`) are the CLI's `--json` bodies, built by the same functions, and its errors are this envelope. The older trigger routes (`POST /run`, `/run/{target}`, `/get/{target}`, `DELETE /run/{run_id}`, `GET /status/{run_id}`, `/events/{run_id}`) are deprecated aliases with no scheduled removal; a removal migrates the Python `Client` first and lands as a breaking change in a minor release |
 | `get -o url`, `get --expires`, and `url` / `url_expires_at` in a `_barca_artifact` pointer | new (RFC-0011): signed HTTPS links to results in a cloud store. The URL's form is the cloud's own (SigV4, GCS V4, Azure SAS); `url_expires_at` is RFC 3339 UTC. `get -o url` with no cloud store, or an `--expires` over `7d`, is exit 2; a result missing from the store or credentials that cannot sign is exit 3 |
-| `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `evaluate`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences [Server Mode: a Shared Ledger and --server](/reference/server-mode/) lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server is the ledger of a local `get`/`run` (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `evaluate` does not use it (it runs on this machine unless `--server` is given); `--local` ignores it. How the server is chosen and the client's own messages may change |
-| The project socket: a `barca serve` running in the project is used by the commands typed there (`.barca/serve.sock`, `POST /gc`, `barca gc --server` / `--local`) | new in 0.46.0 (#1056). With a server running in the project and neither `--local` nor `--server`: `get` and `run` join its queue, `status`, `history`, `stats`, `logs`, `queue`, `pause`, `resume`, `pin`, `unpin` and `cancel` are answered by it, `sql` resolves from it, `gc` is run by it, `evaluate` is sent to it (`POST /evaluate`), and stderr says once `[barca] server .barca/serve.sock (this project's barca serve; --local runs on this machine)`. `--local` ignores it. No token is asked on the socket. `state restore` and `state reset` refuse while the server is up (exit 3). Which commands are routed, the socket's path, the announcement's wording, the 5-second answer limit and the `POST /gc` body may change after field use ([Server Mode: a Shared Ledger and --server](/reference/server-mode/)) |
+| `--server [<URL>]` and `--local` on `get`, `run`, `status`, `list`, `history`, `stats`, `logs`, `sql`, `queue`, `pause`, `resume`, `cancel`, `pin`, `unpin`, `gc`, `evaluate`, `doctor`; `BARCA_SERVER` and `[server] url` | server mode is new (RFC-0007). A `--server` command prints what the local command prints, with the differences [Server Mode: a Shared Ledger and --server](/reference/server-mode/) lists (the server's paths, `triggered_by: api`, lines the Python workers print themselves stay on the server). Without `--server`, a configured server executes `get`/`run` by default, provides the ledger for explicit `--ledger` runs (`POST /ledger/lookup`, `POST /ledger/runs`) and answers `status` (with `nodes[].local` and the `unsynced`/`not_in_ledger` state), `history`, `stats` and `logs`; `sql` resolves its views and barca's tables from it and runs the query here; `list` shows its deployed nodes and `evaluate` sends the supplied inputs to it; `--local` ignores it. How the server is chosen and the client's own messages may change |
+| Project socket (`--server=project`) | Explicitly route project commands over the owner-only socket. An unconfigured command runs here. An unavailable requested socket fails. See [Server Mode: a Shared Ledger and --server](/reference/server-mode/). |
 | `barca sql` with a server (`GET /sql/views`, `GET /materializations`) and the `barca` schema (`barca.runs`, `barca.materializations`, `barca.nodes`, `barca.schedules`, `barca.ticks`, `barca.queue`) | new in 0.29.3 (the last three in 0.44.1): the columns of barca's tables, the limit of rows read from a server and the wording of the notes may change after field use; the result JSON is `sql`'s |
 | `barca.resolutions` in `barca sql`, and `resolution_notes` in its JSON | new (#1387): the table's columns, how a query names the runs it reads (their ids as strings of the query), the keys of `resolution_notes`, the wording of the notes and of the usage errors, and that the table is read on this machine only may change after field use |
 | `barca sql` with a server, for a query that names only barca's tables (`POST /sql/query`) | new in 0.44.0: the server answers it instead of this machine. Which queries are sent to the server, its limits (5 seconds, 10000 rows and 4MB an answer, 100000 rows a table, four queries at once), the `notes` and the wording of its refusals may change; the result JSON is `sql`'s, a refusal is exit 2 with the standard envelope |
@@ -181,10 +184,10 @@ stability; the row adds the keys and routes that go with it.
 | `weight=` on `@asset`, `@task` and `@sensor`, `[execution] capacity`, `BARCA_CAPACITY`, `capacity` / `capacity_source` / `pool_size` / `weights` in `barca plan`, `capacity` and `steps[].weight` in `--dry-run`, the `capacity` doctor check | new in 0.29 (#436): how steps are admitted under the capacity, and whether a step waiting in `parallel()` counts, may change after field use |
 | `[execution] memory_budget`, `BARCA_MEMORY_BUDGET`, `[server] memory_budget`, `BARCA_SERVER_MEMORY_BUDGET`, `memory_budget` and `steps[].memory` (`{bytes, observations, source}`, present when the node has a recorded peak: on Linux every step, elsewhere only some) in `--dry-run`, the `[barca] <node> waits for memory: ...` stderr line, and `memory_budget`, `memory_budget_source`, `memory_in_use`, `runs[].memory_bytes`, `waiting[].memory_bytes` and `waiting[].waiting_for` of `capacity` in `GET /queue` | new in 0.52 (#1152, [Assets, Sensors and Inputs: Memory: estimates and a budget](/reference/assets/#memory-estimates-and-a-budget)): how the estimate is computed (how fast it falls), the default for a step with no estimate and how `parallel()` and batched calls are counted may change after field use |
 | `[execution] memory_default`, `BARCA_MEMORY_DEFAULT`, `memory_default` and `steps[].memory.source` = `default` (with `observations` 0) in `--dry-run`, and the `[barca] <node> waits for memory: no estimate, the default ...` stderr line | new after 0.64.1 (#1152, [Assets, Sensors and Inputs: A step that has never been measured](/reference/assets/#a-step-that-has-never-been-measured-memory_default)): whether the default stays one size for every step, and how it is counted for batched calls and `parallel()` branches, may change after field use |
-| `cutoff=` on `@asset`, the dry-run and status reason `cutoff_pending` | new in 0.31.0 (#628): what is hashed (the serialized bytes), where a `--refresh` cascade stops and how a dry run predicts the consumers may change after field use |
+| `cutoff=` on `@asset`, the dry-run and status reason `cutoff_pending` | only `cutoff=True` is accepted. Consumers always use the serialized output bytes. The dry-run description of pending work may evolve. |
 | `barca gc` and its JSON, `[cache] max_size`, `BARCA_CACHE_MAX_SIZE`, `[cache] metadata_max_size` and `BARCA_CACHE_METADATA_MAX_SIZE` (#1082), the `cache` key of `get`/`run` results, the step and status reason `evicted`, the `cache_size` doctor check | new in 0.25 (RFC-0012): the low watermark, the eviction order and the JSON shapes may change after field use |
 | packed results: `[cache] pack_small`, `BARCA_CACHE_PACK_SMALL`, `packs` in `barca gc`'s JSON, the `[barca] packed ...` stderr line, a recorded artifact place of the form `<pack>#<offset>+<length><ext>` in `status`, `history` and `barca.materializations`, and `.barca/sql-cache/unpacked/` | new in 0.57 (#1218, [Disk Use: Small results are packed](/reference/disk/#small-results-are-packed)), on by default from 0.59 (`pack_small = false` turns it off): which results are packed (the size, the formats, the count that starts a pass), the pack file's format, the keys of `packs` and where a packed result is written out may change after field use. With an artifact store (new in 0.60) it packs this machine's confirmed local copies; recorded paths stay the store's objects, and whether packs become store objects may change |
-| dataset sinks: `@sink("prefix/")`, its `partition_by=` and `rows_per_file=`, the `_barca_sink.json` marker, the deletion of removed keys and the size warnings | new in 0.30.0 (#621): the marker's keys, the warning thresholds and how a key is swapped in on an object store may change after field use |
+| dataset sinks: `sink("prefix/", asset=report)`, its `partition_by=` and `rows_per_file=`, the `_barca_sink.json` marker, the deletion of removed keys and the size warnings | new in 0.30.0 (#621): the marker's keys, the warning thresholds and how a key is swapped in on an object store may change after field use |
 | `require_env` in `barca.toml`, `BARCA_REQUIRE_ENV` and the `[barca] note: no --env given, ...` line | new in 0.31 (#627): which commands count as touching an environment, and when the note is printed, may change after field use |
 | `@asset(deterministic=False)` | new in 0.31 (#627): may be extended to other decorators |
 | `max_rss_bytes` and `median_max_rss_bytes` in `barca stats`, `steps[].max_rss_bytes` and `steps[].output_tail` in `barca history RUN_ID` | new in 0.31 (#627): what the peak covers (the worker's baseline is included) and how many lines the tail keeps may change |
@@ -246,8 +249,8 @@ own row above.
 - `barca state reset`: graduates in 0.40.0. Shipped since 0.28.0; its JSON
   `{database, moved_to, moved, undo}` is unchanged since 0.28.0 and pinned by
   `python/tests/test_state_reset.py`. `POST /state/reset` stays with `serve`.
-- `barca graph`: experimental local JSON graph execution. `--plan` uses the plan schema,
-  and execution uses the single- or multi-target run schema. See [barca graph](/reference/cli/graph/).
+- `barca graph`: experimental JSON graph execution. `--submit[=URL]` sends the document to `POST /dynamic` and prints the JSON receipt (`graph_id` and `revision` strings, `nodes` count). `--plan` uses the plan schema,
+  and execution uses the single- or multi-target run schema. SQL-only graphs return Parquet artifact metadata for every listed key. See [barca graph](/reference/cli/graph/).
 - `barca evaluate`: experimental, new (#1434). Partitioned nodes, named evaluations, a token
   scope and binary values are undecided (`specs/behavior/evaluate.md`, "Open questions and
   gaps"). See [barca evaluate](/reference/cli/evaluate/).
@@ -283,7 +286,7 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca get` | `[<ARGS>...]` | stable | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run` | `<ARGS>...` | stable | Run a task and its dependencies; the task runs every time |
 | `barca evaluate` | `[<ARGS>...]` | experimental: new (#1434): the command, its flags, its JSON, the scratch directory, `POST /evaluate` and `[server] given` may change after field use | Return what assets would be for values given in place of other assets (experimental) |
-| `barca graph` | `<SOURCE> <TARGET>...` | experimental: local graph document syntax and execution capabilities may evolve | Plan or run a local graph document (experimental) |
+| `barca graph` | `<SOURCE> [<TARGET>...]` | experimental: graph document syntax and execution capabilities may evolve | Plan, run or submit a graph document (experimental) |
 | `barca plan` | `[<FILES>...]` | experimental: prints the planner's internal phase/stream layout, which changes with scheduling work | Parse source files and emit the execution plan as JSON |
 | `barca doctor` | `[<FILES>...]` | experimental: new prerequisite report; check names and provider-specific data may evolve | Diagnose project prerequisites without running pipeline steps |
 | `barca logs` | `[<RUN_ID>]` | stable | Read a run's recorded step output (stdout and stderr), without progress messages |
@@ -295,8 +298,8 @@ as `barca state restore --examples`. Detailed semantics live in `barca docs <top
 | `barca serve` | `[<FILES>...]` | experimental: the HTTP API and scheduler are young: opt-in project tokens, routes may change; the older trigger routes remain deprecated aliases for Python Client compatibility, with no scheduled removal; a removal migrates Client first and lands in a minor release; runs share identical in-flight asset steps (new in 0.39.4, #654), with cancellation survival still open | Manage runs, schedules and results on a server |
 | `barca cancel` | `<RUN_ID>` | experimental: Cancel a queued or running server run; the response follows DELETE /runs/{id} | Cancel a queued or running server run |
 | `barca queue` | `[<ACTION>]` | experimental: new in 0.29.4: the run queue's JSON shape, its table and the pause's scope may change after field use | Show a barca server's run queue, or pause or resume it (experimental) |
-| `barca pause` | `[<TARGET>]` | experimental: new in 0.41: pausing assets for scheduled runs; the JSON shape, the table and what a pause covers may change after field use | Pause assets on a barca server: scheduled runs skip them until resumed (experimental) |
-| `barca resume` | `[<TARGET>]` | experimental: new in 0.41: resuming paused assets; the JSON shape and the table may change after field use | Resume paused assets on a barca server (experimental) |
+| `barca pause` | `[<TARGET>]` | experimental: new in 0.41: pausing assets for scheduled runs; the JSON shape, the table and what a pause covers may change after field use | Pause a graph, asset, sink or schedule on a barca server (experimental) |
+| `barca resume` | `[<TARGET>]` | experimental: new in 0.41: resuming paused assets; the JSON shape and the table may change after field use | Resume a graph, asset, sink or schedule on a barca server (experimental) |
 | `barca list` | `[<FILES>...]` | stable | List all discovered definitions (assets, tasks, sensors) with their deps |
 | `barca status` | `[<ARGS>...]` | stable | Show every node's cache state, last materialization and artifact shape (read-only) |
 | `barca sql` | `[<QUERY>] [<FILES>...]` | experimental: new in 0.13: the view naming and the JSON result shape may change after field use | Query cached results with SQL (DuckDB) — each asset is a named view |
@@ -365,6 +368,7 @@ default, and any aliases.
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
+| `--ledger` | - | default `false` | experimental: Compute locally against a shared ledger and store | Compute here using the configured server's shared ledger (experimental) |
 | `--cached-only` | `store\|local` | - | experimental: new in 0.47: completed-result reads and per-key outcome shapes may evolve | Read completed results without execution; local excludes every store call |
 | `<ARGS>...` | - | - | stable | Target(s), then optional files/directories; omit files to discover the project |
 | `-o, --output` | `path\|value\|url\|json\|pretty` | - | stable | Choose the result output mode (see possible values) |
@@ -374,28 +378,29 @@ default, and any aliases.
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
 | `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): when the flag is required, the error that names it and `partition_selection.upstream_nodes` may change after field use; a server takes it when `capabilities.with_upstream` of its `GET /health` says so | With --partition and a target: also run what the selected keys read whole (a fan-in above the target). Experimental |
 | `--batch` | `[NODE=]none\|all\|N` | - | experimental: new in 0.32.0 (RFC-0013): batched partitions; the override's forms and the dry run's batch object may change after field use | Override declared batching: none, all, N or NODE=N (experimental) |
-| `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
-| `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
+| `--refresh` | comma-separated names | - | stable | Recompute named assets or keys and check downstream inputs: --refresh a,b |
+| `--no-cascade` | - | default `false` | stable | Compatibility flag. Readers always check upstream bytes |
 | `--refresh-all` | - | default `false` | stable | Recompute every asset needed by the target |
 | `--dry-run` | - | default `false` | stable | Preview cached and planned work; execute nothing and record no run |
 | `--poll-sensors` | - | default `false` | experimental: new in 0.59 (#1160): which sensors a dry run evaluates, the `sensors` object and how a failed sensor is reported may change after field use | With --dry-run: run the sensors and predict with their values; record nothing (experimental) |
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
+| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Choose sink publication: off, local:<dir> or declared (experimental) |
 | `--allow-paused` | - | default `false` | experimental: new in 0.41: runs a paused target by hand; which requests need it may change after field use | Run a target even though it is paused (experimental) |
 | `--queue` | `next\|last\|first` | - | experimental: new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use; `first` (#1434), the setting that allows it and its headroom are newer still | On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca run
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
+| `--ledger` | - | default `false` | experimental: Compute locally against a shared ledger and store | Compute here using the configured server's shared ledger (experimental) |
 | `<ARGS>...` | - | required | stable | Target(s), then optional files/directories; omit files to discover the project |
-| `--refresh` | comma-separated names | - | stable | Recompute assets or selected keys and their dependents: --refresh a,b |
-| `--no-cascade` | - | default `false` | stable | Refresh only named assets; cached downstream results may be outdated |
+| `--refresh` | comma-separated names | - | stable | Recompute named assets or keys and check downstream inputs: --refresh a,b |
+| `--no-cascade` | - | default `false` | stable | Compatibility flag. Readers always check upstream bytes |
 | `--refresh-all` | - | default `false` | stable | Recompute every asset needed by the target |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | stable | Select keys: dimension values or JSON exact-key list; collect() fan-ins are skipped |
 | `--with-upstream` | - | default `false` | experimental: new after 0.63.9 (#1390): as `get --with-upstream` | With --partition: also run what the selected keys read whole (a fan-in above the target). Experimental |
@@ -408,11 +413,11 @@ default, and any aliases.
 | `--agent` | - | default `false` | stable | Print plain structured progress on stderr |
 | `--fields` | comma-separated: `id`, `kind`, `action`, `status`, `reason`, `detail`, `changed`, `run_hash`, `artifact`, `warning`, `artifact_mismatch`, `bytes_changed`, `elapsed_seconds`, `attempts`, `import_seconds`, `sink_seconds`, `partitions`, `env`, `undeclared_env`, `weight`, `batch`, `batch_execution` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Write no @sink (off) or all under a directory (local:<dir>) (experimental) |
+| `--sinks` | `off\|local:<dir>\|declared` | - | experimental: new in 0.64.0 (#1389): the values, how a declared target maps under the directory and what a redirected run records may change after field use | Choose sink publication: off, local:<dir> or declared (experimental) |
 | `--allow-paused` | - | default `false` | experimental: new in 0.41: runs a paused target by hand; which requests need it may change after field use | Run a target even though it is paused (experimental) |
 | `--queue` | `next\|last\|first` | - | experimental: new in 0.46.0: a place in a server's run queue; the values, what `last` is ordered with and where it shows may change after field use; `first` (#1434), the setting that allows it and its headroom are newer still | On a server, join its run queue `next` (default), `last` (behind scheduled runs) or `first` (ahead of all, if the server allows it) (experimental) |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca evaluate
@@ -420,14 +425,14 @@ default, and any aliases.
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
 | `<ARGS>...` | - | - | experimental (with the command) | Target asset(s), then optional files/directories; omit files to discover the project |
-| `--given` | `NODE=VALUE` | required | experimental (with the command) | Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable |
+| `--given` | `NODE=VALUE` | required | experimental (with the command) | Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable |
 | `--json` | - | default `false` | experimental (with the command) | Accepted for symmetry with the other commands: the output is always JSON |
 | `--pretty` | - | default `false` | experimental (with the command) | Accepted for symmetry with the other commands: the output is always pretty-printed JSON (there is no table form) |
-| `--env` | `ENV` | - | experimental (with the command) | Read the other inputs from this environment's results |
+| `--env` | `ENV` | - | experimental (with the command) | Use this environment's evaluation scratch space |
 | `--timeout` | `SECONDS` | - | experimental (with the command) | Cancel the evaluation and fail (exit 3) after this many seconds (default: 60) |
 | `--queue` | `next\|last\|first` | - | experimental (with the command) | On a server, join its run queue `next` (default) or `first` (if the server allows it); `last` is refused |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca graph
@@ -435,7 +440,8 @@ default, and any aliases.
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
 | `<SOURCE>` | - | required | experimental (with the command) | JSON graph file, or - to read stdin |
-| `<TARGET>...` | - | required | experimental (with the command) | Target node IDs or unambiguous names |
+| `<TARGET>...` | - | - | experimental (with the command) | Target node IDs or unambiguous names |
+| `--submit` | `URL` | - | experimental: submit a document to POST /dynamic without running it | Replace a submitted graph on a server (configured or named URL), without running it |
 | `--partition` | `KEY=VALUE[,VALUE]\|JSON` | - | experimental (with the command) | Select partition keys in the target cones |
 | `--plan` | - | default `false` | experimental (with the command) | Print the execution plan without running or recording anything |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
@@ -458,7 +464,7 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
+| `--server` | `URL` | - | experimental (with the command) | Check a server by URL or configuration |
 | `--local` | - | default `false` | experimental (with the command) | Use independent local state; ignore the configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
@@ -474,8 +480,8 @@ default, and any aliases.
 | `--json` | - | default `false` | stable | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca history
@@ -500,8 +506,8 @@ default, and any aliases.
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--fields` | comma-separated: `run_id`, `command`, `files`, `target`, `job`, `status`, `steps_total`, `steps_executed`, `steps_cached`, `attempts`, `started_at`, `finished_at`, `elapsed_seconds`, `triggered_by`, `scheduled_at`, `schedule_id`, `client_run_id`, `failure`, `failed_node`, `error`, `principal`, `trigger_reason`, `cancellation`, `sinks_mode`, `line`, `now` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca gc
@@ -513,8 +519,8 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca stats
@@ -527,8 +533,8 @@ default, and any aliases.
 | `--pretty` | - | default `false` | stable | Emit human-readable output (the default when stdout is a terminal) |
 | `--fields` | comma-separated: `elapsed_seconds`, `status`, `created_at`, `error_message`, `attempts`, `run_id`, `cpu_seconds`, `max_rss_bytes`, `rows`, `empty_keys`, `keys`, `failed_keys` | - | stable | Select JSON fields as a comma-separated list; implies --json |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca pin
@@ -546,8 +552,8 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca unpin
@@ -559,8 +565,8 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca serve
@@ -590,8 +596,8 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Check the server's environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca queue
@@ -602,15 +608,15 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca pause
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
-| `<TARGET>` | - | - | experimental (with the command) | Node or file.py to pause; omit to list paused nodes and schedules |
+| `<TARGET>` | - | - | experimental (with the command) | Node, file.py, sink=PATH or '*' for the whole graph; omit to list pauses |
 | `--downstream` | - | default `false` | experimental (with the command) | Also pause every node downstream of the target |
 | `--dry-run` | - | default `false` | experimental (with the command) | Pause nothing; print what the pause would cover |
 | `--schedule` | `NODE` | - | experimental (with the command) | Pause the schedule of this scheduled node instead of nodes |
@@ -618,23 +624,23 @@ default, and any aliases.
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca resume
 
 | Argument | Value | Notes | Stability | Description |
 |---|---|---|---|---|
-| `<TARGET>` | - | - | experimental (with the command) | Node or file.py to resume |
+| `<TARGET>` | - | - | experimental (with the command) | Node, file.py, sink=PATH or '*' for the whole graph |
 | `--schedule` | `NODE` | - | experimental (with the command) | Resume the schedule of this scheduled node instead of nodes |
 | `--downstream` | - | default `false` | experimental (with the command) | Also resume the nodes below the target that its pause holds |
 | `--all` | - | default `false` | experimental (with the command) | Resume every paused node |
 | `--json` | - | default `false` | experimental (with the command) | Emit JSON on stdout (the default when stdout is not a terminal) |
 | `--pretty` | - | default `false` | experimental (with the command) | Emit human-readable output (the default when stdout is a terminal) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental (with the command) | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental (with the command) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental (with the command) | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental (with the command) | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca list
@@ -648,8 +654,8 @@ default, and any aliases.
 | `-l, --limit` | `LIMIT` | - | stable | Maximum nodes, in topological order (default: every node in JSON, 100 in a human table) |
 | `--all` | - | default `false` | stable | Show every node (no limit) |
 | `--fields` | comma-separated: `id`, `kind`, `freshness`, `schedule`, `inputs`, `env`, `next_fire`, `file`, `line` | - | stable | Select JSON fields as a comma-separated list; implies --json |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca status
@@ -682,8 +688,8 @@ default, and any aliases.
 | `--grid` | - | default `false` | experimental: new in 0.44.0 (#990): a partitioned node's keys; the JSON shape, the table, the key states told apart and the grid's per-key columns may change after field use | Experimental: print one partitioned target's keys as a grid of states |
 | `--key` | `KEY` | - | experimental: new in 0.44.0 (#990): a partitioned node's keys; the JSON shape, the table, the key states told apart and the grid's per-key columns may change after field use | Experimental: show one key (day=2026-01-01,region=apac) of one partitioned target |
 | `--env` | `ENV` | - | stable | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: server mode is new (RFC-0007): how the server is chosen and the client's messages may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | stable | Show all command examples without running anything |
 
 #### barca sql
@@ -698,8 +704,8 @@ default, and any aliases.
 | `-l, --limit` | `LIMIT` | default `100` | experimental (with the command) | Maximum number of rows to return |
 | `--all` | - | default `false` | experimental (with the command) | Return every row (no limit) |
 | `--env` | `ENV` | - | experimental (with the command) | Use a separate cache and history for this environment |
-| `--server` | `URL` | - | experimental: new in 0.29.3: the views and barca's tables resolved from a server (GET /sql/views, GET /materializations) may change after field use; new in 0.44.0: a query naming only barca's tables is answered by the server (POST /sql/query), and which queries are sent there, its limits (5 seconds, 10000 rows and 4MB an answer, four queries at once) and its errors may change | Use a server (URL or configured); get/run execute its deployed code |
-| `--local` | - | default `false` | experimental: server mode is new (RFC-0007): ignores the configured server (its ledger, the answers of status, history, stats and logs, and the views of sql) and, new in 0.46.0, a barca serve running in this project (its socket, .barca/serve.sock) | Run on this machine; ignore a configured server and this project's barca serve |
+| `--server` | `URL` | - | experimental: new in 0.29.3: the views and barca's tables resolved from a server (GET /sql/views, GET /materializations) may change after field use; new in 0.44.0: a query naming only barca's tables is answered by the server (POST /sql/query), and which queries are sent there, its limits (5 seconds, 10000 rows and 4MB an answer, four queries at once) and its errors may change | Select a server by URL, configuration or --server=project where supported |
+| `--local` | - | default `false` | experimental: ignore the configured server and use local project state | Run on this machine and ignore a configured server |
 | `--examples` | - | - | experimental (with the command) | Show all command examples without running anything |
 
 #### barca state
@@ -858,7 +864,7 @@ value of its first key only.
 | `BARCA_CACHE_MAX_SIZE` | size limit for `.barca/` (`[cache] max_size`): `20GB`, `500MB`, `20GiB`, bytes, `10%` of the filesystem or `off`; default 10% of the filesystem; an invalid value is a usage error (exit 2) | experimental |
 | `BARCA_CACHE_PACK_SMALL` | whether the small results of a partitioned asset's keys are packed into pack files (`[cache] pack_small`): `true` or `false` (also `1`/`0`, `on`/`off`, `yes`/`no`); default `true` (from 0.59; `false` in 0.57 and 0.58); anything else is a usage error (exit 2) ([Disk Use: Small results are packed](/reference/disk/#small-results-are-packed)) | experimental |
 | `BARCA_CACHE_METADATA_MAX_SIZE` | the metadata database's share of the size limit (`[cache] metadata_max_size`): the values of `BARCA_CACHE_MAX_SIZE`; default 10% of the limit, at most 1 GiB; `off`: no share, never trimmed for its size; an invalid value is a usage error (exit 2) ([Disk Use](/reference/disk/)) | experimental |
-| `BARCA_SINKS` | what this run does with every `@sink`: `off` writes none, `local:<dir>` writes each under `<dir>` and never to its declared destination, `declared` (or unset, or empty) writes them as declared. Beats `sinks` under `[env.<name>]` in `barca.toml`; `--sinks` of `get` and `run` beats both. Anything else is a usage error (exit 2), and so is a value other than `declared` with `--server`. Barca sets it, resolved, for its workers and sink helpers, which refuse a sink write outside it ([Sinks](/reference/sinks/)) | experimental |
+| `BARCA_SINKS` | what this run does with every `sink`: `off` writes none, `local:<dir>` writes each under `<dir>` and never to its declared destination, `declared` publishes to declared paths. With no setting, local `get` defaults to `off`, servers and `run` to `declared`. Beats `sinks` under `[env.<name>]` in `barca.toml`; `--sinks` of `get` and `run` beats both. Anything else is a usage error (exit 2), and so is a value other than `declared` with `--server`. Barca sets it, resolved, for its workers and sink helpers, which refuse a sink write outside it ([Sinks](/reference/sinks/)) | experimental |
 | `BARCA_SINK_STAGING_MAX_SIZE` | how many bytes of prepared sinks may wait on local disk to be published before a step publishes its own inside its slot (`[execution] sink_staging_max_size`): the values of `BARCA_CACHE_MAX_SIZE`, `off` for no limit; default 8 GiB; an invalid value is a usage error (exit 2) ([Sinks](/reference/sinks/)) | experimental |
 | `BARCA_CAPACITY` | the most the `weight=` of the steps running at once may add up to (beats `[execution] capacity` in `barca.toml`; default: the pool size); a whole number of at least 1, anything else is a usage error (exit 2) | experimental |
 | `BARCA_PROCESS_MEMORY_BUDGET` | soft process RSS threshold for spilling completed references and dropping worker caches. Overrides `[execution] process_memory_budget`. Accepts a byte count, a size such as `2GB`, or `off`. Defaults to `2GB` ([Assets, Sensors and Inputs](/reference/assets/)). | experimental |
@@ -930,7 +936,7 @@ Each error `kind` has exactly one exit code (stable):
 | 130 | `cancelled` | stable |
 <!-- END GENERATED exit-codes -->
 
-`step_failed`: one of your steps raised (fix the code), or one of its `@sink`s could not be prepared (a value its format cannot hold; the error is a `SinkError` naming the sink). A sink whose destination refuses it is not a failure: the run exits 0 with a `sinks` object (0.48.0; see "get and run: sinks that were not published"). `usage`: bad arguments, unknown target,
+`step_failed`: one of your steps raised (fix the code), or one of its `sink`s could not be prepared (a value its format cannot hold; the error is a `SinkError` naming the sink). A sink whose destination refuses it is not a failure: the run exits 0 with a `sinks` object (0.48.0; see "get and run: sinks that were not published"). `usage`: bad arguments, unknown target,
 task/asset misuse, a `.py` file that does not parse, a decorator called with an argument it does
 not define (`@asset(after=x)`, `input=` for `inputs=`, `@asset(**options)`; [Assets, Sensors and Inputs](/reference/assets/),
 "Accepted arguments"), or with a value barca cannot read from the source (`tags=TAGS`,
@@ -1133,6 +1139,8 @@ may grow.
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1215,6 +1223,8 @@ avoid depending on CI machine speed. [barca status](/reference/cli/status/) expl
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1240,7 +1250,7 @@ avoid depending on CI machine speed. [barca status](/reference/cli/status/) expl
 | `warnings` | array | always |
 <!-- END GENERATED schema get_timing_retry -->
 
-A step whose asset declares `@sink`s adds `sink_seconds` (stable, 0.45.0): the seconds its sinks
+A step whose asset declares `sink`s adds `sink_seconds` (stable, 0.45.0): the seconds its sinks
 took to write, summed over the keys that ran. They are written after the step's own work and are
 not part of its `elapsed_seconds`, which stays the time of the step itself; a step's time with its
 sinks is the sum of the two. Cached steps, dry runs and steps without sinks omit it. `barca history
@@ -1428,6 +1438,8 @@ objects):
 | `final_output` | `<user value>` | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1464,6 +1476,8 @@ A parquet or pickle artifact has the same pointer as a json one:
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1507,6 +1521,8 @@ A partitioned step carries `partitions` (counted in keys; `will_run_keys` lists 
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1552,6 +1568,8 @@ partition key, each a pointer (past 1000 keys, the `_barca_partitions` summary a
 | `final_output.<key>._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1596,6 +1614,8 @@ With `--partition k=a -o value --json`, only the selected keys, each its value:
 | `partition_selection.skipped_nodes` | array | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1646,6 +1666,8 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `partition_selection.skipped_nodes[]` | string | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1693,6 +1715,8 @@ and the skipped fan-in in `steps` and `skipped_nodes` (the dry run has the same 
 | `partition_selection.selection.k[]` | string | always |
 | `partition_selection.skipped_nodes` | array | always |
 | `partition_selection.skipped_nodes[]` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -1746,6 +1770,8 @@ fan-in and the node it collects). The key is absent when there are none. The run
 | `partition_selection.upstream_nodes[]` | string | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -1796,6 +1822,8 @@ and its dry run:
 | `partition_selection.skipped_nodes` | array | always |
 | `partition_selection.upstream_nodes` | array | always |
 | `partition_selection.upstream_nodes[]` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -1809,7 +1837,6 @@ and its dry run:
 | `steps[].partitions.will_run_keys` | array | always |
 | `steps[].partitions.will_run_keys[]` | string | always |
 | `steps[].reason` | string | always |
-| `steps[].run_hash` | string | sometimes |
 | `summary` | object | always |
 | `summary.cached` | integer | always |
 | `summary.unknown` | integer | always |
@@ -2077,6 +2104,8 @@ entries:
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -2173,7 +2202,7 @@ A run of `barca serve` has two more (0.51.2, #951), absent for a run no server h
 
 ### get and run: sinks that were not published
 
-A run whose steps all succeeded and that could not publish one of their `@sink`s (#1006) is a
+A run whose steps all succeeded and that could not publish one of their `sink`s (#1006) is a
 success: exit 0, the usual result, one `[barca] warning: <n> sink(s) not published (<step> ->
 <sink>, ...): <why>; ...` line on stderr, and a `sinks` object (experimental, new in 0.48.0: its
 keys may change after field use). `sinks.owed` counts the sinks, `sinks.error` is the first
@@ -2228,10 +2257,10 @@ be prepared still does ([Sinks](/reference/sinks/)).
 
 `--sinks off` and `--sinks local:<dir>` of `get` and `run`, `BARCA_SINKS` and `sinks` under
 `[env.<name>]` in `barca.toml` (experimental, new in 0.64.0, #1389) decide what a run on this
-machine does with every `@sink`: write none, or write each under `<dir>` and never to its
-declared destination. The flag beats the variable, which beats the file; `declared` is the
-default and overrides a lower setting. Such a run prints one `[barca] sinks: <off|redirected to
-<dir>/> for this run (<--sinks|BARCA_SINKS|sinks in barca.toml>); no @sink writes its declared
+machine does with every `sink`: write none, or write each under `<dir>` and never to its
+declared destination. The flag beats the variable, which beats the file. Local `get` defaults to
+`off`. A server and `run` default to `declared`. Such a run prints one `[barca] sinks: <off|redirected to
+<dir>/> for this run (<the default|--sinks|BARCA_SINKS|sinks in barca.toml>); no sink writes its declared
 destination` line on stderr and adds `sinks_mode` to its JSON: `mode` is `off` or `local`, and
 `dir` is the absolute directory of `local`. The object is absent when sinks are written as
 declared. `history --json` has the same object on each such run and in `history RUN_ID --json`,
@@ -2332,6 +2361,8 @@ same `sinks_mode`, and nothing is written):
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -2541,6 +2572,8 @@ same `sinks_mode`, and nothing is written):
 | `capacity` | integer | always |
 | `command` | string | always |
 | `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2589,6 +2622,8 @@ failed, and the exit code is then 1. Steps skipped because an upstream failed ha
 | `elapsed_seconds` | number | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -2673,7 +2708,7 @@ would happen. `partitions(<expression>)` may evaluate Python while resolving key
 `cached`, `run`, `partial` or `unknown` (in place of `status`). An `unknown` step has `reason`
 `partitions_unknown` (dynamic partitions whose source has not run), `sensor_output_unknown` (it,
 or a step upstream of it, reads a sensor with no recorded output) or `cutoff_pending` (it, or a
-step upstream of it, reads an `@asset(cutoff=True)` that would run, so whether it runs depends on
+step upstream of it, reads an asset that would run, so whether it runs depends on
 the bytes that asset writes; experimental). A step that reads a sensor is
 predicted from the sensor's last recorded output, and `detail` says so. `up_to_date` is `true`
 when no asset or task would run and nothing is `unknown` (sensors, which always run, do not
@@ -2688,16 +2723,16 @@ document has `target` (a name, or `null` for a whole file):
 | `capacity` | integer | always |
 | `command` | string | always |
 | `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
 | `steps[].detail` | string | always |
-| `steps[].env` | object | sometimes |
-| `steps[].env.<name>` | null \| string | always |
 | `steps[].id` | string | always |
 | `steps[].kind` | string | always |
 | `steps[].reason` | string | always |
-| `steps[].run_hash` | string | always |
+| `steps[].run_hash` | string | sometimes |
 | `summary` | object | always |
 | `summary.cached` | integer | always |
 | `summary.unknown` | integer | always |
@@ -2774,6 +2809,8 @@ sensor). A dry run answered by a server has `values: "recorded"`: it starts no p
 | `sensors.nodes[].observed_at` | string | always |
 | `sensors.nodes[].value` | string | always |
 | `sensors.values` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2820,6 +2857,8 @@ envelope naming the sensor. With a server the flag is a usage error (exit 2).
 | `sensors.nodes[].value` | string | always |
 | `sensors.seconds` | number | always |
 | `sensors.values` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
@@ -2900,11 +2939,12 @@ Truncated (`--limit 1`):
 <!-- END GENERATED schema list_truncated -->
 
 `nodes[].kind` is `asset`, `task` or `sensor`; `nodes[].freshness` is `always`, `manual` or
-`schedule`, lowercase like `kind`. A scheduled node also has `schedule` (the cron expression) and
-`next_fire` (string, `YYYY-MM-DD HH:MM:SS`): the next match of the cron expression in the local
-time of the machine `list` runs on. `list` talks to no server, so the value does not follow a
-server's `--timezone`; `GET /schedule` on the running server does ([Scheduling With Cron](/scheduling/)).
-`list` reads no state, so it takes no `--env`.
+`schedule`, lowercase like `kind`. All three kinds default to `always`. A scheduled node
+also has `schedule` (the cron expression) and `next_fire` (string, `YYYY-MM-DD HH:MM:SS`).
+The next match uses the local time of the machine serving the list. A configured server
+returns its deployed nodes by default. Use `--local` for this machine’s files.
+For times in the server’s configured `--timezone`, use `GET /schedule`
+([Scheduling With Cron](/scheduling/)). `list` takes no `--env`.
 
 ### sql (experimental)
 
@@ -4034,7 +4074,7 @@ After `total`'s input `numbers` changed its code, `barca status pipeline.py --js
 | `nodes[].cache.changed[]` | string | always |
 | `nodes[].cache.detail` | string | always |
 | `nodes[].cache.reason` | string | always |
-| `nodes[].cache.run_hash` | string | always |
+| `nodes[].cache.run_hash` | string | sometimes |
 | `nodes[].cache.state` | string | always |
 | `nodes[].cause` | string | always |
 | `nodes[].env` | array | always |
@@ -4074,7 +4114,7 @@ After `total`'s input `numbers` changed its code, `barca status pipeline.py --js
 | `nodes[].shape.rows` | integer | sometimes |
 | `nodes[].shape.type` | string | always |
 | `nodes[].signals` | array | always |
-| `nodes[].stale_since` | string | always |
+| `nodes[].stale_since` | null \| string | always |
 | `nodes[].typical_run_seconds` | null \| number | always |
 | `rollup` | object | always |
 | `rollup.also_in` | array | always |
@@ -4185,16 +4225,18 @@ and `barca get total pipeline.py --dry-run --json`:
 | `capacity` | integer | always |
 | `command` | string | always |
 | `dry_run` | boolean | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
 | `steps[].action` | string | always |
-| `steps[].changed` | array | always |
+| `steps[].changed` | array | sometimes |
 | `steps[].changed[]` | string | always |
 | `steps[].detail` | string | always |
 | `steps[].id` | string | always |
 | `steps[].kind` | string | always |
 | `steps[].reason` | string | always |
-| `steps[].run_hash` | string | always |
+| `steps[].run_hash` | string | sometimes |
 | `summary` | object | always |
 | `summary.cached` | integer | always |
 | `summary.unknown` | integer | always |
@@ -5013,6 +5055,10 @@ See [Disk Use](/reference/disk/) for the reason codes, safety restrictions and s
 
 ### get and run: over the cache size limit (experimental)
 
+Automatic cleanup keeps the latest result for each `partitions_from` key when
+there is no store copy, even if the source no longer lists that key. Explicit
+`barca gc` follows the selected size limit and can evict these results.
+
 <!-- BEGIN GENERATED schema get_cache_evicted -->
 | Key | Type | Present |
 |---|---|---|
@@ -5029,6 +5075,8 @@ See [Disk Use](/reference/disk/) for the reason codes, safety restrictions and s
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |
@@ -5154,6 +5202,7 @@ stderr. These keys are experimental (0.29, #436).
 | `phases` | array | always |
 | `phases[]` | object | always |
 | `phases[].reason` | object | always |
+| `phases[].reason.node_id` | string | sometimes |
 | `phases[].reason.type` | string | always |
 | `phases[].streams` | array | always |
 | `phases[].streams[]` | object | always |
@@ -5207,13 +5256,16 @@ stderr. These keys are experimental (0.29, #436).
 | `weights` | object | always |
 <!-- END GENERATED schema graph_plan -->
 
+A server accepts `sink=PATH` to hold writes to a declared sink and `*` as the target of `pause` and `resume` for a whole-graph pause.
+A paused graph serves existing asset values on `get`. Shell users should quote the wildcard.
+
 ### evaluate (experimental)
 
 `barca evaluate TARGET... --given NODE=VALUE` prints one JSON document on stdout, on this
 machine and from a server, always pretty-printed. `values` and `targets` are keyed by target as
 typed, in the order asked. `values` holds only the targets that succeeded; a target's value is
 what `get -o value` prints for it. `steps_executed` does not count a step served from the
-evaluation scratch. A refusal prints nothing on stdout and the `usage` envelope on stderr
+evaluation scratch. Supply every input outside the computed slice, even if already cached or pinned. A refusal prints nothing on stdout and the `usage` envelope on stderr
 (exit 2); the timeout is `infra` (exit 3). See [barca evaluate](/reference/cli/evaluate/).
 
 <!-- BEGIN GENERATED schema evaluate -->
@@ -5347,7 +5399,7 @@ set, in the order a step goes through them:
 | `user_code` | the step's own code: importing its module, calling its function, checking what it returned (a sensor's change signal, a `partitions_from` source's keys) | your code's frames (barca's removed), or `null` |
 | `split_output` | barca dividing a batched call's result into its keys (a key with no result included) | every frame |
 | `write_output` | barca writing the result to its artifact (an unpicklable return value included) | every frame |
-| `sink` | barca preparing the step's `@sink` files (publishing them happens after the step and fails nothing) | every frame |
+| `sink` | barca preparing the step's `sink` files (publishing them happens after the step and fails nothing) | every frame |
 
 `phase` is `null` when no worker reported one: a worker that died (`worker for ... exited with
 ...`), a step barca failed without running it (its `partitions_from` source could not be read).
@@ -5481,6 +5533,8 @@ runs) prints the same warning and sets the same flag. Server-post semantics rema
 | `final_output._barca_artifact.size_bytes` | integer | always |
 | `phases` | integer | always |
 | `run_id` | string | always |
+| `sinks_mode` | object | always |
+| `sinks_mode.mode` | string | always |
 | `status` | string | always |
 | `steps` | array | always |
 | `steps[]` | object | always |

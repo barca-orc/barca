@@ -492,7 +492,98 @@ fn log_schedule(jobs: &[ScheduledJob], zone: &Zone) {
 /// enabled; runs for the lifetime of the server.
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     state.scheduling.progress.start();
-    tokio::spawn(supervise(state, run_scheduler))
+    tokio::spawn(async move {
+        tokio::join!(
+            supervise(state.clone(), run_scheduler),
+            refresh_loop(&state)
+        );
+    })
+}
+
+// The default pass has no catch-up cursor. It observes current inputs once,
+// regardless of how long the server was down. Explicit schedules own their cones.
+async fn refresh_loop(state: &AppState) {
+    loop {
+        tokio::select! {
+            _ = state.lifecycle.draining.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+        }
+        if let Err(error) = refresh_once(state).await {
+            barca_service::errln!("[barca] automatic refresh: {error}");
+        }
+    }
+}
+
+fn refresh_targets(dag: &barca_service::dag::Dag) -> Vec<String> {
+    use barca_service::Freshness;
+    let scheduled = dag
+        .graph
+        .node_weights()
+        .filter(|n| matches!(n.decl.freshness, Freshness::Schedule(_)))
+        .map(|n| n.id.as_str());
+    let owned = barca_service::freshness::tick_reach(dag, scheduled);
+    dag.topo_order()
+        .into_iter()
+        .filter(|id| {
+            !owned.contains_key(*id)
+                && dag.get_node(id).is_some_and(|n| {
+                    n.kind() == NodeKind::Asset && matches!(n.decl.freshness, Freshness::Always)
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn refresh_once(state: &AppState) -> Result<(), String> {
+    let graph = state
+        .reads
+        .sources
+        .loaded_graph()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut targets = refresh_targets(&graph.dag);
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let path = &state.config.resolved.db_path;
+    // An idle cron scheduler has not opened metadata yet. A read of
+    // running rows must not be the operation that creates the database.
+    if !std::path::Path::new(path).exists() {
+        db::ensure_env_dirs(&state.config.resolved.env).map_err(|e| e.to_string())?;
+        db::init_db(path).await.map_err(|e| e.to_string())?;
+    }
+    let paused = barca_service::pauses::list(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if paused.iter().any(|p| p.id == "*") {
+        return Ok(());
+    }
+    targets.retain(|id| !paused.iter().any(|p| p.id == *id));
+    let mut ids = targets.into_iter();
+    let Some(id) = ids.next() else { return Ok(()) };
+    let job = ScheduledJob {
+        id,
+        kind: NodeKind::Asset,
+        followers: ids.collect(),
+        cron_str: "* * * * *".into(),
+        cron: barca_service::CronExpr::parse("* * * * *").expect("valid minute expression"),
+        max_failures: u32::MAX,
+        timeout_seconds: None,
+        batch: None,
+    };
+    let cli = db::alive_running_runs(path).await;
+    if state.lifecycle.is_draining() || any_run_in_flight_for(state, &cli, &job).is_some() {
+        return Ok(());
+    }
+    trigger(
+        state,
+        &job,
+        chrono::Utc::now().timestamp(),
+        db::generate_run_id(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn supervise<F>(state: AppState, run: impl Fn(AppState) -> F)

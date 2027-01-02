@@ -6,7 +6,7 @@ Showcases:
 - ``@asset(inputs=...)`` with upstream dependencies
 - ``freshness=Manual()`` for on-demand assets
 - ``freshness=Schedule("*/5 * * * *")`` for cron-driven assets
-- ``@asset @sink(path)`` for writing outputs to files via fsspec
+- ``sink(path, asset=report)`` for writing outputs to files via fsspec
 - ``@sensor(freshness=Schedule(...))`` for observing external state
 - ``@task`` for workflow-management steps that always re-run (never cached)
 - ``@task(inputs=...)`` for a task that consumes an upstream asset
@@ -81,16 +81,18 @@ def uppercased(fruit: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Workflow 3: Sinks — stack @sink decorators on an @asset
+# Workflow 3: Sinks — declare two destinations for one asset
 # ---------------------------------------------------------------------------
 
 
 @asset()
-@sink("tmp/greeting.json", serializer="json")
-@sink("tmp/greeting.pkl", serializer="pickle")
 def greeting_for_world() -> dict:
-    """Every materialisation writes to both sinks via fsspec."""
+    """Use --sinks declared on local get to publish both files via fsspec."""
     return {"hi": "world", "lang": "en"}
+
+
+sink("tmp/greeting.json", serializer="json", asset=greeting_for_world)
+sink("tmp/greeting.pkl", serializer="pickle", asset=greeting_for_world)
 
 
 # ---------------------------------------------------------------------------

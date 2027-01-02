@@ -29,7 +29,7 @@ def test_loopback_names_proxy_allowlist_and_cli_work(tmp_path):
         result = barca(tmp_path, "status", "--server", server.url, "--json")
         assert result.returncode == 0, result.stderr
         # Beside the server this goes through the owner-only project socket.
-        result = barca(tmp_path, "status", "--json")
+        result = barca(tmp_path, "status", "--server=project", "--json")
         assert result.returncode == 0, result.stderr
 
 

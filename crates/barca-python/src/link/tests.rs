@@ -369,24 +369,25 @@ fn definition_hash_of(source: &str) -> String {
 
 const A: &str = "def a():\n    return 1\n";
 
-// Cached steps never reach a worker, so a new or edited sink has to change the hash, or it
-// would silently not be written.
+// A publication can be updated from a cache hit without computing its producer.
 #[test]
-fn definition_hash_changes_when_sink_added() {
-    assert_ne!(
+fn definition_hash_is_stable_when_sink_added() {
+    assert_eq!(
         definition_hash_of(&format!("@asset()\n{A}")),
-        definition_hash_of(&format!("@asset()\n@sink(\"exports/a.parquet\")\n{A}")),
+        definition_hash_of(&format!(
+            "@asset()\n{A}sink(\"exports/a.parquet\", asset=a)"
+        )),
     );
 }
 
 #[test]
-fn definition_hash_changes_when_sink_edited() {
-    let hash = |sink: &str| definition_hash_of(&format!("@asset()\n@sink({sink})\n{A}"));
-    assert_ne!(
+fn definition_hash_is_stable_when_sink_edited() {
+    let hash = |sink: &str| definition_hash_of(&format!("@asset()\n{A}sink({sink}, asset=a)"));
+    assert_eq!(
         hash("\"exports/a.parquet\""),
         hash("\"exports/a.parquet\", serializer=\"pickle\""),
     );
-    assert_ne!(hash("\"exports/a.parquet\""), hash("\"exports/b.parquet\""));
+    assert_eq!(hash("\"exports/a.parquet\""), hash("\"exports/b.parquet\""));
 }
 
 #[test]
@@ -467,7 +468,6 @@ fn definition_hash_covers_the_result_and_nothing_else() {
     for different in [
         "@asset(partitions={\"area\": partitions([\"us\", \"eu\"])})\n",
         "@asset(partitions={\"region\": partitions([\"us\", \"eu\"])}, serializer=\"pickle\")\n",
-        "@asset(partitions={\"region\": partitions([\"us\", \"eu\"])})\n@sink(\"a.json\")\n",
         "@asset(partitions={\"region\": partitions([\"us\", \"eu\"])})\n@functools.cache\n",
         "@asset()\n",
     ] {

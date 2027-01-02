@@ -602,7 +602,16 @@ pub(super) async fn dispatch_phase(
                         note(pb, &format!("[barca] warning: {warning}"));
                     }
                     if sink.get("status").and_then(|v| v.as_str()) == Some("prepared") {
-                        publisher.submit(node_id, sink);
+                        if dag
+                            .get_node(barca_model::StepId::parse(node_id).base_id())
+                            .is_some_and(|n| {
+                                n.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME
+                            })
+                        {
+                            publisher.submit_parquet(node_id, sink);
+                        } else {
+                            publisher.submit(node_id, sink);
+                        }
                     }
                 }
             }

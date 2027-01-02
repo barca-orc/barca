@@ -22,19 +22,17 @@ from barca import Schedule, asset, partitions_from, sensor
 
 @sensor(freshness=Schedule("*/5 * * * *"))
 def retailer_versions() -> dict:
-    rows = duckdb.connect("warehouse.duckdb", read_only=True).execute(
-        "select retailer, max(updated_at)::varchar from orders group by retailer"
-    ).fetchall()
-    return dict(rows)                       # {"r000001": "2026-10-22 09:14:03", ...}
+    with duckdb.connect("warehouse.duckdb", read_only=True) as db:
+        rows = db.execute(
+            "select retailer, count(*), max(updated_at)::varchar from orders group by retailer"
+        ).fetchall()
+    return {key: {"rows": count, "as_of": stamp} for key, count, stamp in rows}
 
 
 @asset(partitions={"retailer": partitions_from(retailer_versions)})
-def cleaned(retailer: str, retailer_versions: str) -> dict:
-    # retailer_versions is this retailer's value only
-    orders = duckdb.connect("warehouse.duckdb", read_only=True).execute(
-        "select * from orders where retailer = ?", [retailer]
-    ).df()
-    return {"retailer": retailer, "rows": len(orders), "as_of": retailer_versions}
+def cleaned(retailer: str, retailer_versions: dict) -> dict:
+    # The sensor supplies this retailer's count and timestamp in one observation.
+    return {"retailer": retailer, **retailer_versions}
 
 
 @asset(partitions={"retailer": partitions_from(cleaned)})
@@ -65,16 +63,14 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (value pipeline.
   JSON-writable; a value that is not fails the sensor step with an error naming the key.
 - A key's value is hashed as canonical JSON (keys sorted at every level), so the order the
   query returns rows in does not matter.
-- Return a version per key (a max timestamp, an etag, a row count), not the data: the dict is
+- Keep observations small and include what each asset needs: the dict is
   written once per poll and read by each worker that runs a key.
 - A new key runs that key; a removed key runs nothing. A `collect(scored)` downstream runs
-  when any key is added, removed or recomputed.
+  when any key is added, removed or changes its output.
 - Editing the sensor's code re-runs every key, as for anything that reads a sensor.
-- A global asset that every key reads (a rate table, a dimension) reruns every key whenever it
-  reruns. Mark it `@asset(cutoff=True)` and a rerun that writes the same bytes reruns no key;
-  see [Early cutoff](/reference/api/decorators/#early-cutoff-cutofftrue). An asset that returns
-  the `{key: version}` dict with `cutoff=True` behaves as the sensor does here: each key folds in
-  its own value.
+- A global asset that every key reads invalidates all keys when its output changes.
+  By default, identical bytes keep the keys cached. See
+  [Early cutoff](/reference/api/decorators/#early-cutoff-cutofftrue).
 - The alternative, a sensor partitioned by retailer
   (`@sensor(partitions={"retailer": partitions(RETAILERS)})`), runs once per key on every
   tick: 10,002 steps per tick at 10,000 keys instead of 3.

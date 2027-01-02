@@ -100,7 +100,17 @@ def ran(result: dict) -> dict[str, list[str] | bool]:
 
 def get(project: Path, target: str = "report") -> dict:
     proc = subprocess.run(
-        [_find_binary(), "get", target, "pipeline.py", "-o", "value", "--json"],
+        [
+            _find_binary(),
+            "get",
+            "--sinks",
+            "declared",
+            target,
+            "pipeline.py",
+            "-o",
+            "value",
+            "--json",
+        ],
         cwd=project,
         capture_output=True,
         text=True,
@@ -286,6 +296,8 @@ def end(x) -> dict:
 
 
 def chain(middle_decorators: str, prelude: str = "") -> str:
+    middle_decorators, _, publication = middle_decorators.partition("\nsink(")
+    publication = "sink(" + publication if publication else ""
     return (
         "import functools\n\nfrom barca import asset, sink\n\n"
         f"{prelude}\n\n"
@@ -293,17 +305,20 @@ def chain(middle_decorators: str, prelude: str = "") -> str:
         "@asset()\ndef b() -> int:\n    return 2\n\n\n"
         f"{middle_decorators}\n"
         "def middle(x: int = 0) -> dict:\n    return {'x': x}\n"
-        f"{CHAIN}"
+        f"{publication}\n{CHAIN}"
     )
 
 
 CHANGES_THE_RESULT = {
     "serializer": ('@asset(inputs={"x": a})', '@asset(inputs={"x": a}, serializer="pickle")'),
     "inputs_upstream": ('@asset(inputs={"x": a})', '@asset(inputs={"x": b})'),
-    "sink_added": ('@asset(inputs={"x": a})', '@asset(inputs={"x": a})\n@sink("out/middle.json")'),
+    "sink_added": (
+        '@asset(inputs={"x": a})',
+        '@asset(inputs={"x": a})\nsink("out/middle.json", asset=middle)',
+    ),
     "sink_edited": (
-        '@asset(inputs={"x": a})\n@sink("out/middle.json")',
-        '@asset(inputs={"x": a})\n@sink("out/other.json")',
+        '@asset(inputs={"x": a})\nsink("out/middle.json", asset=middle)',
+        '@asset(inputs={"x": a})\nsink("out/other.json", asset=middle)',
     ),
     "other_decorator": ('@asset(inputs={"x": a})', '@asset(inputs={"x": a})\n@functools.cache'),
     "other_decorator_argument": (
@@ -322,7 +337,18 @@ def test_an_edit_that_can_change_the_result_reruns_the_step_and_its_downstream(p
 
     write(project, chain(after))
     again = ran(get(project, "end"))
-    assert again.get("middle") is True and again.get("end") is True, again
+    if edit.startswith("sink_"):
+        assert again == {}  # Publication is independent of computation.
+        dest = "middle" if edit == "sink_added" else "other"
+        assert json.loads((project / "out" / f"{dest}.json").read_text()) == {"x": 1}
+    elif edit.startswith("other_decorator"):
+        assert again == {"middle": True}  # Same bytes stop propagation.
+    else:
+        assert again == (
+            {"b": True, "middle": True, "end": True}
+            if edit == "inputs_upstream"
+            else {"middle": True, "end": True}
+        )
     assert "a" not in again  # upstream of the edit: cached
     assert get(project, "end")["steps_executed"] == 0
 
@@ -353,7 +379,7 @@ def test_an_unknown_argument_edit_is_rejected_before_using_the_cache(project):
 def test_a_new_sink_is_written(project):
     write(project, chain('@asset(inputs={"x": a})'))
     get(project, "end")
-    write(project, chain('@asset(inputs={"x": a})\n@sink("out/middle.json")'))
+    write(project, chain('@asset(inputs={"x": a})\nsink("out/middle.json", asset=middle)'))
     get(project, "end")
     assert json.loads((project / "out" / "middle.json").read_text()) == {"x": 1}
 
@@ -368,10 +394,10 @@ def test_a_foreign_wrapper_counts_its_module_and_argument_dependencies(project):
     write(project, source(1, 0))
     get(project, "end")
     write(project, source(1, 5))  # foreign wrapper bindings conservatively count the module
-    assert ran(get(project, "end")) == {"middle": True, "end": True}
+    assert ran(get(project, "end")) == {"middle": True}
     assert ran(get(project, "end")) == {}
     write(project, source(2, 5))  # the constant the decorator's argument uses
-    assert ran(get(project, "end")) == {"middle": True, "end": True}
+    assert ran(get(project, "end")) == {"middle": True}
 
 
 def test_a_wrapper_defined_in_the_project_is_followed(project):

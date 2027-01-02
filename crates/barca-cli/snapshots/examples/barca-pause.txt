@@ -1,10 +1,10 @@
-Pause assets on a barca server: scheduled runs skip them until resumed (experimental)
+Pause a graph, asset, sink or schedule on a barca server (experimental)
 
 Usage: barca pause [OPTIONS] [TARGET]
 
 Arguments:
   [TARGET]
-          Node or file.py to pause; omit to list paused nodes and schedules
+          Node, file.py, sink=PATH or '*' for the whole graph; omit to list pauses
 
 Options:
       --downstream
@@ -29,10 +29,10 @@ Options:
           Use a separate cache and history for this environment
 
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
 
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
 
   -h, --help
           Show concise command help
@@ -41,6 +41,8 @@ Options:
           Show all command examples without running anything
 
 Examples:
+  barca pause sink=out.json --server      # pin this destination while its asset keeps computing
+  barca pause '*' --server                 # hold the whole graph; get returns existing assets
   barca pause clean --server               # scheduled runs skip clean until it is resumed
   barca pause clean --downstream --server  # clean and everything below it
   barca pause pipeline.py --server         # every node of the file

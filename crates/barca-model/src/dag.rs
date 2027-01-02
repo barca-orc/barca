@@ -17,6 +17,59 @@ use crate::ir::{DagNode, EdgeKind, NodeGroup, NodeKind};
 
 pub use crate::dag_error::DagError;
 
+/// A terminal publication node. Its sole input is an asset. The execution
+/// planner can fuse it with its producer or run it from an existing artifact.
+#[derive(Debug, Clone, Copy)]
+pub struct SinkNode<'a> {
+    pub input: &'a str,
+    pub destination: &'a crate::model::SinkDecl,
+}
+
+impl Dag {
+    /// Stable across machines, discovery order and publication redirection.
+    /// Bind ledger writes to the full deployed definition, including helpers.
+    pub fn ledger_digest(&self) -> String {
+        let nodes: std::collections::BTreeMap<_, _> = self
+            .graph
+            .node_weights()
+            .map(|node| {
+                let d = &node.decl;
+                (
+                    &node.id,
+                    serde_json::json!([
+                        node.invoke.runtime,
+                        node.fingerprint.definition_hash,
+                        d.kind,
+                        d.freshness,
+                        d.artifact_serializer,
+                        d.batch,
+                        d.inherited_partitions,
+                        d.drop_extra_keys,
+                        d.deterministic,
+                        d.partitions,
+                        d.hashed_sinks(),
+                        d.cutoff,
+                        d.sort_by,
+                        d.env,
+                        node.resolved_inputs,
+                        node.resolved_collected
+                    ]),
+                )
+            })
+            .collect();
+        crate::keyed::value_hash(&serde_json::json!(nodes))
+    }
+
+    pub fn sink_nodes(&self) -> impl Iterator<Item = SinkNode<'_>> {
+        self.graph.node_weights().flat_map(|n| {
+            n.decl.sinks.iter().map(|destination| SinkNode {
+                input: &n.id,
+                destination,
+            })
+        })
+    }
+}
+
 /// The constructed DAG — validated, acyclic, ready for plan generation.
 #[derive(Debug, Clone)]
 pub struct Dag {
@@ -67,12 +120,12 @@ pub struct DagParts {
 }
 
 /// The rules of one data edge (an input or a `collect()`), which hold in any language.
-/// `param` is called only to word an error.
+/// `param` distinguishes an ordering dependency from a data input.
 pub fn check_data_edge<'a>(
     upstream: (&str, NodeKind, bool),
     downstream: (&str, NodeKind, bool),
     collected: bool,
-    param: impl FnOnce() -> &'a str,
+    param: impl Fn() -> &'a str,
 ) -> Result<(), DagError> {
     let (upstream_id, upstream_kind, upstream_partitioned) = upstream;
     let (downstream_id, downstream_kind, downstream_partitioned) = downstream;
@@ -82,7 +135,9 @@ pub fn check_data_edge<'a>(
         let downstream_kind = match downstream_kind {
             NodeKind::Asset => Some("asset"),
             NodeKind::Sensor => Some("sensor"),
-            NodeKind::Task => None,
+            // An underscore input orders effects without reading a value.
+            NodeKind::Task if !collected && param().starts_with('_') => None,
+            NodeKind::Task => Some("task"),
         };
         if let Some(downstream_kind) = downstream_kind {
             return Err(DagError::TaskAsInput {

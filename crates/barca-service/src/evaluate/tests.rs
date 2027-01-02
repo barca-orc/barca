@@ -43,8 +43,8 @@ def keyed(k): return k
 def fan_in(raw, parts): return 1
 
 @asset(inputs={"raw": raw})
-@sink("out.json")
 def exported(raw): return raw
+sink("out.json", asset=exported)
 
 @asset(inputs={"raw": raw}, deterministic=False)
 def snapshot(raw): return raw
@@ -87,31 +87,31 @@ fn refused(targets: &[&str], given: &[&str]) -> String {
 
 #[test]
 fn the_slice_is_what_reads_a_given_node_on_the_way_to_a_target() {
-    let slice = check(&["report"], &["raw"]).unwrap();
+    let error = refused(&["report"], &["raw"]);
+    assert!(error.contains("reference") && error.contains("scored"));
+    let slice = check(&["report"], &["raw", "reference", "other"]).unwrap();
     assert_eq!(
         slice.targets,
         vec![("report".to_string(), "p.py:report".to_string())]
     );
-    assert_eq!(slice.given, names(&["p.py:raw"]));
+    assert_eq!(
+        slice.given,
+        names(&["p.py:raw", "p.py:reference", "p.py:other"])
+    );
     assert_eq!(
         slice.nodes,
         names(&["p.py:cleaned", "p.py:scored", "p.py:report"])
     );
-    assert_eq!(
-        slice.boundary,
-        vec![
-            ("p.py:reference".to_string(), "p.py:scored".to_string()),
-            ("p.py:other".to_string(), "p.py:report".to_string()),
-        ]
-    );
     // Several targets share what they both read; a node given in the middle cuts off what
     // is above it.
-    let slice = check(&["scored", "report"], &["cleaned"]).unwrap();
+    let slice = check(&["scored", "report"], &["cleaned", "reference", "other"]).unwrap();
     assert_eq!(slice.nodes, names(&["p.py:scored", "p.py:report"]));
-    assert_eq!(slice.given, names(&["p.py:cleaned"]));
+    assert_eq!(
+        slice.given,
+        names(&["p.py:cleaned", "p.py:reference", "p.py:other"])
+    );
     // Every input given: nothing is read as recorded.
     let slice = check(&["scored"], &["cleaned", "reference"]).unwrap();
-    assert!(slice.boundary.is_empty());
     assert_eq!(slice.nodes, names(&["p.py:scored"]));
 }
 
@@ -159,11 +159,11 @@ fn only_an_unpartitioned_asset_with_a_data_format_can_be_given() {
 
 #[test]
 fn every_node_computed_is_a_plain_asset() {
+    assert!(check(&["exported"], &["raw"]).is_ok());
     for (target, node, why) in [
         ("per_key", "per_key", "it is partitioned"),
         ("gathered", "per_key", "it is partitioned"),
         ("fan_in", "fan_in", "it reads a collect()"),
-        ("exported", "exported", "it has a sink"),
         ("snapshot", "snapshot", "it is declared deterministic=False"),
         ("after_manual", "by_hand", "it is Manual"),
     ] {
@@ -323,45 +323,6 @@ async fn a_deleted_generation_takes_its_kept_connection_and_no_other() {
     // scratch database where the old one was not.
     crate::db::init_db(&second.cfg.db_path).await.unwrap();
     assert_eq!(crate::db::count_runs(&other).await.unwrap(), 0);
-}
-
-#[test]
-fn a_recorded_path_is_used_where_this_machine_has_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = crate::config::resolve_in(None, dir.path()).unwrap();
-    let local = dir.path().join("artifacts");
-    std::fs::create_dir_all(local.join("node")).unwrap();
-    let file = local.join("node").join("abc.json");
-    std::fs::write(&file, b"1").unwrap();
-    cfg.local_artifact_dir = local.display().to_string();
-    cfg.artifact_root = "s3://bucket/prefix/".into();
-    let path = file.display().to_string();
-    assert_eq!(local_copy(&cfg, &path), Some(path.clone()));
-    assert_eq!(local_copy(&cfg, &format!("{path}.gone")), None);
-    // An object of the project's store is read from its local copy, when there is one.
-    assert_eq!(
-        local_copy(&cfg, "s3://bucket/prefix/node/abc.json"),
-        Some(path.clone())
-    );
-    assert_eq!(
-        local_copy(&cfg, "s3://bucket/prefix/node/evicted.json"),
-        None
-    );
-    assert_eq!(local_copy(&cfg, "s3://bucket/prefix/../abc.json"), None);
-    assert_eq!(local_copy(&cfg, "s3://elsewhere/node/abc.json"), None);
-    // A `file://` store: its object is a file of this machine, read where it is, or from
-    // the local copy when there is one.
-    let store = dir.path().join("store");
-    std::fs::create_dir_all(store.join("node")).unwrap();
-    std::fs::write(store.join("node").join("only-store.json"), b"1").unwrap();
-    cfg.artifact_root = format!("file://{}", store.display());
-    let object = |name: &str| format!("file://{}/node/{name}", store.display());
-    assert_eq!(
-        local_copy(&cfg, &object("only-store.json")),
-        Some(store.join("node/only-store.json").display().to_string())
-    );
-    assert_eq!(local_copy(&cfg, &object("abc.json")), Some(path.clone()));
-    assert_eq!(local_copy(&cfg, &object("nowhere.json")), None);
 }
 
 #[test]
@@ -535,32 +496,8 @@ fn an_integer_outside_64_bits_is_not_a_value_that_can_be_given() {
     assert!(Supplied::from_json(b"2e3").is_ok());
 }
 
-/// A result written again under the run hash it had is another input: the hash a boundary
-/// node is held at names which materialization is read.
 #[test]
-fn a_boundary_node_is_held_at_its_run_hash_and_its_materialization() {
-    let output = |digest: Option<&str>| OutputRef {
-        path: "a.json".into(),
-        format: "json".into(),
-        size_bytes: 1,
-        elapsed_seconds: None,
-        content_hash: digest.map(str::to_string),
-    };
-    let held = recorded_run_hash("hash", &output(Some("one")), 1);
-    assert_eq!(
-        held,
-        recorded_run_hash("hash", &output(Some("one")), 2),
-        "the same bytes"
-    );
-    assert_ne!(held, recorded_run_hash("hash", &output(Some("two")), 1));
-    assert_ne!(held, recorded_run_hash("other", &output(Some("one")), 1));
-    // No digest recorded: the row is what tells a rewritten result apart.
-    let by_row = recorded_run_hash("hash", &output(None), 1);
-    assert_eq!(by_row, recorded_run_hash("hash", &output(None), 1));
-    assert_ne!(by_row, recorded_run_hash("hash", &output(None), 2));
-    assert_ne!(by_row, held);
-    assert_ne!(held, "hash");
-    assert_eq!(held.len(), 64);
+fn given_hash_includes_format() {
     // Rows converted to a table are not the file whose text is their JSON.
     assert_ne!(
         given_run_hash("csv-rows", b"[]"),

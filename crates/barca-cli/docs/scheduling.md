@@ -1,12 +1,16 @@
 # Scheduling and `barca serve`
 
+With scheduling enabled, every minute the server checks `Always` assets outside
+the reach of explicit schedules. One cache-aware run refreshes these assets and
+their eligible sinks. It never targets tasks. Paused assets and manual boundaries
+stay held. A missed interval has no backlog. Use `barca serve --no-schedule` for
+a request-only server.
+
 Freshness says when each node is brought up to date, and `barca serve` is the process that
 acts on it: cron schedules, an HTTP API and the web UI, running the deployed code on one machine.
 From another machine, `barca get daily_report --server <url>` (and
 `run`, `status`, `list`, `history`, `stats`) runs a command there and prints it here as a local
-run would (`barca docs server-mode`); the HTTP API (`POST /runs`) is underneath. Without
-`--server`, `barca get` and `barca.get()` run locally, and with a server configured they read
-and post to its ledger (`--local` leaves it untouched).
+run would (`barca docs server-mode`); the HTTP API (`POST /runs`) is underneath. A configured server runs `barca get` and `barca.get()` by default. Use `--ledger` for shared local computation and `--local` for independent execution.
 Deployment instructions: https://barca.sh/deploying/.
 
 Freshness says when each node is updated. Under `barca serve` (RFC-0008):
@@ -14,8 +18,8 @@ Freshness says when each node is updated. Under `barca serve` (RFC-0008):
 | Freshness | Meaning |
 |---|---|
 | `Schedule("<cron>")` | Fires on a cron schedule while `barca serve` is running. |
-| `Always` (default for assets/tasks) | Brought up to date at each tick of a scheduled node above it, and at each tick that polls an unscheduled sensor above it, in that tick's run. |
-| `Manual` (default for sensors) | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: a run that needs its value polls it, whatever its freshness (on a server, a request reads what the scheduler polled: see "A request reads what the scheduler polled"). |
+| `Always` (default) | Brought up to date at each tick of a scheduled node above it, and at each tick that polls an unscheduled sensor above it, in that tick's run. |
+| `Manual` | Refreshed by hand only: never by a tick, and never by a request for something below it, which reads its current result. A sensor is the exception: a run that needs its value polls it, whatever its freshness (on a server, a request reads what the scheduler polled: see "A request reads what the scheduler polled"). |
 
 ```python
 from pathlib import Path
@@ -66,8 +70,8 @@ A tick of a scheduled node is one run with several targets: the scheduled node, 
 `Always` node below it and every `Always` node below an unscheduled sensor (one with no
 `Schedule` of its own) that the run polls ("A sensor a tick polls", below). The walk down, from the scheduled node or from a polled sensor,
 goes past a `Manual` asset or task (which is not updated) and stops at a node with a `Schedule`
-of its own (which follows its own ticks). An `Always` node that is neither below a scheduled
-node nor below an unscheduled sensor some tick polls is never touched by a tick. A tick brings each target up to
+of its own (which follows its own ticks). Outside that coverage the server checks `Always` assets and their sinks
+every minute. This separate check does not target tasks. A tick brings each target up to
 date; it does not force it:
 
 - The scheduled node: a **sensor** is polled; an **asset** and its cone are checked, each asset
@@ -126,9 +130,9 @@ poll is the only step that runs: `fast` and `side` are cache hits.
   node that is not fresh also says why (`cause`) and what explains it (`root`): a chain no
   schedule reaches reads `no_refresh_path` with the root `no_schedule` at its topmost node,
   which is where a `Schedule` would have to go.
-- **`Manual` on a sensor** (the default) means no tick is started for it: it is polled only
+- **`Always` on a sensor** (the default) means no tick is started for it: it is polled only
   when a run needs its value, and each tick that polls it brings the `Always` nodes below it up
-  to date. `Always` on a sensor behaves the same way.
+  to date. Explicit `Manual` on a sensor behaves the same way.
 - **A sensor with a `Schedule` of its own is the exception.** Its ticks bring the `Always`
   nodes below it up to date, and a tick of another node that reads it polls it without
   targeting them. So when the sensor's schedule is slower than a tick that reads it, a node
@@ -442,10 +446,10 @@ A named zone's rules come from the copy of the database inside the binary (relea
 every machine; `local` asks the machine. A zone whose rules change after that release follows
 them when barca ships the newer database.
 
-`barca list` talks to no server and does not know its `--timezone`. Its next fire times (the
-`NEXT FIRE (LOCAL TIME)` column, `next_fire` in JSON) are the next match of the cron expression
-in the local time of the machine `list` runs on. For a server started with another zone, ask the
-server: `GET /schedule` returns `next_fire` as RFC 3339 UTC, computed in the server's zone.
+The `NEXT FIRE (LOCAL TIME)` column of `barca list` (`next_fire` in JSON) uses the server
+machine’s local time when listing deployed nodes and this machine’s local time with
+`--local`. To account for the server’s `--timezone`, use `GET /schedule`. It returns
+`next_fire` as RFC 3339 UTC, computed in the server’s zone.
 
 ```bash
 curl -s http://127.0.0.1:8274/schedule         # [{"id": ..., "next_fire": "2026-10-09T05:00:00Z", "failures": 0, "failing": false, ...}]
@@ -524,7 +528,9 @@ A writable server checks the metadata WAL every minute. `GET /health` reports th
 measurement under `metadata_wal`: remaining bytes, the threshold (64 MiB), whether the WAL
 exceeded it before the check, frame counts, and any blocker. Above the threshold the server
 also tries TRUNCATE with a 100 ms busy timeout. An external transaction can keep the WAL
-growing until its reader closes. The next check retries.
+growing until its reader closes. If another database operation holds the file lock
+for 100 ms, the server reports `busy: true` with `frames` and `checkpointed` set to
+`-1` because it could not measure them. The next check retries.
 
 
 With `--env <name>` the database is `.barca/envs/<name>/metadata.db`. If `.barca/metadata.db` (the
@@ -646,8 +652,7 @@ barca serve pipeline.py                  # local ledger; artifact uploads and ba
 ```
 
 Other machines share the server's results by pointing `[server] url` (or `BARCA_SERVER`) at
-it: their local runs read cache hits from the server's ledger and post what they compute, and
-`--server` runs a command on the server instead (`barca docs server-mode`).
+it. With `--ledger` local runs read cache hits from the server and post their results. By default `get` and `run` execute on that server (`barca docs server-mode`).
 
 ## Operating the server
 

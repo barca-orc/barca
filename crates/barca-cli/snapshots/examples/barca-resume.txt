@@ -1,10 +1,10 @@
-Resume paused assets on a barca server (experimental)
+Resume a graph, asset, sink or schedule on a barca server (experimental)
 
 Usage: barca resume [OPTIONS] [TARGET]
 
 Arguments:
   [TARGET]
-          Node or file.py to resume
+          Node, file.py, sink=PATH or '*' for the whole graph
 
 Options:
       --schedule <NODE>
@@ -26,10 +26,10 @@ Options:
           Use a separate cache and history for this environment
 
       --server [<URL>]
-          Use a server (URL or configured); get/run execute its deployed code
+          Select a server by URL, configuration or --server=project where supported
 
       --local
-          Run on this machine; ignore a configured server and this project's barca serve
+          Run on this machine and ignore a configured server
 
   -h, --help
           Show concise command help

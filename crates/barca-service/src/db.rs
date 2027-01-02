@@ -9,6 +9,7 @@
 pub use barca_db::db::{WAL_THRESHOLD_BYTES, WalCheckpoint, maintain_wal};
 pub use barca_db::db::{get_run_scope, run_has_step};
 pub use barca_db::open::open_metadata;
+pub use barca_db::sink_publications::begin_handoff;
 
 /// This environment's metadata DB for a command that only reads it: its configuration with
 /// `db_path` naming a [`ReadView`] of the database, kept open for as long as this lives.

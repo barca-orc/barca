@@ -289,9 +289,9 @@ def test_a_step_trace_is_sent_when_the_step_ends_not_when_the_run_does(tmp_path,
         "@task()\n"
         "def first() -> int:\n"
         "    return 3\n\n\n"
-        "@task(inputs={'first': first})\n"
-        "def slow(first: int) -> None:\n"
-        "    time.sleep(first)\n"
+        "@task(inputs={'_first': first})\n"
+        "def slow(_first) -> None:\n"
+        "    time.sleep(3)\n"
     )
     proc = subprocess.Popen(
         [_find_binary(), "run", "slow", "--json"],
@@ -325,9 +325,9 @@ SLOW_LAST = (
     "@task()\n"
     "def first() -> int:\n"
     "    return 30\n\n\n"
-    "@task(inputs={'first': first})\n"
-    "def slow(first: int) -> None:\n"
-    "    time.sleep(first)\n"
+    "@task(inputs={'_first': first})\n"
+    "def slow(_first) -> None:\n"
+    "    time.sleep(30)\n"
 )
 
 

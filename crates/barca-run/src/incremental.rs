@@ -121,6 +121,10 @@ impl Incremental {
             || !matches!(policy, CachePolicy::CacheAware)
             || cfg.ledger.is_some()
             || !cfg.sinks.is_declared()
+            || dag
+                .graph
+                .node_weights()
+                .any(|n| n.decl.declared_sinks.is_some())
         {
             return Ok(None);
         }

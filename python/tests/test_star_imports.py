@@ -282,9 +282,9 @@ def test_through_a_server(tmp_path, serve):
     ended = server.finished(accepted["run_id"])
     assert ended["run"]["status"] == "success", ended["run"]
     assert {s["node_id"] for s in ended["steps"]} == {"a.py:own", "b.py:up"}
-    # The CLI beside the server goes through it.
-    assert json.loads(run(root, "get", "a.py:own", "-o", "value").stdout) == 42
-    assert json.loads(run(root, "get", "c.py:own", "-o", "value").stdout) == 1
+    # Select the deployed files explicitly, including the healthy subset.
+    assert json.loads(run(root, "get", "--server=project", "a.py:own", "-o", "value").stdout) == 42
+    assert json.loads(run(root, "get", "--server=project", "c.py:own", "-o", "value").stdout) == 1
 
 
 # ─── What a star import may or may not bind ──────────────────────────────────
@@ -656,9 +656,9 @@ HELPERS = {
     "Manual": ("@asset(freshness=Manual)\ndef kept():\n    return 1\n", "=Manual", "kept"),
     "Always": ("@asset(freshness=Always)\ndef kept():\n    return 1\n", "=Always", "kept"),
     "sink": (
-        '@sink("out/x.json")\n@asset\ndef exported():\n    return {"a": 1}\n',
-        "@sink",
-        "exported",
+        '@asset\ndef exported():\n    return {"a": 1}\n\nsink("out/x.json", asset=exported)\n',
+        "sink(",
+        "sink",
     ),
     "unsafe": ("@unsafe\n@asset\ndef risky():\n    return 1\n", "@unsafe", "risky"),
     "parallel": (
@@ -1101,7 +1101,7 @@ def test_what_python_is_certain_of_and_barca_reports_as_in_doubt(tmp_path, layou
     assert python_keeps(root, name) is kept
     if named is None:
         # No node uses the name here; with `@sink(...)` on a node Python fails the import.
-        a = a.replace("RESULT = sink\n\n\n@asset", '@sink("out/")\n@asset')
+        a += '\nsink("out/", asset=rows)\n'
         (root / "a.py").write_text(a)
         named = "`sink` is also a submodule of that package (shared/sink.py)"
     failed = error(run(root, "list", "a.py", "--json", code=2))

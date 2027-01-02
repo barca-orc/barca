@@ -72,7 +72,7 @@ __all__ = [
 
 # A decorated step function: every decorator returns it unchanged.
 F = TypeVar("F", bound=Callable[..., Any])
-# What `serializer=` accepts, on the decorators and on `@sink`.
+# What `serializer=` accepts, on the decorators and on `sink`.
 Serializer = Literal["json", "pickle", "parquet", "csv"]
 # What `batch=` accepts: a size, `"all"`, `batches([...])` (the groups) or `batches_by(fn)`
 # (the function).
@@ -145,7 +145,7 @@ def asset(
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = False,
+    cutoff: Literal[True] = True,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
     sort_by: list[str] | None = None,
@@ -167,7 +167,7 @@ def asset[F: Callable[..., Any]](
     env: list[str] | None = None,
     weight: int = 1,
     deterministic: bool = True,
-    cutoff: bool = False,
+    cutoff: Literal[True] = True,
     batch: Batch = None,
     extra_keys: Literal["error", "drop"] = "error",
     sort_by: list[str] | None = None,
@@ -201,10 +201,9 @@ def asset[F: Callable[..., Any]](
     is not deterministic. It does not change caching and does not count toward the run
     hash.
 
-    `cutoff=True` makes what reads the asset depend on the bytes it writes instead of
+    Consumers always depend on the bytes an asset writes instead of
     on its run hash: when it reruns and writes the same bytes, its consumers stay
-    cached. Its consumers are decided after it runs. A literal `True` or `False`; not
-    part of its own run hash. Experimental (see `barca docs external-data`, "Early cutoff").
+    cached. Consumers are decided after it runs. Only `cutoff=True` is accepted.
 
     `batch` (on a partitioned asset) groups the keys that need to run into fewer calls:
     `batch=20` (at most 20 keys per call), `batch="all"`, `batches([...])` or
@@ -233,6 +232,8 @@ def asset[F: Callable[..., Any]](
     the Rust binary; this stub stays a no-op — they exist for IDE autocomplete
     and type checking.
     """
+    if cutoff is not True:
+        raise ValueError("remove cutoff=; asset consumers always depend on output bytes")
     if fn is not None:
         return fn
 
@@ -250,7 +251,7 @@ def sensor(
     name: str | None = None,
     partitions: dict[str, Any] | None = None,
     serializer: Serializer | None = None,
-    freshness: Freshness = Manual,
+    freshness: Freshness = Always,
     timeout_seconds: int = 300,
     retries: int = 1,
     retry_backoff: float = 0.0,
@@ -266,7 +267,7 @@ def sensor[F: Callable[..., Any]](
     name: str | None = None,
     partitions: dict[str, Any] | None = None,
     serializer: Serializer | None = None,
-    freshness: Freshness = Manual,
+    freshness: Freshness = Always,
     timeout_seconds: int = 300,
     retries: int = 1,
     retry_backoff: float = 0.0,
@@ -281,8 +282,8 @@ def sensor[F: Callable[..., Any]](
     data. `False` retains the previous observation. `True` advances freshness even
     without data. Return another value (e.g. an mtime or ETag) to compare versions.
 
-    Sensors default to `Manual` and are polled whenever needed. `Schedule(...)`
-    gives a sensor its own polling cadence; `Always` is also accepted. See
+    Sensors default to `Always` and are polled whenever needed. `Schedule(...)`
+    gives a sensor its own polling cadence. `Manual` also polls on demand. See
     `asset` for `env`, `weight`, `retries` and `retry_backoff` semantics.
 
     `partitions` runs the sensor once per key, with the key passed as the parameter
@@ -373,11 +374,15 @@ def sink(
     path: str,
     /,
     *,
+    asset: Callable[..., Any],
+    server_only: bool = False,
     serializer: Serializer | None = None,
     partition_by: list[str] | tuple[str, ...] | None = None,
     rows_per_file: int | None = None,
-) -> Callable[[F], F]:
-    """Declare a sink output (stacked on @asset).
+) -> None:
+    """Declare a publication from an asset. Use sink("out.json", asset=report)
+    after defining report. Local get requires explicit publication.
+    server_only=True suppresses publication in local runs.
 
     path may be local or a remote URI (abfss://, s3://, gs://). serializer
     overrides the format ("json", "pickle", "parquet", "csv"); it defaults to the
@@ -388,11 +393,6 @@ def sink(
     ``partition_by`` column of the returned table. ``rows_per_file`` caps the rows
     of each parquet file. See ``barca docs sinks``.
     """
-
-    def decorator(f: F) -> F:
-        return f
-
-    return decorator
 
 
 def unsafe[F: Callable[..., Any]](fn: F) -> F:

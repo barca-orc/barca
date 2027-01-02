@@ -202,7 +202,7 @@ pub async fn visit(
     db_path: &str,
     run_id: &str,
     node: Option<&str>,
-    emit: impl FnMut(Line),
+    emit: impl FnMut(Line) + Send,
 ) -> Result<(), BarcaError> {
     if !visit_recorded(db_path, run_id, node, emit).await? {
         return Err(BarcaError::Usage(format!(
@@ -218,7 +218,7 @@ pub async fn visit_recorded(
     db_path: &str,
     run_id: &str,
     node: Option<&str>,
-    mut emit: impl FnMut(Line),
+    mut emit: impl FnMut(Line) + Send,
 ) -> Result<bool, BarcaError> {
     let Some(mut pages) = Pages::open(db_path, run_id).await? else {
         return Ok(false);
@@ -282,31 +282,32 @@ pub async fn visit_recorded(
     }));
     // Unpartitioned nodes are read together, a page of them at a time.
     let mut single: Vec<&str> = Vec::new();
-    let flush =
-        async |single: &mut Vec<&str>, emit: &mut dyn FnMut(Line)| -> Result<(), BarcaError> {
-            if single.is_empty() {
-                return Ok(());
-            }
-            let ids: Vec<String> = single.iter().map(|base| (*base).to_owned()).collect();
-            let mut found = pages
-                .resolve(&ids, |id| {
-                    set.nodes.get(id).and_then(|n| n.selected.get("").cloned())
-                })
-                .await?
+    let flush = async |single: &mut Vec<&str>,
+                       emit: &mut (dyn FnMut(Line) + Send)|
+           -> Result<(), BarcaError> {
+        if single.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = single.iter().map(|base| (*base).to_owned()).collect();
+        let mut found = pages
+            .resolve(&ids, |id| {
+                set.nodes.get(id).and_then(|n| n.selected.get("").cloned())
+            })
+            .await?
+            .into_iter()
+            .peekable();
+        for (base, id) in single.drain(..).zip(&ids) {
+            let mut tally = Tally::new(base, "single", 1);
+            let mut emit = |line| emit(line);
+            let page: Vec<Resolved> = found
+                .next_if(|resolved| resolved.id == *id)
                 .into_iter()
-                .peekable();
-            for (base, id) in single.drain(..).zip(&ids) {
-                let mut tally = Tally::new(base, "single", 1);
-                let mut emit = |line| emit(line);
-                let page: Vec<Resolved> = found
-                    .next_if(|resolved| resolved.id == *id)
-                    .into_iter()
-                    .collect();
-                tally.had(std::slice::from_ref(id), page, &mut emit);
-                tally.end(&mut emit);
-            }
-            Ok(())
-        };
+                .collect();
+            tally.had(std::slice::from_ref(id), page, &mut emit);
+            tally.end(&mut emit);
+        }
+        Ok(())
+    };
     for (base, entry) in &set.nodes {
         if node.is_some_and(|wanted| !names(wanted, base)) {
             continue;

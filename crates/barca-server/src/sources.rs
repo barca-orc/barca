@@ -134,6 +134,7 @@ mod stamp_tests {
 
 /// The single selected graph owner for inspection, schedule and execution.
 pub struct LoadedSources {
+    revision: serde_json::Value,
     stamp: Vec<Option<SourceStamp>>,
     /// A file the graph was loaded from was not, once loading had ended, in the state loading
     /// first saw it in ([`read_changed`]): the graph answers the request that loaded it and
@@ -257,7 +258,66 @@ pub struct Sources {
     pub(crate) watching: Arc<RwLock<Option<barca_service::served::WatchHealth>>>,
 }
 
+// Match barca.deploy._sources. Managed generations include every Python helper,
+// including modules that graph discovery has not imported yet.
+fn deployment_digest(root: &std::path::Path) -> std::io::Result<String> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    if !std::fs::read(root.join("barca.toml"))?.is_empty() {
+        return Err(std::io::Error::other("unexpected deployment configuration"));
+    }
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                if !matches!(
+                    name.as_ref(),
+                    "__pycache__" | "node_modules" | "venv" | "target" | "target-local"
+                ) {
+                    dirs.push(path);
+                }
+            } else if name.ends_with(".py") {
+                if !kind.is_file() {
+                    return Err(std::io::Error::other("expected a regular Python file"));
+                }
+                let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+                files.insert(relative.to_owned(), std::fs::read_to_string(&path)?);
+            }
+        }
+    }
+    Ok(barca_service::hash::sha256_hex(&serde_json::to_vec(
+        &files,
+    )?))
+}
+
 impl Sources {
+    fn verify_deployment(&self) -> Result<(), barca_service::BarcaError> {
+        let Some(identity) = std::env::var_os("BARCA_DEPLOYMENT") else {
+            return Ok(());
+        };
+        let actual = deployment_digest(&self.config.resolved.project_root).map_err(|e| {
+            barca_service::BarcaError::Usage(format!("cannot verify activated snapshot: {e}"))
+        })?;
+        if identity
+            .to_str()
+            .and_then(|s| s.split_once(':'))
+            .map(|(_, digest)| digest)
+            != Some(actual.as_str())
+        {
+            return Err(barca_service::BarcaError::Usage(
+                "deployment files differ from the activated snapshot".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(config: Arc<ServeConfig>) -> Self {
         Self {
             config,
@@ -321,6 +381,7 @@ impl Sources {
         active: &barca_service::submitted::Active,
         until: barca_service::process::Until<'_>,
     ) -> Result<Arc<barca_service::dag::Dag>, barca_service::BarcaError> {
+        self.verify_deployment()?;
         let combined = barca_service::submitted::load(
             &self.config.resolved,
             files,
@@ -329,6 +390,7 @@ impl Sources {
             until,
         )
         .await?;
+        self.verify_deployment()?;
         Ok(Arc::new(combined.dag))
     }
 
@@ -365,6 +427,7 @@ impl Sources {
     #[cfg(test)]
     pub(crate) fn put_loaded(&self, dag: barca_service::dag::Dag) {
         *self.loaded.try_lock().unwrap() = Some(LoadedSources {
+            revision: serde_json::Value::Null,
             stamp: self.source_stamp(),
             changed_during: false,
             began: std::time::Instant::now(),
@@ -420,6 +483,7 @@ impl Sources {
     ) -> Result<Graph, barca_service::BarcaError> {
         let asked = std::time::Instant::now();
         let mut loaded = until.admit(self.loaded.lock()).await?;
+        self.verify_deployment()?;
         // A load that began after this request was made read the files as they were then or
         // later: its graph is what this request would load. Requests that waited together
         // for a load in progress are answered by the one that follows it.
@@ -428,6 +492,7 @@ impl Sources {
         {
             return Ok(Graph {
                 dag: current.dag.clone(),
+                revision: current.revision.clone(),
                 settled: !current.changed_during,
             });
         }
@@ -438,6 +503,7 @@ impl Sources {
         {
             return Ok(Graph {
                 dag: current.dag.clone(),
+                revision: current.revision.clone(),
                 settled: true,
             });
         }
@@ -459,6 +525,7 @@ impl Sources {
                     until,
                 )
                 .await?;
+            self.verify_deployment()?;
             if before != self.source_stamp() {
                 continue;
             }
@@ -493,7 +560,23 @@ impl Sources {
                 *old_errors = errors;
             }
             let dag = Arc::new(dag);
+            let revision = if changed_during {
+                serde_json::Value::Null
+            } else {
+                let writable = !self.config.read_only;
+                let db = self.config.resolved.db_path.clone();
+                let snapshot = dag.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::revision::snapshot(&db, &snapshot, writable)
+                })
+                .await
+                .map_err(|e| barca_service::BarcaError::Other(e.to_string()))??
+            };
+            if !changed_during && revision.is_null() {
+                continue;
+            }
             *loaded = Some(LoadedSources {
+                revision: revision.clone(),
                 stamp: before,
                 changed_during,
                 began,
@@ -502,6 +585,7 @@ impl Sources {
             self.loads.send_modify(|loads| *loads += 1);
             return Ok(Graph {
                 dag,
+                revision,
                 settled: !changed_during,
             });
         }
@@ -513,6 +597,7 @@ impl Sources {
 
 /// A loaded graph, and whether it is one to keep.
 pub(crate) struct Graph {
+    pub(crate) revision: serde_json::Value,
     pub(crate) dag: Arc<barca_service::dag::Dag>,
     /// False when a file the graph was loaded from changed while it was loading: it answers
     /// this request, and the next one loads again. What is derived from it (the read cache's
@@ -610,6 +695,7 @@ mod followed_tests {
         let loaded = dag(&[&b]);
         assert!(!read_changed(&loaded), "nothing wrote it since it was seen");
         let kept = LoadedSources {
+            revision: serde_json::Value::Null,
             stamp: Vec::new(),
             changed_during: false,
             began: std::time::Instant::now(),
@@ -631,6 +717,7 @@ mod followed_tests {
         std::fs::write(&b, "x = 1\n").unwrap();
         let configured = vec![SourceStamp::of(&[b.display().to_string()])];
         let kept = |changed_during: bool| LoadedSources {
+            revision: serde_json::Value::Null,
             stamp: configured.clone(),
             changed_during,
             began: std::time::Instant::now(),

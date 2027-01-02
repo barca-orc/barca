@@ -210,11 +210,11 @@ def test_a_step_heavier_than_the_capacity_runs_alone_with_a_warning(tmp_path):
 
 
 def chain(prefix, length, seconds):
-    """`length` light tasks, each reading the one before."""
+    """`length` light tasks, each waiting for the one before."""
     out = []
     for i in range(1, length + 1):
-        inputs = f'inputs={{"x": {prefix}{i - 1}}}' if i > 1 else ""
-        arg = "x: int" if i > 1 else ""
+        inputs = f'inputs={{"_x": {prefix}{i - 1}}}' if i > 1 else ""
+        arg = "_x" if i > 1 else ""
         out.append(
             f"@task({inputs})\n"
             f"def {prefix}{i}({arg}) -> int:\n"
@@ -238,10 +238,10 @@ def test_a_heavy_step_is_not_overtaken_by_light_steps_ready_after_it(tmp_path):
         + "\n"
         + chain("x", 1, 0.3)
         + """
-@task(inputs={"x": x1}, weight=2)
-def heavy(x: int) -> int:
+@task(inputs={"_x": x1}, weight=2)
+def heavy(_x) -> int:
     span("heavy", 0.2)
-    return x
+    return 1
 """,
     )
     plan = json.loads(cli(tmp_path, "plan", "p.py").stdout)

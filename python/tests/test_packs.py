@@ -135,7 +135,11 @@ def test_a_packed_project_is_cached_and_every_row_reads(packed: Path):
     assert_every_result_reads(packed)
     out = get(packed)
     assert out["steps_executed"] == 0, out["steps"]
-    assert (packed / out["final_output"]["_barca_artifact"]["path"]).is_file()
+    # Request the scalar result explicitly. The last planned step depends
+    # on phase boundaries and can be a partitioned sibling.
+    total = json.loads(barca(packed, "get", "pipeline.py:total", "--json").stdout)
+    assert total["steps_executed"] == 0
+    assert (packed / total["final_output"]["_barca_artifact"]["path"]).is_file()
     # Nothing was written out again for a run that only checked its cache.
     assert len(loose_files(packed)) == 1
     # A second pass has nothing to do.

@@ -17,7 +17,7 @@ the retry loop; the function does not need one.
 
 ## Example
 
-This asset fails twice and succeeds on the third attempt. It appends a line to a file on
+This task fails twice and succeeds on the third attempt. It appends a line to a file on
 each attempt so the attempts can be seen afterwards.
 
 ```python
@@ -28,7 +28,7 @@ from pathlib import Path
 from barca import asset, task
 
 
-@asset(retries=3, retry_backoff=1.0)
+@task(retries=3, retry_backoff=1.0)
 def flaky() -> dict:
     log = Path("attempts.txt")
     n = len(log.read_text().splitlines()) + 1 if log.exists() else 1
@@ -39,10 +39,13 @@ def flaky() -> dict:
     return {"attempts": n}
 
 
-@task(inputs={"data": flaky})
-def notify(data: dict) -> dict:
-    return {"notified_after_attempts": data["attempts"]}
+@task(inputs={"_done": flaky})
+def notify(_done) -> dict:
+    return {"notified": True}
 ```
+
+The underscore input makes `notify` wait for `flaky`. It receives `None`.
+Read the log to see each attempt.
 
 ```bash
 barca run notify pipeline.py
@@ -57,7 +60,7 @@ Run 14f89b37ed6a | ran 'notify' in 3.210s (2 steps, 1 phase)
 
 Value:
 {
-  "notified_after_attempts": 3
+  "notified": true
 }
 ```
 
@@ -68,11 +71,8 @@ attempt 3 at 1792600019.6 pid 2036400
 ```
 
 The second attempt starts one second after the first and the third two seconds after the
-second. All three ran in the same worker process (one process id): a step that raises an
-exception leaves its worker running, and the worker takes the next step or the retry. What the
-module holds in memory (a global, a cache, an open client) carries over from a failed attempt
-to the next. The run reports success and exits 0; the failed attempts are not shown in the
-summary.
+second. The log records the worker process for each attempt. The run reports success
+and exits 0 once the retry succeeds and the notification finishes.
 
 ## When every attempt fails
 

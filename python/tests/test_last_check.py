@@ -27,7 +27,7 @@ def clock() -> float:
     return time.time()
 
 
-@asset(inputs={"now": clock})
+@asset(cutoff=True, inputs={"now": clock})
 def baseline(now: float) -> dict:
     return {"day": 1}
 
@@ -136,8 +136,8 @@ def test_a_node_the_read_path_cannot_decide_reads_as_the_last_tick_found_it(proj
     assert _verdict(nodes["report"]) == CHECKED, nodes["report"]
     at = nodes["report"]["last_check"]["at"]
     assert at == time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ended)), at
-    # A node the read path decides keeps its own answer, and carries the check all the same.
-    assert nodes["window"]["health"] == "behind", nodes["window"]
+    # A window waiting on an upstream digest uses the last check.
+    assert nodes["window"]["health"] == "ok", nodes["window"]
     assert nodes["window"]["last_check"]["outcome"] == "rebuilt"
     # A sensor's `rebuilt` means polled; it decides nothing about a sensor.
     assert nodes["clock"]["health_reason"] == "last_run_succeeded", nodes["clock"]

@@ -14,6 +14,8 @@ partition_selection.selection.k[] : string
 partition_selection.skipped_nodes : array
 partition_selection.upstream_nodes : array
 partition_selection.upstream_nodes[] : string
+sinks_mode : object
+sinks_mode.mode : string
 steps : array
 steps[] : object
 steps[].action : string
@@ -27,7 +29,6 @@ steps[].partitions.will_run : integer
 steps[].partitions.will_run_keys : array
 steps[].partitions.will_run_keys[] : string
 steps[].reason : string
-steps[].run_hash : string  (optional)
 summary : object
 summary.cached : integer
 summary.unknown : integer

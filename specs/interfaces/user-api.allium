@@ -181,7 +181,7 @@ surface PythonDecorators {
     @guarantee UnreadableValuesRejected
         -- A decorator value outside the form static extraction reads (a constant, call or
         -- f-string for name, description, inputs, partitions, serializer, freshness, tags,
-        -- timeout_seconds, retries, retry_backoff or the @sink path) is a usage error naming
+        -- timeout_seconds, retries, retry_backoff or the sink path) is a usage error naming
         -- the argument and line, never read as the argument's default. A partitions([...])
         -- list with a nonliteral element is a resolver expression. Checked by
         -- grammar_spec.rs.
@@ -202,7 +202,7 @@ surface PythonDecorators {
 -- call with code 1 / kind cache_miss. Other read failures remain BarcaError/code 3.
 -- CLI/HTTP ownership: contract.md and server-api.openapi.yaml /cached.
 -- Conformance: python/tests/test_cached_only.py.
--- Evaluations (experimental, #1434): evaluate(targets, *files, given, server=False,
+-- Evaluations (experimental, #1434): evaluate(targets, *files, given, server=None,
 -- queue=None, timeout=None) returns what the targets would be for the given node values.
 -- A str target returns the value, a list a dict. Values are JSON (NaN and infinity raise
 -- ValueError, as do no target and an empty given). A failed step raises BarcaError

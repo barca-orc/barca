@@ -102,9 +102,8 @@ metadata_max_size = "2GB"
 pack_small = false
 
 [server]
-# The barca serve that is the team's ledger (experimental). get and run still run here,
-# read cache hits from its ledger and post what they compute (needs [remote] with the
-# server's store); status, history and stats answer from it; --server runs a command there.
+# get, run and evaluate execute deployed code by default. Use --local for independent
+# execution or --ledger to compute locally with the server's shared store.
 url = "https://barca.internal.example.com"
 # "token" makes barca serve require project bearer tokens. Default: "off".
 auth = "off"
@@ -220,7 +219,7 @@ endpoint_url = "https://<account-id>.r2.cloudflarestorage.com"
 | `[remote.storage_options.<protocol>]` | none | Options for the fsspec filesystem of that protocol. |
 | `[server].allowed_hosts` | `[]` | Additional exact DNS names accepted by a loopback HTTP listener (for a trusted reverse proxy). No scheme, port, path or wildcard. Loopback names are always accepted; foreign Host headers receive 403. See [Server Mode](/reference/server-mode/#loopback-host-protection). |
 | `[server].auth` | `"off"` | Opt-in project bearer authentication: `"off"` or `"token"`; `BARCA_SERVER_AUTH` overrides it, `serve --auth` overrides both. Local `tokens bootstrap` grants initial access; see [Server Mode](/reference/server-mode/). |
-| `[server].url` | none | The `barca serve` that is the team's ledger (`BARCA_SERVER` overrides it): `http://` or `https://`, with any proxy path prefix. `get` and `run` run here and read and post through its ledger (requires `[remote]` pointing at the server's store); `status`, `history` and `stats` answer from it; `sql` resolves its views from it; a bare `--server` runs the command there; `--local` ignores it. See [Server mode](#server-mode) and [Server Mode](/reference/server-mode/). |
+| `[server].url` | none | The `barca serve` that is the team's ledger (`BARCA_SERVER` overrides it): `http://` or `https://`, with any proxy path prefix. `get`, `run` and `evaluate` execute there by default. `list` shows deployed nodes. Use `--ledger` for local computation with the shared ledger (requires `[remote]` pointing at the server's store); `status`, `history` and `stats` answer from it; `sql` resolves its views from it; a bare `--server` runs the command there; `--local` ignores it. See [Server mode](#server-mode) and [Server Mode](/reference/server-mode/). |
 
 An unknown key or a malformed file is a usage error (exit 2) that names the key and lists the
 valid ones:
@@ -271,11 +270,15 @@ over the limit warns, and `barca gc --json` and `/health` report protected bytes
 
 It never deletes what the command produced, read or returned; results a run in flight holds;
 anything but leftovers and superseded results while another run is in progress on this
-`.barca/`; the current result of a `freshness=Manual` node the store does not hold; an unnamed
+`.barca/`; the current result of a sensor or `freshness=Manual` node the store does not hold; an unnamed
 artifact file while a run is in progress or in the minute after it was written; the metadata
 databases, their backups and the copies reset and restore moved aside; or anything outside
 `.barca/`. The remote store is never touched: bound it with your
 bucket's lifecycle rules.
+
+Automatic cleanup also preserves the latest result per `partitions_from` key
+without a confirmed store copy. A missing key may never return. Explicit
+`barca gc` can reclaim these results.
 
 When something was evicted, stderr says so in one line, and `--json` results gain
 `cache: {size_bytes, limit_bytes, evicted_files, evicted_bytes}`. An evicted result that a
@@ -368,28 +371,28 @@ What a command does with it:
 
 | Command | Without a flag | `--server [<url>]` | `--local` |
 |---|---|---|---|
-| `get`, `run` | runs here; cache hits from the server's ledger, results posted to it | runs on the server, printed here | runs here against this machine's ledger; nothing sent |
+| `get`, `run` | runs deployed code on the server | runs on the server, printed here | runs here against this machine's ledger; nothing sent |
 | `status`, `history`, `stats` | answered by the server (`status` adds `local` per node) | answered by the server | this machine's records |
-| `list` | this machine's files | the deployed nodes | this machine's files |
+| `evaluate` | sends inputs to deployed code | sends inputs to that server | evaluates here without publication |
+| `list` | the deployed nodes | the deployed nodes | this machine's files |
 | `sql` | views and `barca.*` tables from the server's ledger; the query runs here | the same, from that server | this machine's results |
 
 ```bash
-barca get total                                                # here, against the ledger
+barca get total                                                # on the configured server
+barca get total --ledger                                       # local code with the shared ledger
 barca get total --server https://barca.internal.example.com   # that server, for this command
 export BARCA_SERVER=https://barca.internal.example.com
 barca get total --server                                       # the configured server
 barca get total --local                                        # this machine only
 ```
 
-One server needs no configuration: a `barca serve` running in this project. A command typed in
-its directory finds it by its socket (`.barca/serve.sock`) and goes to it, as with `--server`:
-`get` and `run` join its queue, the inspection commands are answered by it, and `gc` runs in
-it. It takes precedence over a configured server, and `--local` runs the command in its own
-process instead ([Server Mode](/reference/server-mode/), "In the server's own project").
+Without a configured server, commands run here. Use `--server=project` to send
+a command explicitly over `.barca/serve.sock`. This queues `get` and `run` and lets
+the server coordinate `gc` with its own writes. See [Server Mode](/reference/server-mode/).
 
 A bare `--server` with no server configured is a usage error (exit 2). When the URL came from
 `BARCA_SERVER` or `barca.toml`, barca prints `[barca] server <url> (<source>)` once on stderr.
-`--local` is a usage error with `--server`. A local `get`/`run` against the ledger needs
+`--local` is a usage error with `--server`. A `get` or `run` with `--ledger` needs
 `[remote]` pointing at the server's store (a usage error otherwise, naming both stores); a server
 that cannot be reached is exit 3 naming it, with `--local` as the remediation. `--env` with
 `--server` must name the server's environment.

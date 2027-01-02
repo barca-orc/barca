@@ -34,25 +34,25 @@ def _called(name, key):
         f.write(f"{name}[{key}]\\n")
 
 
-@asset(partitions={"k": partitions(KEYS)})
+@asset(cutoff=True, partitions={"k": partitions(KEYS)})
 def base(k: str) -> int:
     _called("base", f"k={k}")
     return 10 + int(k[1:])
 
 
-@asset(inputs={"values": collect(base)})
+@asset(cutoff=True, inputs={"values": collect(base)})
 def total(values: list) -> int:
     _called("total", len(values))
     return sum(values)
 
 
-@asset(inputs={"s": total}, partitions={"other": partitions(["x", "y"])})
+@asset(cutoff=True, inputs={"s": total}, partitions={"other": partitions(["x", "y"])})
 def by_other(other: str, s: int) -> str:
     _called("by_other", f"other={other}")
     return f"{other}{s}"
 
 
-@asset(inputs={"o": collect(by_other), "b": base}, partitions={"k": partitions(KEYS)})
+@asset(cutoff=True, inputs={"o": collect(by_other), "b": base}, partitions={"k": partitions(KEYS)})
 def outk(k: str, o: list, b: int) -> str:
     _called("outk", f"k={k}")
     return f"{k} {b} {sorted(o)}"
@@ -104,7 +104,7 @@ def test_every_step_is_planned_and_runs_once_with_its_inputs(tmp_path, pool):
     plan = cli(project, pool, "plan", "pipeline.py")
     assert plan["total_steps"] == 9
     dry = cli(project, pool, "get", "pipeline.py", "--dry-run")
-    assert dry["summary"]["will_run"] == 9
+    assert dry["summary"]["will_run"] == 3
     assert not calls(project)
 
     d = cli(project, pool, "get", "outk", "pipeline.py")
@@ -139,7 +139,7 @@ def test_with_the_fan_in_cached_only_what_is_below_it_runs(tmp_path, pool):
     first = cli(project, pool, "get", "total", "pipeline.py")
     assert first["steps_executed"] == 4
     dry = cli(project, pool, "get", "outk", "pipeline.py", "--dry-run")
-    assert dry["summary"]["will_run"] == 5
+    assert dry["summary"]["will_run"] == 2
 
     d = cli(project, pool, "get", "outk", "pipeline.py")
     assert d["steps_executed"] == 5
@@ -153,7 +153,7 @@ def test_one_selected_key_runs_once_with_everything_it_reads(tmp_path, pool):
     project = make(tmp_path / "p")
     select = ("get", "outk", "pipeline.py", "--partition", "k=k1", "--with-upstream")
     dry = cli(project, pool, *select, "--dry-run")
-    assert dry["summary"]["will_run"] == 7
+    assert dry["summary"]["will_run"] == 3
     assert not calls(project)
 
     d = cli(project, pool, *select)
@@ -184,37 +184,37 @@ def _called(name, key):
         f.write(f"{name}[{key}]\\n")
 
 
-@asset(partitions={"k": partitions(K)})
+@asset(cutoff=True, partitions={"k": partitions(K)})
 def a(k: str) -> int:
     _called("a", k)
     return 1 + int(k[1:])
 
 
-@asset(partitions={"d": partitions(D)})
+@asset(cutoff=True, partitions={"d": partitions(D)})
 def x(d: str) -> int:
     _called("x", d)
     return 100 * (1 + int(d[1:]))
 
 
-@asset(inputs={"own": a, "allx": collect(x)}, partitions={"k": partitions(K)})
+@asset(cutoff=True, inputs={"own": a, "allx": collect(x)}, partitions={"k": partitions(K)})
 def b(k: str, own: int, allx: list) -> str:
     _called("b", k)
     return f"{k} {own} {sorted(allx)}"
 
 
-@asset(inputs={"own": x, "alla": collect(a)}, partitions={"d": partitions(D)})
+@asset(cutoff=True, inputs={"own": x, "alla": collect(a)}, partitions={"d": partitions(D)})
 def y(d: str, own: int, alla: list) -> str:
     _called("y", d)
     return f"{d} {own} {sorted(alla)}"
 
 
-@asset(partitions={"k": partitions(K)})
+@asset(cutoff=True, partitions={"k": partitions(K)})
 def p(k: str) -> str:
     _called("p", k)
     return k
 
 
-@asset(inputs={"own": p}, partitions={"k": partitions(K)})
+@asset(cutoff=True, inputs={"own": p}, partitions={"k": partitions(K)})
 def q(k: str, own: str) -> str:
     _called("q", k)
     return own + own
@@ -234,7 +234,7 @@ def value(project: Path, pool: int, node: str) -> dict:
 def test_two_chains_that_collect_each_other_run_every_step(tmp_path, pool):
     project = make(tmp_path / "p", MUTUAL)
     assert cli(project, pool, "plan", "pipeline.py")["total_steps"] == 16
-    assert cli(project, pool, "get", "pipeline.py", "--dry-run")["summary"]["will_run"] == 16
+    assert cli(project, pool, "get", "pipeline.py", "--dry-run")["summary"]["will_run"] == 8
     assert not calls(project)
 
     d = cli(project, pool, "get", "pipeline.py")

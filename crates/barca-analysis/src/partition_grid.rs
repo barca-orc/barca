@@ -73,7 +73,7 @@ pub(crate) async fn chain_states(
         &[],
     )
     .await?;
-    let unknown: HashSet<String> = explained
+    let mut unknown: HashSet<String> = explained
         .steps
         .iter()
         .filter(|s| s.action.as_deref() == Some("unknown"))
@@ -110,21 +110,27 @@ pub(crate) async fn chain_states(
         for display in members.get(node).unwrap_or(&empty) {
             let step = barca_model::StepId::parse(display);
             let key = step.partition.suffix();
+            let waits = || {
+                inputs.iter().any(|u| {
+                    states
+                        .get(*u)
+                        .and_then(|s| s.get(&key))
+                        .is_some_and(|s| matches!(*s, state::FAILED | state::BLOCKED))
+                })
+            };
             let state = if pins.contains(display) {
                 state::PINNED
+            } else if unknown.contains(node) && waits() {
+                // A cutoff can defer a decision for the whole node. A failed
+                // prerequisite still blocks this particular key.
+                state::BLOCKED
             } else if !runs.contains(display) {
                 state::FRESH
             } else {
                 match latest.get(&key).map(|r| r.status.as_str()) {
                     Some("failed") => state::FAILED,
                     last => {
-                        let waits = inputs.iter().any(|u| {
-                            states
-                                .get(*u)
-                                .and_then(|s| s.get(&key))
-                                .is_some_and(|s| matches!(*s, state::FAILED | state::BLOCKED))
-                        });
-                        if waits {
+                        if waits() {
                             state::BLOCKED
                         } else if last.is_some() {
                             state::STALE
@@ -135,6 +141,16 @@ pub(crate) async fn chain_states(
                 }
             };
             own.insert(key, state);
+        }
+        // A failed aligned input blocks its key, but the other keys may already
+        // have settled. Preserve the known grid instead of hiding those results.
+        if own.values().any(|&s| s == state::BLOCKED)
+            && explained
+                .steps
+                .iter()
+                .any(|s| s.id == *node && s.reason.as_deref() == Some("cutoff_pending"))
+        {
+            unknown.remove(node);
         }
         states.insert(node.clone(), own);
     }

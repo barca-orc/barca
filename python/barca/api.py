@@ -188,10 +188,13 @@ def _read_final_output(output: Any, server: "bool | str" = False, run_id: str | 
         and all(isinstance(v, dict) and "_barca_artifact" in v for v in output.values())
     ):
         if server:
-            raise BarcaError(
-                "a partitioned target's values cannot be read from a server yet; "
-                "get it on this machine (server=False)"
-            )
+            if not run_id:
+                raise BarcaError("the server returned no run ID for the partitioned result")
+            url = _server_url(server)
+            return {
+                key: _server_output(url, run_id, ref["_barca_artifact"]["format"], key)
+                for key, ref in output.items()
+            }
         return {key: _read_output(ref) for key, ref in output.items()}
     return _read_output(output, server, run_id)
 
@@ -205,11 +208,7 @@ def _server_args(server: "bool | str") -> list[str]:
     return []
 
 
-def _server_url(server: "bool | str") -> str:
-    """The server URL as the CLI resolves it: the one given, else ``BARCA_SERVER``, else
-    ``[server] url`` in the nearest barca.toml at or above the cwd."""
-    if isinstance(server, str) and server:
-        return server.rstrip("/")
+def _configured_url() -> str:
     url = os.environ.get("BARCA_SERVER", "")
     if not url:
         cwd = Path.cwd()
@@ -219,29 +218,43 @@ def _server_url(server: "bool | str") -> str:
                 with toml.open("rb") as f:
                     url = tomllib.load(f).get("server", {}).get("url", "") or ""
                 break
+    return url.rstrip("/")
+
+
+def _server_url(server: "bool | str") -> str:
+    """The server URL as the CLI resolves it: the one given, else ``BARCA_SERVER``, else
+    ``[server] url`` in the nearest barca.toml at or above the cwd."""
+    if isinstance(server, str) and server:
+        return server.rstrip("/")
+    url = _configured_url()
     if not url:
         raise BarcaError("server=True but no server is configured (BARCA_SERVER or [server] url)")
     return url.rstrip("/")
 
 
-def _server_output(url: str, run_id: str, fmt: str) -> Any:
+def _server_output(url: str, run_id: str, fmt: str, partition: str | None = None) -> Any:
     """A served run's final artifact, read from ``GET /runs/{run_id}/output``."""
     import tempfile
 
     from barca.client import _Connection  # barca.client imports BarcaError from here
 
     server = _Connection(url, timeout=300)
-    try:
-        body = server._send("GET", f"/runs/{run_id}/output")
-    except (BarcaError, OSError) as e:
-        raise BarcaError(
-            f"cannot read the output of run {run_id} from {server.base_url}: "
-            f"{server._redact(str(e))}"
-        ) from None
+    endpoint = f"/runs/{run_id}/output"
+    if partition is not None:
+        from urllib.parse import urlencode
+
+        endpoint += "?" + urlencode({"partition": partition})
     suffix = _FORMAT_EXTENSIONS.get(fmt, "")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / f"output{suffix}"
-        path.write_bytes(body)
+        try:
+            with path.open("wb") as dest:
+                server._send("GET", endpoint, dest=dest, partitioned=partition is not None)
+        except (BarcaError, OSError) as e:
+            raise BarcaError(
+                f"cannot read the output of run {run_id} from {server.base_url}: "
+                f"{server._redact(str(e))}"
+            ) from None
         return deserialize(str(path), fmt)
 
 
@@ -278,7 +291,8 @@ def get(
     refresh_all: bool = False,
     cascade: bool = True,
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
-    server: bool | str = False,
+    server: bool | str | None = None,
+    sinks: str | None = None,
     batch: "str | int | dict[str, str | int] | None" = None,
     with_upstream: bool = False,
 ) -> Any:
@@ -300,9 +314,8 @@ def get(
     Remote table values are JSON rows.
 
     Assets come from cache when fresh. ``refresh=["asset", ...]`` re-materializes
-    those assets (the target may be one of them) and everything downstream of
-    them; ``cascade=False`` (``--no-cascade``) re-materializes only the named
-    ones. ``refresh_all=True`` re-materializes every asset in the cone.
+    those assets, which may include the target. Consumers check the resulting bytes.
+    ``refresh_all=True`` refreshes the full cone.
     Select a key or set with ``refresh=["source[account=A]", "source[account=C]"]``.
     Keyed refresh retains the complete target domain and fan-ins, reuses fresh siblings,
     and cascades only through affected keys (stopping at unchanged cutoff bytes).
@@ -324,8 +337,13 @@ def get(
     target: with a file only it raises :class:`BarcaError` (``kind == "usage"``).
     Without ``partition``, a target of more than 1000 keys raises :class:`BarcaError`: a
     run lists only the keys it computed then, so select the keys to read.
-    With ``server=``, the values are read on the server and come back as JSON (a table as a
-    list of row objects).
+    With an explicit ``partition=`` selection, remote values come back as JSON rows for
+    tables. Otherwise Python streams each listed artifact from the server and decodes it
+    locally.
+
+    By default a configured server runs the command. Pass ``server=False`` for local execution.
+    Local get defaults to sinks off. Use ``sinks="declared"`` to publish locally.
+    A long-running server publishes by default. Explicit settings take precedence.
 
     ``server=True`` runs it on the configured barca server (``BARCA_SERVER`` or
     ``[server] url``), ``server="https://..."`` on that one (``barca get --server``); files
@@ -337,6 +355,8 @@ def get(
 
     Returns the deserialized value of the target asset directly.
     """
+    if server is None:
+        server = False if "BARCA_WORKER" in os.environ else (True if _configured_url() else None)
     args: list[str] = ["get", target_or_file, *extra_files, "--json"]
     if cached_only is not False:
         if cached_only is not True and cached_only != "local":
@@ -353,13 +373,17 @@ def get(
         if server and not cached_only:
             # A server returns the selected keys' values read on it (``-o value``), as JSON.
             args += ["-o", "value"]
-    args += _server_args(server)
+    if sinks is not None:
+        args += ["--sinks", sinks]
+    if server is False:
+        args.append("--local")
+    args += _server_args(server or False)
     result = _exec(args)
     output = result.get("final_output")
     if cached_only and not server:
         return _read_cached_output(output)
     if output is not None:
-        return _read_final_output(output, server, result.get("run_id"))
+        return _read_final_output(output, server or False, result.get("run_id"))
     return output
 
 
@@ -367,7 +391,7 @@ def evaluate(
     targets: "str | list[str]",
     *files: str,
     given: "dict[str, Any]",
-    server: bool | str = False,
+    server: bool | str | None = None,
     queue: str | None = None,
     timeout: "int | float | None" = None,
 ) -> Any:
@@ -375,8 +399,8 @@ def evaluate(
 
     ``given={"raw_form": {...}}`` replaces the output of each named node for this call
     only (``barca evaluate TARGET --given NODE=VALUE``). The assets that read a given value
-    on the way to a target are computed; every other input is read as the project last
-    recorded it and never computed. Nothing is recorded in the project: ``get`` returns
+    on the way to a target are computed. Supply every other input explicitly.
+    Evaluation leaves materialized values unchanged. ``get`` returns
     what it returned before. A value is anything ``json.dumps`` writes (NaN and infinity
     are refused with :class:`ValueError`); a table is given as a list of row dicts.
 
@@ -385,16 +409,16 @@ def evaluate(
 
     A step that fails raises :class:`BarcaError` (``kind == "step_failed"``), and so does
     a request that cannot be evaluated (``kind == "usage"``): a given node that is not an
-    unpartitioned asset, a target that reads no given node, an input with no recorded
-    result.
+    unpartitioned asset, a target that reads no given node, a missing input.
 
     ``timeout=`` is how long it may take, in seconds (default 60, ``--timeout``): past it
     the evaluation is cancelled and :class:`BarcaError` is raised (``kind == "infra"``).
 
-    ``server=True`` evaluates on the configured barca server (``BARCA_SERVER`` or
-    ``[server] url``), ``server="https://..."`` on that one, against its deployed code and
-    results; files are then optional. The server must list each given node under
-    ``[server] given`` in its barca.toml, or it refuses (``kind == "usage"``). There the
+    By default a configured server receives the given values and evaluates its deployed
+    code. Files are optional there. Use ``server=False`` to stay local, ``server=True`` to
+    require a configured server or ``server="https://..."`` to choose one.
+    The server must list each given node under ``[server] given`` in its barca.toml,
+    or it refuses (``kind == "usage"``). There the
     evaluation is a run in the server's queue: ``queue="first"`` puts it ahead of every
     waiting run where the server allows it (``--queue``).
     """
@@ -417,7 +441,11 @@ def evaluate(
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(value, handle, allow_nan=False)
             args += ["--given", f"{node}=@{path}"]
-        result = _exec(args + _server_args(server))
+        if server is False or (server is None and "BARCA_WORKER" in os.environ):
+            args.append("--local")
+        elif server is not None:
+            args += _server_args(server)
+        result = _exec(args)
     values = result.get("values", {})
     return values if several else values.get(names[0])
 
@@ -451,28 +479,32 @@ def run(
     refresh_all: bool = False,
     cascade: bool = True,
     partition: "str | dict[str, Any] | list[dict[str, Any]] | None" = None,
-    server: bool | str = False,
+    server: bool | str | None = None,
+    sinks: str | None = None,
     batch: "str | int | dict[str, str | int] | None" = None,
     with_upstream: bool = False,
 ) -> Any:
     """Run a task (and its cone). The task always re-runs.
 
+    Use ``server=False`` to ignore a configured server and ``sinks="off"`` to skip publication.
     Upstream assets are served from cache when fresh (same as ``get``). Pass
     ``refresh=["source[account=A]", "source[account=C]"]`` refreshes a set of keys
     while keeping the full target domain, cached siblings and complete fan-ins.
     Each keyed selector names one dimension and value. Use
-    ``refresh=["asset_name", ...]`` to force re-materialize those assets and every
-    asset downstream of them in the task's cone; add ``cascade=False``
-    (``--no-cascade``) to re-materialize only the named assets. Pass
+    ``refresh=["asset_name", ...]`` to recompute those assets. Consumers check
+    output bytes by default. Disable forced propagation with ``cascade=False``
+    (``--no-cascade``). Pass
     ``refresh_all=True`` to refresh every upstream asset. ``partition=`` selects partition
     keys across the task's cone, as for :func:`get` (``--partition``), and
     ``with_upstream=True`` lets it compute a fan-in the selected keys read. ``server=`` runs it
     on a barca server, and ``batch=`` overrides ``batch=``, as for :func:`get`.
 
-    A partitioned task returns a dict of partition key to value (tables as JSON rows),
+    A partitioned task returns a dict of partition key to decoded value,
     as ``get`` does. A large partition summary requires selecting keys with ``partition=``.
     Returns the value of the target task, or its keyed values when partitioned.
     """
+    if server is None:
+        server = False if "BARCA_WORKER" in os.environ else (True if _configured_url() else None)
     args: list[str] = ["run", target, *files, "--json"]
     args += _refresh_args(refresh, refresh_all, cascade)
     args += _batch_args(batch)
@@ -480,11 +512,15 @@ def run(
         args += ["--with-upstream"]
     if partition is not None:
         args += ["--partition", partition if isinstance(partition, str) else json.dumps(partition)]
-    args += _server_args(server)
+    if sinks is not None:
+        args += ["--sinks", sinks]
+    if server is False:
+        args.append("--local")
+    args += _server_args(server or False)
     result = _exec(args)
     output = result.get("final_output")
     if output is not None:
-        return _read_final_output(output, server, result.get("run_id"))
+        return _read_final_output(output, server or False, result.get("run_id"))
     return output
 
 
@@ -571,16 +607,16 @@ def signed_url(uri: str, expires: "int | float | datetime.timedelta" = 3600) -> 
 
 
 def sink_path(declared: str) -> "str | None":
-    """Where the current run writes the ``@sink`` declared at ``declared``. Experimental.
+    """Where the current run writes the ``sink`` declared at ``declared``. Experimental.
 
     For code that reads a sink's file itself (a sensor that watches it, a step that opens
-    it): call this with the path as written in ``@sink(...)`` instead of repeating the
+    it): call this with the path as written in ``sink(...)`` instead of repeating the
     literal, and the code follows a run whose sinks are redirected. Returns ``declared``
     unchanged in a run that writes sinks where they are declared (and outside a run), the
     path under the directory of ``--sinks local:<dir>`` (``barca docs sinks`` has the
     mapping), and ``None`` in a run with ``--sinks off``, which writes no sink.
 
-    The path is the one given to ``@sink``: for a partitioned asset's file sink the key is
+    The path is the one given to ``sink``: for a partitioned asset's file sink the key is
     still inserted before the extension, and a dataset sink (a path ending in ``/``) is a
     directory. It says where the file is written, not that it exists: a sink is published
     after its step, so declare the asset as an input when the order matters.

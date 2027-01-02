@@ -17,6 +17,7 @@ The `--help` snapshots and the flag tables live in `crates/barca-cli/src/contrac
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -418,11 +419,16 @@ UPSTREAM_CASES: list[tuple[str, list[str], str, int]] = [
 PARTITION_RUN_CASE = ("run_partitioned", ["run", "per_key", "pipeline.py", "--json"], "stdout", 0)
 # An asset with a `@sink` (#1004): its step reports `sink_seconds` in the run and in history.
 SINK_CASES: list[tuple[str, list[str], str, int]] = [
-    ("get_sink", ["get", "exported", "pipeline.py", "--json"], "stdout", 0),
+    ("get_sink", ["get", "exported", "pipeline.py", "--sinks", "declared", "--json"], "stdout", 0),
     ("history_sink", ["history", "RUN_ID", "--json"], "stdout", 0),
 ]
 # An asset whose `@sink` cannot be published (#1006): the run succeeds and reports it owed.
-SINK_OWED_CASE = ("get_sinks_owed", ["get", "exported", "pipeline.py", "--json"], "stdout", 0)
+SINK_OWED_CASE = (
+    "get_sinks_owed",
+    ["get", "exported", "pipeline.py", "--sinks", "declared", "--json"],
+    "stdout",
+    0,
+)
 # A run whose sinks are redirected (#1389): the run reports `sinks_mode`.
 SINKS_MODE_CASE = (
     "get_sinks_mode",
@@ -904,7 +910,7 @@ def runs(tmp_path_factory) -> dict:
     sink_case = tmp_path_factory.mktemp("contract_sink")
     (sink_case / "pipeline.py").write_text(
         "from barca import asset, sink\n"
-        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+        "@asset()\ndef exported() -> dict:\n    return {'x': 1}\nsink('out.json', asset=exported)\n"
     )
     sink_run = None
     for case, argv, stream, code in SINK_CASES:
@@ -923,7 +929,7 @@ def runs(tmp_path_factory) -> dict:
     owed_case = tmp_path_factory.mktemp("contract_sink_owed")
     (owed_case / "pipeline.py").write_text(
         "from barca import asset, sink\n"
-        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+        "@asset()\ndef exported() -> dict:\n    return {'x': 1}\nsink('out.json', asset=exported)\n"
     )
     # A directory at the sink's path: the sink cannot be published.
     (owed_case / "out.json" / "theirs").mkdir(parents=True)
@@ -940,7 +946,7 @@ def runs(tmp_path_factory) -> dict:
     mode_case = tmp_path_factory.mktemp("contract_sinks_mode")
     (mode_case / "pipeline.py").write_text(
         "from barca import asset, sink\n"
-        "@asset()\n@sink('out.json')\ndef exported() -> dict:\n    return {'x': 1}\n"
+        "@asset()\ndef exported() -> dict:\n    return {'x': 1}\nsink('out.json', asset=exported)\n"
     )
     case, argv, stream, code = SINKS_MODE_CASE
     proc = subprocess.run(
@@ -1417,6 +1423,61 @@ def test_sql_script_schema_includes_success_and_parse_failure(runs):
     assert fields["error"] == ("null|string", True)
 
 
+@pytest.mark.skipif(not shutil.which("duckdb"), reason="needs DuckDB CLI")
+def test_graph_duckdb_assets_without_python(tmp_path):
+    (tmp_path / "barca.toml").write_text("")
+    (tmp_path / "duckdb").symlink_to(shutil.which("duckdb"))
+    binary = shutil.copy(_find_binary(), tmp_path / "barca")
+    env = _env()
+    env.pop("VIRTUAL_ENV", None)
+    env["PATH"] = str(tmp_path)
+    source = {
+        "id": "numbers",
+        "kind": "asset",
+        "runtime": "duckdb",
+        "output_format": "parquet",
+        "content": {"sql": "SELECT 21 AS n"},
+    }
+    result = {
+        **source,
+        "id": "doubled",
+        "inputs": {"numbers": {"node": "numbers", "format": "parquet"}},
+        "content": {"sql": "SELECT n * 2 AS answer FROM numbers"},
+    }
+
+    def invoke():
+        return subprocess.run(
+            [binary, "graph", "-", "doubled"],
+            cwd=tmp_path,
+            env=env,
+            input=json.dumps(
+                {"schema_version": 1, "graph_id": "tables", "nodes": [source, result]}
+            ),
+            capture_output=True,
+            text=True,
+            timeout=RUN,
+        )
+
+    first = invoke()
+    assert first.returncode == 0, (first.stderr, first.stdout)
+    data = json.loads(first.stdout)
+    assert data["steps_executed"] == 2
+    path = data["final_output"]["_barca_artifact"]["path"]
+    assert (
+        subprocess.check_output(
+            ["duckdb", "-csv", "-noheader", "-c", f"select answer from '{path}'"],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+        == "42"
+    )
+    assert json.loads(invoke().stdout)["steps_executed"] == 0
+    result["content"]["sql"] = "SELECT missing FROM numbers"
+    failed = invoke()
+    assert failed.returncode != 0
+    assert "missing" in failed.stdout + failed.stderr
+
+
 def test_graph_file_and_stdin_share_planning_execution_and_cache(tmp_path):
     (tmp_path / "barca.toml").write_text("")
     (tmp_path / "graph.py").write_text(GRAPH_SOURCE)
@@ -1461,7 +1522,11 @@ def test_graph_file_and_stdin_share_planning_execution_and_cache(tmp_path):
         ({"nodes": [{**_graph_asset("result"), "content": {}}]}, "content: missing field"),
         (
             {"nodes": [{**_graph_asset("result"), "runtime": "duckdb"}]},
-            "result is a step of the runtime 'duckdb'",
+            "DuckDB requires content.sql",
+        ),
+        (
+            {"nodes": [{**_graph_asset("result"), "runtime": "unsupported"}]},
+            "result is a step of the runtime 'unsupported'",
         ),
     ],
 )

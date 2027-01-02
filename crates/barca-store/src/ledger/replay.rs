@@ -134,6 +134,7 @@ mod tests {
                     return Err(LedgerError::Unreachable("connection lost".into()));
                 }
                 Ok(LookupResponse {
+                    graph_digest: None,
                     results: request
                         .hashes
                         .iter()

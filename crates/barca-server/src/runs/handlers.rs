@@ -116,7 +116,9 @@ async fn create_run(
     // A request naming a paused node says it means it (`--allow-paused`).
     if !request.allow_paused {
         let paused = barca_service::pauses::list(&state.config.resolved.db_path).await?;
-        if let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id)) {
+        if !paused.iter().any(|p| p.id == "*")
+            && let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id))
+        {
             return Err(ApiError::run(
                 barca_service::pauses::refused(id),
                 Context {
@@ -265,7 +267,9 @@ pub async fn replay_run(
     }
     if scope.tick.is_none() && !scope.allow_paused_targets {
         let paused = barca_service::pauses::list(&state.config.resolved.db_path).await?;
-        if let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id)) {
+        if !paused.iter().any(|p| p.id == "*")
+            && let Some(id) = nodes.iter().find(|id| paused.iter().any(|p| &p.id == *id))
+        {
             return Err(ApiError::run(
                 barca_service::pauses::refused(id),
                 context(command, &files),
@@ -739,26 +743,92 @@ pub async fn events(
 pub async fn output(
     State(state): State<AppState>,
     Path(run_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let view = view(&state, &run_id).await?;
-    if matches!(view.run.status.as_str(), "pending" | "running") {
-        return Err(ApiError::Conflict(format!(
-            "run '{run_id}' has not finished\nWait for its `run_finished` event, then ask again."
-        )));
-    }
     let no_output = || {
         ApiError::NotFound(format!(
             "run '{run_id}' has no final output: only a successful run of one target has one"
         ))
     };
-    let live = state
-        .runs
-        .registry
-        .get(&run_id)
-        .and_then(|r| r.result.as_ref().and_then(|r| r.final_output.clone()));
+    let partition = query.get("partition");
+    if query.get("versions").is_some_and(|v| v == "true") {
+        use barca_service::resolutions::Line;
+        if partition.is_some() {
+            return Err(ApiError::BadRequest(
+                "versions covers all output keys".into(),
+            ));
+        }
+        let run = view(&state, &run_id).await?;
+        if run.run.outcome.as_ref().map(Outcome::status) != Some(OutcomeStatus::Success) {
+            return Err(no_output());
+        }
+        if let Some(entry) = state.runs.registry.get(&run_id)
+            && !entry.cached_versions.is_empty()
+        {
+            return Ok(
+                Json(json!({"run_id":run_id,"versions":entry.cached_versions})).into_response(),
+            );
+        }
+        // The step summary collapses keys. Read the same run ledger as history --keys,
+        // including the versions resolved from cache, without exposing artifact paths.
+        let target = run
+            .run
+            .target
+            .as_deref()
+            .filter(|t| !t.contains(','))
+            .ok_or_else(no_output)?;
+        let snapshot = state.reads.snapshot_db().await?;
+        let mut versions = std::collections::BTreeMap::new();
+        let mut complete = true;
+        barca_service::resolutions::visit(
+            &snapshot.path,
+            &run_id,
+            Some(target),
+            |line| match line {
+                Line::Run(run) => complete &= run.recorded,
+                Line::Key(key) => match key.run_hash {
+                    Some(hash) if key.exact => {
+                        versions.insert(key.node_id, hash);
+                    }
+                    _ => complete = false,
+                },
+                Line::Node(node) => complete &= node.exact,
+            },
+        )
+        .await?;
+        if !complete || versions.is_empty() {
+            return Err(ApiError::Conflict("run lacks exact key versions".into()));
+        }
+        return Ok(Json(json!({"run_id": run_id, "versions": versions})).into_response());
+    }
+    let live = state.runs.registry.get(&run_id).and_then(|r| {
+        if r.status != RunStatus::Success {
+            return None;
+        }
+        let result = r.result.as_ref()?;
+        if let Some(key) = partition {
+            let keys = result.partitions.as_ref()?;
+            keys.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, output)| output.clone())
+        } else {
+            result.final_output.clone()
+        }
+    });
     let (path, format) = match live {
         Some(oref) => (oref.path, oref.format),
         None => {
+            let view = view(&state, &run_id).await?;
+            if matches!(view.run.status.as_str(), "pending" | "running") {
+                return Err(ApiError::Conflict(format!(
+                    "run '{run_id}' has not finished\nWait for its `run_finished` event, then ask again."
+                )));
+            }
+            if partition.is_some() {
+                return Err(ApiError::NotFound(format!(
+                    "run '{run_id}' has no listed output for this partition"
+                )));
+            }
             if view.run.outcome.as_ref().map(Outcome::status) != Some(OutcomeStatus::Success) {
                 return Err(no_output());
             }
@@ -792,7 +862,7 @@ pub async fn output(
         }
     };
     let read = path.clone();
-    let bytes = tokio::task::spawn_blocking(move || barca_service::packs::read(&read))
+    let reader = tokio::task::spawn_blocking(move || barca_service::packs::open(&read))
         .await
         .map_err(|e| ApiError::Barca(BarcaError::Other(e.to_string())))?
         .map_err(|e| {
@@ -801,7 +871,19 @@ pub async fn output(
             ))
         })?;
     let content_type = barca_service::artifact_format::content_type(&format);
-    Ok(([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response())
+    use tokio::io::AsyncReadExt;
+    let limit = reader.limit();
+    let file = tokio::fs::File::from_std(reader.into_inner()).take(limit);
+    let body =
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 65536));
+    let mut response = ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response();
+    if partition.is_some() {
+        response.headers_mut().insert(
+            "x-barca-partitioned",
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
+    Ok(response)
 }
 
 /// `GET /runs` — durable run history joined with this server's live runs: the runs in

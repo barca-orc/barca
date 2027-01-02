@@ -54,7 +54,7 @@ uv run barca get pipeline.py
 
 ```
 [barca] 2/2 steps | done in 0.0s
-Run 151401da97ef | all assets in 0.133s (2 steps, 1 phase)
+Run 151401da97ef | all assets in 0.133s (2 steps, 2 phases)
 
 .barca/artifacts/pipeline.py--summary/2d10c4c5ef45….json
   {
@@ -90,7 +90,7 @@ uv run barca get pipeline.py
 ```
 
 ```
-Run 151168b9247f | all assets in 0.011s (0 steps, 1 phase)
+Run 151168b9247f | all assets in 0.011s (0 steps, 2 phases)
 
 .barca/artifacts/pipeline.py--summary/2d10c4c5ef45….json
   {
@@ -161,7 +161,7 @@ uv run barca get summary
 
 ```
 [barca] 1/2 steps | done in 0.0s
-Run 15134f24969a | got 'summary' in 0.068s (1 step, 1 phase)
+Run 15134f24969a | got 'summary' in 0.068s (1 step, 2 phases)
 
 .barca/artifacts/pipeline.py--summary/029a5a3b4fad….json
   {

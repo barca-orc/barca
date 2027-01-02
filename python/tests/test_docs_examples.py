@@ -351,7 +351,7 @@ def test_partitions_topic_keyed_sensor_example(binary, topics, tmp_path):
 
 
 def test_partitions_topic_batched_example(binary, topics, tmp_path):
-    """The manual's 20-key set-based example reruns just three changed keys per asset."""
+    """The manual's 20-key set-based example rechecks three retailers with unchanged data."""
     code = next(b for b in blocks(topics["partitions"], "python") if "reading orders of" in b)
     (tmp_path / "pipeline.py").write_text(code)
     versions = {f"r{i:02}": "a" for i in range(20)}
@@ -367,14 +367,87 @@ def test_partitions_topic_batched_example(binary, topics, tmp_path):
     (tmp_path / "versions.json").write_text(json.dumps(versions))
     result(barca(binary, tmp_path, "get", "retailer_versions", "pipeline.py"))
     dry = result(barca(binary, tmp_path, "get", "scored", "pipeline.py", "--dry-run", "--json"))
-    for name in ("orders", "scored"):
-        step = next(s for s in dry["steps"] if s["id"] == f"pipeline.py:{name}")
-        assert step["batch"] == {"grouping": "batch=all", "keys": 3, "calls": 1}
+    steps = {s["id"]: s for s in dry["steps"]}
+    assert steps["pipeline.py:orders"]["batch"] == {"grouping": "batch=all", "keys": 3, "calls": 1}
+    assert steps["pipeline.py:scored"]["action"] == "unknown"
     proc = barca(binary, tmp_path, "get", "scored", "pipeline.py")
     tick = result(proc)
-    assert tick["steps_executed"] == 7
+    assert tick["steps_executed"] == 4  # sensor and three orders, identical rows keep scored cached
     logs = result(barca(binary, tmp_path, "logs", tick["run_id"], "--json"))
     assert "reading orders of 3 retailers" in [line["line"] for line in logs]
+
+    # A row can change without an update to the producer's version file.
+    with (tmp_path / "orders.csv").open("a") as source:
+        source.write("r03,7\n")
+    changed = result(barca(binary, tmp_path, "get", "scored", "pipeline.py"))
+    assert partition_keys_run(changed) == {
+        "pipeline.py:orders": ["retailer=r03"],
+        "pipeline.py:scored": ["retailer=r03"],
+    }
+    assert changed["final_output"]["retailer=r03"] == [{"retailer": "r03", "total": 11, "n": 3}]
+
+
+def site_example(path, marker):
+    root = Path(__file__).resolve().parents[2]
+    page = root / path if path == "README.md" else root / "site/src/content/docs" / path
+    if not page.exists():
+        pytest.skip("site docs are not in this checkout")
+    return next(b for b in blocks(page.read_text(), "python") if marker in b)
+
+
+@pytest.mark.parametrize(
+    ("page", "marker", "target", "expected"),
+    [
+        ("README.md", "def orders_csv()", "orders", ["1,10", "2,20"]),
+        ("guide.md", "def orders_csv()", "order_count", 2),
+        ("examples/sensors.md", "def orders_version()", "total", {"rows": 2, "amount": 30}),
+    ],
+)
+def test_site_csv_assets_use_the_observed_data(binary, tmp_path, page, marker, target, expected):
+    code = site_example(page, marker)
+    # Replace the file between observation and consumption to detect any second read.
+    code = code.replace(
+        'return Path("orders.csv").read_text()',
+        'text = Path("orders.csv").read_text()\n    Path("orders.csv").unlink()\n    return text',
+    )
+    (tmp_path / "pipeline.py").write_text(code)
+    source = tmp_path / "orders.csv"
+    source.write_text("id,amount\n1,10\n2,20\n")
+    run = result(barca(binary, tmp_path, "get", target, "pipeline.py"))
+    assert not source.exists()
+    assert run["final_output"] == expected
+
+
+def test_site_tasks_share_model_data_and_order_effects(binary, tmp_path):
+    code = site_example("examples/tasks.md", "def smoke_test(")
+    (tmp_path / "pipeline.py").write_text(code)
+
+    def run(*args):
+        return result(barca(binary, tmp_path, "run", "notify", "pipeline.py", "--json", *args))
+
+    first = run()
+    assert first["steps_executed"] == 5
+    assert run()["steps_executed"] == 3
+    refreshed = run("--refresh", "raw_data")
+    assert refreshed["steps_executed"] == 4
+    assert not refreshed["warnings"]
+
+
+def test_site_asset_refresh_uses_content_by_default(binary, tmp_path):
+    code = site_example("examples/one-asset-one-input.md", "def a()")
+    path = tmp_path / "pipeline.py"
+    path.write_text(code)
+
+    def get(*args):
+        return result(barca(binary, tmp_path, "get", "b", "pipeline.py", *args))
+
+    assert get()["steps_executed"] == 2
+    path.write_text(code.replace('"banana"', '"ban" + "ana"'))
+    assert get()["steps_executed"] == 1
+    for flags in [[], ["--no-cascade"]]:
+        run = get("--refresh", "a", *flags)
+        assert run["steps_executed"] == 1 and not run["warnings"]
+    assert get("--refresh-all")["steps_executed"] == 2
 
 
 def test_overview_topic_example(binary, topics, tmp_path):
@@ -633,14 +706,14 @@ def test_assets_topic_env_example(binary, topics, tmp_path):
     # A secret is part of the hash but never printed.
     secret = get(SOURCE_CSV="b.csv", API_TOKEN="hunter2")
     out = result(secret)
-    assert out["steps_executed"] == 2
+    assert out["steps_executed"] == 1  # token changed, raw returned identical bytes
     raw = next(s for s in out["steps"] if s["id"] == "pipeline.py:raw")
     assert raw["env"]["API_TOKEN"] == "<redacted>"
     assert "hunter2" not in secret.stdout + secret.stderr
     assert "API_TOKEN=<redacted>" in secret.stderr
 
     # Unset and empty are different values.
-    assert result(get(SOURCE_CSV="b.csv", API_TOKEN=""))["steps_executed"] == 2
+    assert result(get(SOURCE_CSV="b.csv", API_TOKEN=""))["steps_executed"] == 1
 
     nodes = result(barca(binary, tmp_path, "list", "pipeline.py", "--json"))["nodes"]
     by_id = {n["id"]: n for n in nodes}
@@ -874,12 +947,12 @@ def test_sinks_topic_example(binary, topics, tmp_path):
     pytest.importorskip("pyarrow")
     pd = pytest.importorskip("pandas")
 
-    code = blocks(topics["sinks"], "python")[0]
+    code = next(c for c in blocks(topics["sinks"], "python") if "s3://my-bucket" in c)
     remote = "s3://my-bucket/exports/orders.parquet"
     assert remote in code
     # Same pipeline, with the remote sink pointed at a local path.
     (tmp_path / "pipeline.py").write_text(code.replace(remote, "./remote/orders.parquet"))
-    result(barca(binary, tmp_path, "get", "pipeline.py"))
+    result(barca(binary, tmp_path, "get", "--sinks", "declared", "pipeline.py"))
     expected = [{"id": 1, "amount": 9.5}, {"id": 2, "amount": 20.0}]
     for path in ("exports/orders.parquet", "remote/orders.parquet"):
         assert pd.read_parquet(tmp_path / path).to_dict("records") == expected, path
@@ -893,7 +966,7 @@ def test_sinks_topic_dataset_example(binary, topics, tmp_path):
     body = topics["sinks"]
     code = next(b for b in blocks(body, "python") if "partition_by=" in b)
     (tmp_path / "pipeline.py").write_text(code)
-    result(barca(binary, tmp_path, "get", "scored", "pipeline.py"))
+    result(barca(binary, tmp_path, "get", "--sinks", "declared", "scored", "pipeline.py"))
     shown = next(b for b in blocks(body, "") if b.startswith("exports/scored/_barca_sink.json"))
     written = sorted(
         p.relative_to(tmp_path).as_posix() for p in (tmp_path / "exports").rglob("*") if p.is_file()
@@ -923,10 +996,10 @@ def sink_failure(run: subprocess.CompletedProcess) -> dict:
 def test_a_parquet_sink_of_a_non_frame_fails_the_step(binary, tmp_path):
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, sink\n\n\n"
-        "@asset()\n@sink('./exports/banana.parquet')\n"
-        "def banana() -> dict:\n    return {'a': 1}\n"
+        "@asset()\n"
+        "def banana() -> dict:\n    return {'a': 1}\nsink('./exports/banana.parquet', asset=banana)\n"
     )
-    run = barca(binary, tmp_path, "get", "banana", "pipeline.py")
+    run = barca(binary, tmp_path, "get", "--sinks", "declared", "banana", "pipeline.py")
     assert "cannot be written as parquet" in sink_failure(run)["error"]
     assert not (tmp_path / "exports" / "banana.parquet").exists()
 
@@ -936,10 +1009,10 @@ def test_a_sink_whose_destination_refuses_it_is_owed(binary, tmp_path):
     JSON has `sinks`, a warning names the step and the sink."""
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, sink\n\n\n"
-        "@asset()\n@sink('nosuchscheme://bucket/x.json')\n"
-        "def banana() -> dict:\n    return {'a': 1}\n"
+        "@asset()\n"
+        "def banana() -> dict:\n    return {'a': 1}\nsink('nosuchscheme://bucket/x.json', asset=banana)\n"
     )
-    run = barca(binary, tmp_path, "get", "banana", "pipeline.py")
+    run = barca(binary, tmp_path, "get", "--sinks", "declared", "banana", "pipeline.py")
     owed = result(run)["sinks"]
     assert owed["owed"] == 1 and owed["nodes"] == ["pipeline.py:banana"], owed
     assert "nosuchscheme" in owed["error"], owed
@@ -953,10 +1026,10 @@ def test_partitioned_sinks_insert_the_key_before_the_extension(binary, tmp_path)
     (tmp_path / "pipeline.py").write_text(
         "from barca import asset, partitions, sink\n\n\n"
         "@asset(partitions={'region': partitions(['emea', 'amer'])})\n"
-        "@sink('./out/out.json')\n"
-        "def per_region(region: str) -> dict:\n    return {'region': region}\n"
+        ""
+        "def per_region(region: str) -> dict:\n    return {'region': region}\nsink('./out/out.json', asset=per_region)\n"
     )
-    result(barca(binary, tmp_path, "get", "per_region", "pipeline.py"))
+    result(barca(binary, tmp_path, "get", "--sinks", "declared", "per_region", "pipeline.py"))
     written = sorted(p.name for p in (tmp_path / "out").iterdir())
     assert written == ["out_region_amer.json", "out_region_emea.json"]
 
@@ -981,12 +1054,12 @@ def test_tasks_topic_several_targets_example(binary, topics, tmp_path):
 
 
 def test_cache_topic_external_data_sensor_example(binary, topics, tmp_path):
-    """The etag sensor re-runs its consumers when the data changes in place, and only then; a
+    """The CSV sensor re-runs its consumers when the data changes in place, and only then; a
     dry run predicts from the sensor's last output, and is `unknown` before it ever ran (#183)."""
     (code,) = (
         b
         for b in blocks(topics["external-data"], "python")
-        if "def orders_etag" in b and "@asset" in b
+        if "def orders_csv" in b and "@asset" in b
     )
     (tmp_path / "pipeline.py").write_text(code)
     (tmp_path / "orders.csv").write_text("id,total\n1,10\n")
@@ -1006,14 +1079,14 @@ def test_cache_topic_external_data_sensor_example(binary, topics, tmp_path):
     assert first["steps_executed"] == 3 and first["final_output"] == 2
 
     second = get()
-    assert second["steps_executed"] == 1, "only the sensor runs when the etag is unchanged"
+    assert second["steps_executed"] == 1, "only the sensor runs when the text is unchanged"
     assert by_name(second)["bronze"]["status"] == "cached"
 
     (tmp_path / "orders.csv").write_text("id,total\n1,10\n2,20\n")
     dry = by_name(get("--dry-run"))
     assert dry["bronze"]["action"] == "cached"
     assert (
-        "assumes sensor 'orders_etag' returns the same value as its last run"
+        "assumes sensor 'orders_csv' returns the same value as its last run"
         in dry["bronze"]["detail"]
     )
     third = get()
@@ -1316,19 +1389,19 @@ def test_sql_topic_health_queries(binary, topics, tmp_path):
         def same_gap(gap_seconds: int, minutes: range) -> None:
             """`gap_seconds` is read at the start of the clock's minute (`barca docs
             status-fields`, "Root"), and each `barca sql` reads the clock itself. Two answers
-            from the same minute are equal; with minutes between them, each of the four nodes
+            from the same minute are equal; with minutes between them, each of the two nodes with known gaps
             (all `unbounded`: nothing brings them closer to fresh) is 60 seconds further behind
             per minute. Nothing else may differ."""
             later = gap_seconds - total["gap_seconds"]
-            assert later in {4 * 60 * (m - t) for m in minutes for t in total_minutes}, (
+            assert later in {2 * 60 * (m - t) for m in minutes for t in total_minutes}, (
                 gap_seconds,
                 total,
             )
 
         ((total,), total_minutes) = asked(gap)
         assert (total["not_fresh"], total["unbounded"]) == (4, 4), total
-        # Four nodes, each out of date for the hour since the file was written.
-        assert 4 * 3500 <= total["gap_seconds"] <= 4 * 3700, total
+        # Two roots have measurable gaps. The other two await their inputs.
+        assert 2 * 3500 <= total["gap_seconds"] <= 2 * 3700, total
 
         ((file,), file_minutes) = asked(by_file)
         assert (file["file"], file["not_fresh"]) == ("pipeline.py", 4), file
@@ -1354,8 +1427,6 @@ def test_sql_topic_health_queries(binary, topics, tmp_path):
         unrefreshed = rows(no_path)
         assert [(r["name"], r["health"], r["root_node"]) for r in unrefreshed] == [
             ("ledger", "never_run", "pipeline.py:ledger"),
-            ("reviewed", "never_run", "pipeline.py:reviewed"),
-            ("totals", "never_run", "pipeline.py:ledger"),
         ], unrefreshed
         assert all(r["stale_since"] for r in unrefreshed), unrefreshed
 
@@ -1416,12 +1487,14 @@ def test_evaluate_topic_example(binary, topics, tmp_path):
     # Before the pipeline ran: an input outside the slice has no recorded result.
     refused = barca(binary, tmp_path, *evaluate, "raw_form=@form.json")
     assert refused.returncode == 2 and refused.stdout == "", refused
-    assert "Compute it first: barca get blocked_domains" in refused.stderr
+    assert "barca get blocked_domains" in refused.stderr
     assert not (tmp_path / ".barca" / "evaluate").exists()
 
     first = result(barca(binary, tmp_path, "get", "risk_score", "pipeline.py", "--json"))
     assert first["steps_executed"] == 4
 
+    assert barca(binary, tmp_path, *evaluate, "raw_form=@form.json").returncode == 2
+    evaluate = (*evaluate, 'blocked_domains=["spam.example"]', "--given")
     answer = result(barca(binary, tmp_path, *evaluate, "raw_form=@form.json"))
     kept = ("status", "steps_executed", "values", "targets", "warnings")
     assert {k: answer[k] for k in kept} == {k: shown[k] for k in kept}
@@ -1448,7 +1521,7 @@ def test_evaluate_topic_example(binary, topics, tmp_path):
     # "In Python".
     code = blocks(topic, "python")[1] + (
         '\nimport json\nprint(json.dumps([barca.evaluate("validated", "pipeline.py", '
-        'given={"raw_form": form}), out]))\n'
+        "given=given), out]))\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True
@@ -1466,11 +1539,14 @@ def test_evaluate_topic_example(binary, topics, tmp_path):
         assert status == 200 and body["status"] == "success", body
         assert body["values"] == shown["values"] and list(body) == list(shown)
         # Not listed under `[server] given`.
-        unlisted = {"targets": ["validated"], "given": {"blocked_domains": []}}
+        unlisted = {"targets": ["validated"], "given": {"validated": []}}
         status, body = server.request("POST", "/evaluate", unlisted)
         assert status == 403 and "[server] given" in body["error"], body
         # A failed step is still 200.
-        failing = {"targets": ["validated", "risk_score"], "given": {"raw_form": [1]}}
+        failing = {
+            "targets": ["validated", "risk_score"],
+            "given": {"raw_form": [1], "blocked_domains": []},
+        }
         status, body = server.request("POST", "/evaluate", failing)
         assert status == 200 and body["status"] == "failed" and body["values"] == {}, body
         assert {t["failed_node"] for t in body["targets"].values()} == {"pipeline.py:validated"}

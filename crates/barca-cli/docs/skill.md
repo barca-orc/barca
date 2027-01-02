@@ -50,20 +50,22 @@ corrected command (`barca run report pipeline.py`) and runs nothing.
 
 ## Several targets, refresh, cascade
 
+Configured servers execute `get` and `run` by default. Use `--local` to work independently
+or `--ledger` to compute here with a matching graph and shared store.
+
 Targets are separated by commas or spaces, before the files; every other list (`--refresh`,
 `--fields`) is comma-separated with no spaces:
 
 ```bash
 barca get src,total pipeline.py                   # one run; shared upstream runs once
 barca get src total pipeline.py                   # the same run
-barca run report pipeline.py --refresh src,clean  # re-run these and everything downstream
-barca run report pipeline.py --refresh clean --no-cascade   # only clean
+barca run report pipeline.py --refresh src,clean  # refresh these and check downstream inputs
+barca run report pipeline.py --refresh clean --no-cascade   # disable forced downstream refresh
 barca get total pipeline.py --refresh-all         # recompute an asset's whole cone
 ```
 
 - `--refresh a b` is an error that tells you to write `--refresh a,b`.
-- `--refresh` cascades: downstream assets re-run too (reason `refresh_cascade`). With
-  `--no-cascade` they stay cached, do not reflect the refresh, and barca warns.
+- By default, downstream consumers run when the refreshed output bytes change.
 - `get` and `run` take the same `--refresh`, `--no-cascade` and `--refresh-all`.
   In Python, force a full refresh with `refresh_all=True`.
 - Data that changes in place (a blob overwritten at the same path): an asset that reads a
@@ -71,7 +73,7 @@ barca get total pipeline.py --refresh-all         # recompute an asset's whole c
   `--dry-run` and `status` assume the sensor returns its last value; before it ever ran, its
   consumers are `unknown` (reason `sensor_output_unknown`). `--dry-run --poll-sensors` runs
   the sensors instead, records nothing, and says `up_to_date`. See `barca docs cache`.
-- A global asset that many partition keys read: `@asset(cutoff=True)` makes what reads it
+- A global asset that many partition keys read: `@asset(cutoff=True)` is the default and makes what reads it
   depend on the bytes it wrote, so a rerun with unchanged output reruns nothing below it.
   Before it runs, `--dry-run` and `status` report its consumers `unknown` (reason
   `cutoff_pending`). See `barca docs external-data`, "Early cutoff".

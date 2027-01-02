@@ -20,7 +20,7 @@ DAYS = ["d1", "d2"]
 REGIONS = ["emea", "amer", "apac"]
 
 
-@asset(partitions={"day": partitions(DAYS), "region": partitions(REGIONS)})
+@asset(cutoff=True, partitions={"day": partitions(DAYS), "region": partitions(REGIONS)})
 def events(day: str, region: str) -> list:
     if day == "d2" and region == "amer":
         raise ValueError(f"no rows for {region} on {day}")

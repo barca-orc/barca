@@ -33,6 +33,7 @@ mod ledger;
 mod pins;
 mod progress;
 mod project_socket;
+mod publication;
 mod queue;
 mod queue_routes;
 mod queue_view;
@@ -41,6 +42,7 @@ mod replay;
 mod reset;
 mod resolve;
 mod respond;
+mod revision;
 mod routes;
 mod run_model;
 mod running;
@@ -551,7 +553,7 @@ const TAKE_OVER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 fn sinks_line(cfg: &barca_service::config::ResolvedConfig) -> Option<String> {
     (!cfg.sinks.is_declared()).then(|| {
         format!(
-            "[barca] sinks: {} for every run of this server ({}); no @sink writes its declared \
+            "[barca] sinks: {} for every run of this server ({}); no sink writes its declared \
              destination. The setting is read now: after a change the server starts no run \
              until it is restarted",
             cfg.sinks.describe(),
@@ -563,8 +565,7 @@ fn sinks_line(cfg: &barca_service::config::ResolvedConfig) -> Option<String> {
 /// The line that names the project socket this server answers on.
 fn socket_line(socket: &project_socket::ProjectSocket) -> String {
     format!(
-        "[barca] project socket {} (barca commands in this project use this server; --local \
-         runs them here)",
+        "[barca] project socket {} (use --server=project to select this server)",
         socket.path().display()
     )
 }

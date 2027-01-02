@@ -2,11 +2,11 @@
 sidebar:
   order: 2
 title: "One Asset, One Input"
-description: One asset that reads another, rechecked with barca 0.42.0. What runs after each kind of change, and what --refresh and --no-cascade do.
+description: One asset that reads another, What runs after each kind of change, and what --refresh and --no-cascade do.
 ---
 
 Two assets, one reading the other: how the input is passed, and which steps run after each
-kind of change. Output on this page was captured with barca 0.30.2 and rechecked with 0.42.0.
+kind of change. The default cache policy compares the bytes each asset produces.
 
 This page used to be a design specification (a proposed decorator signature, an indexing
 step, a `.barcafiles/` layout). What follows is what the binary does. The shorter version of
@@ -63,7 +63,7 @@ barca get b pipeline.py
 
 ```
 [barca] 2/2 steps | done in 0.0s
-Run 5274349f8960 | got 'b' in 0.165s (2 steps, 1 phase)
+Run 5274349f8960 | got 'b' in 0.165s (2 steps, 2 phases)
 
 .barca/artifacts/pipeline.py--b/....json
   "BANANA"
@@ -99,22 +99,14 @@ imports nothing and prints only the `cached` lines.
 | Edit the body of `b` | cached | runs |
 | Edit the body of `a` (`"cherry"`) | runs | runs |
 | Put `a` back (`"banana"`) | cached | cached |
-| `barca get b pipeline.py --refresh a` | runs | runs |
-| `barca get b pipeline.py --refresh a --no-cascade` | runs | cached, with a warning |
+| Edit `a` to return `"ban" + "ana"` | runs | cached |
+| `barca get b pipeline.py --refresh a` | runs | cached |
+| `barca get b pipeline.py --refresh a --no-cascade` | runs | cached |
+| `barca get b pipeline.py --refresh-all` | runs | runs |
 
-- `b`'s run hash includes `a`'s run hash, so a change to `a` reaches `b`.
-- Putting `a` back restores its old run hash. The results stored under that hash are still on
-  disk, so nothing runs.
-- `--refresh a` recomputes `a` and everything downstream of it in the target's cone.
-- `--no-cascade` recomputes only what you name. `b` is then served from cache and does not
-  reflect the refresh; barca says so:
-
-  ```
-  [barca] warning: 'b' was served from cache but depends on refreshed 'a', so it does not reflect the refresh. Drop --no-cascade, add it to --refresh (for example --refresh a,b) or use --refresh-all.
-  ```
-
-  The run hash covers code and inputs' hashes, not output bytes. If `a` is not deterministic
-  and returns something new, `b` still matches its cached entry.
+The cache key for `b` includes a digest of the bytes produced by `a`. Changing the
+code of `a` without changing its output leaves `b` cached. Restoring an earlier
+definition can reuse both results.
 
 ## See what would run, and what is stored
 
@@ -124,13 +116,8 @@ After editing `a` and before running anything:
 barca status pipeline.py
 ```
 
-```
-NAME  KIND   STATE  WHY             LAST RUN                               SHAPE  DEPS
-a     asset  stale  changed: code   success 2026-10-21 21:07:49 UTC 0.00s  str    -
-b     asset  stale  upstream_stale  success 2026-10-21 21:07:49 UTC 0.00s  str    a
-
-0 cached, 2 stale, 0 never run, 0 partial, 0 unknown, 0 always run
-```
+Barca reports `a` as stale and `b` as unknown. It needs the new result of `a`
+to decide whether `b` will run.
 
 `--dry-run` answers the same question for one command and its flags. After editing only `b`:
 

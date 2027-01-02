@@ -51,7 +51,7 @@ instead (recorded as `cancelled`, reason `server shutdown`): exit code `1`. See
 [Server API](/reference/server-api-endpoints/#stopping-the-drain) and
 [Restarting without losing work](/reference/serve-ops/#restarting-without-losing-work).
 
-A server's runs write their `@sink`s as `BARCA_SINKS` and `sinks` under `[env.<name>]` in
+A server's runs write their sinks as `BARCA_SINKS` and `sinks` under `[env.<name>]` in
 barca.toml say when it starts (experimental; `serve` has no `--sinks` flag). When that is not
 `declared` the server prints `[barca] sinks: off for every run of this server (BARCA_SINKS);
 ...` at startup and reports `sinks_mode` in `GET /health`. A `get` or `run` sent to it from a

@@ -53,8 +53,14 @@ def check_inbox():
     let nodes = extract_nodes(src, "test.py").unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].kind, NodeKind::Sensor);
-    // Sensors default to Manual freshness
-    assert_eq!(nodes[0].freshness, Freshness::Manual);
+    assert_eq!(nodes[0].freshness, Freshness::Always);
+    let explicit = src
+        .replace("@sensor()", "@sensor(freshness=Manual)")
+        .replace("import sensor", "import sensor, Manual");
+    assert_eq!(
+        extract_nodes(&explicit, "test.py").unwrap()[0].freshness,
+        Freshness::Manual
+    );
 }
 
 #[test]
@@ -445,14 +451,24 @@ def fetch_prices(ticker: str) -> dict:
 // ═══════════════════════════════════════════════════════════════════════════════
 
 #[test]
+fn stacked_sink_is_rejected_even_on_a_helper_or_through_an_alias() {
+    for decorator in ["@publish", "@publish('old.json')", "@b.sink('old.json')"] {
+        let src = format!(
+            "import barca as b\nfrom barca import sink as publish\n{decorator}\ndef helper(): return 1\n"
+        );
+        assert!(rejected(&src).contains("stacked @sink"), "{src}");
+    }
+}
+
+#[test]
 fn single_sink() {
     let src = r#"
 from barca import asset, sink
 
 @asset()
-@sink("output/report.json", serializer="json")
 def report() -> dict:
     return {"rows": 42}
+sink("output/report.json", serializer="json", asset=report)
 "#;
     let nodes = extract_nodes(src, "test.py").unwrap();
     assert_eq!(nodes[0].sinks.len(), 1);
@@ -461,16 +477,16 @@ def report() -> dict:
 }
 
 #[test]
-fn multiple_sinks_stacked() {
+fn multiple_standalone_sinks() {
     let src = r#"
 from barca import asset, sink
 
 @asset()
-@sink("local/report.json", serializer="json")
-@sink("s3://my-bucket/report.parquet", serializer="parquet")
-@sink("tmp/report.txt", serializer="text")
 def report() -> dict:
     return {"rows": 42}
+sink("local/report.json", serializer="json", asset=report)
+sink("s3://my-bucket/report.parquet", serializer="parquet", asset=report)
+sink("tmp/report.txt", serializer="text", asset=report)
 "#;
     let nodes = extract_nodes(src, "test.py").unwrap();
     assert_eq!(nodes[0].sinks.len(), 3);
@@ -485,9 +501,9 @@ fn sink_without_serializer() {
 from barca import asset, sink
 
 @asset()
-@sink("output/data.json")
 def my_data() -> dict:
     return {}
+sink("output/data.json", asset=my_data)
 "#;
     let nodes = extract_nodes(src, "test.py").unwrap();
     assert_eq!(nodes[0].sinks.len(), 1);
@@ -909,9 +925,9 @@ def file_watcher():
     return (True, {"files": []})
 
 @asset(freshness=Always, tags={"team": "data"})
-@sink("output/raw.json", serializer="json")
 def ingest() -> dict:
     return {"rows": 100}
+sink("output/raw.json", serializer="json", asset=ingest)
 
 @asset(
     inputs={"raw": ingest, "trigger": file_watcher},
@@ -1155,7 +1171,7 @@ fn an_argument_from_old_documentation_is_rejected_on_each_decorator() {
         (
             "@asset()\n@sink(\"out.json\", mode=\"append\")",
             "mode",
-            "@sink",
+            "sink()",
         ),
     ] {
         let err = rejected(&with_decorators(decorators));
@@ -1195,7 +1211,14 @@ fn a_misspelt_argument_names_the_one_it_is_close_to() {
     ] {
         let err = rejected(&with_decorators(decorators));
         assert!(
-            err.contains(&format!("`{typo}` is not an argument of @")),
+            err.contains(&format!(
+                "`{typo}` is not an argument of {}",
+                if decorators.contains("@sink") {
+                    "sink()"
+                } else {
+                    "@"
+                }
+            )),
             "{decorators}: {err}"
         );
         assert!(
@@ -1246,8 +1269,8 @@ fn the_helpers_take_their_argument_by_position_only() {
         (
             "@asset()\n@sink(path=\"out.json\")",
             "path",
-            "@sink",
-            "@sink(\"path/to/file.json\", serializer=\"json\")",
+            "sink()",
+            "sink(\"path/to/file.json\", asset=report, serializer=\"json\")",
         ),
     ] {
         let err = rejected(&with_decorators(decorators));
@@ -1286,7 +1309,7 @@ fn the_helpers_take_their_argument_by_position_only() {
         "@asset()\n@sink(\"a.json\", path=\"b.json\")",
     ));
     assert!(
-        err.contains("`path` is passed by keyword to @sink, which takes it by position only."),
+        err.contains("`path` is passed by keyword to sink(), which takes it by position only."),
         "{err}"
     );
 }
@@ -1296,19 +1319,19 @@ fn the_number_of_positional_arguments_is_checked() {
     for (decorators, message, fix) in [
         (
             "@asset()\n@sink()",
-            "@sink takes one positional argument (`path`), and is called with none. @sink accepts: serializer",
-            "Write it like `@sink(\"path/to/file.json\", serializer=\"json\")`.",
+            "sink() takes one positional argument (`path`), and is called with none. sink() accepts: asset, server_only, serializer",
+            "Write it like `sink(\"path/to/file.json\", asset=report, serializer=\"json\")`.",
         ),
         (
             "@asset()\n@sink(serializer=\"json\")",
-            "@sink takes one positional argument (`path`), and is called with none.",
-            "Write it like `@sink(",
+            "sink() takes one positional argument (`path`), and is called with none.",
+            "Write it like `sink(",
         ),
         // `@sink("path", "json")` used to drop the serializer.
         (
             "@asset()\n@sink(\"out.txt\", \"json\")",
-            "@sink takes one positional argument (`path`), and is called with 2.",
-            "Pass the extra argument by keyword, like `@sink(\"path/to/file.json\", serializer=\"json\")`, or remove it.",
+            "sink() takes one positional argument (`path`), and is called with 2.",
+            "Pass the extra argument by keyword, like `sink(\"path/to/file.json\", asset=report, serializer=\"json\")`, or remove it.",
         ),
         (
             "@asset(partitions={\"k\": partitions([1], [2])})",
@@ -1389,7 +1412,7 @@ fn arguments_that_cannot_be_read_from_the_source_are_rejected() {
     assert!(err.contains("@asset is called with `*` arguments"), "{err}");
 
     let err = rejected(&with_decorators("@asset()\n@sink(*PATHS)"));
-    assert!(err.contains("@sink is called with `*` arguments"), "{err}");
+    assert!(err.contains("sink() is called with `*` arguments"), "{err}");
 }
 
 #[test]
@@ -1434,9 +1457,9 @@ from barca import Always, Manual, Schedule
     tags={"team": "data"},
     env=["HOME"],
 )
-@sink("out.json", serializer="json")
 def full(k):
     return 1
+sink("out.json", serializer="json", asset=full)
 
 @asset(partitions={"k": partitions_from(full)})
 def mirrored(k, full):
@@ -1518,7 +1541,7 @@ fn every_keyword_the_parser_reads_is_accepted_on_every_node_kind() {
         }
     }
     let src = with_decorators("@asset()\n@sink(\"o.json\", serializer=\"json\")");
-    assert_eq!(extract_nodes(&src, "test.py").unwrap()[1].sinks.len(), 1);
+    assert!(rejected(&src).contains("stacked @sink"));
 }
 
 #[test]
@@ -1580,9 +1603,9 @@ def uses(k):
         "{err}"
     );
 
-    // A function that is no barca node: its decorators are not looked at.
+    // Other packages can still decorate ordinary functions with their own sink.
     let plain = r#"
-from barca import sink
+from other import sink
 import functools
 
 @functools.lru_cache(maxsize=None)
@@ -1741,8 +1764,8 @@ fn csv_serializer_on_all_step_kinds_and_sinks() {
     let src = r#"
 from barca import asset, sensor, task, sink
 @asset(serializer="csv")
-@sink("orders.csv", serializer="csv")
 def orders(): pass
+sink("orders.csv", serializer="csv", asset=orders)
 @sensor(serializer="csv")
 def source(): pass
 @task(serializer="csv")
@@ -1856,29 +1879,29 @@ fn a_value_barca_cannot_read_is_an_error_naming_the_argument_and_the_form() {
         ),
         (
             "@asset()\n@sink(X)",
-            "the path of @sink must be a string literal, got `X`; barca reads decorator \
+            "the path of sink() must be a string literal, got `X`; barca reads decorator \
              arguments from the source without running it",
-            "Write the path as a string literal, like `@sink(\"exports/report.parquet\")`. See \
+            "Write the path as a string literal, like `sink(\"exports/report.parquet\", asset=report)`. See \
              `barca docs sinks`.",
         ),
         (
             "@asset()\n@sink(f\"exports/{X}.json\")",
-            "the path of @sink must be a string literal, got `f\"exports/{X}.json\"`",
+            "the path of sink() must be a string literal, got `f\"exports/{X}.json\"`",
             "Write the path as a string literal",
         ),
         (
             "@asset()\n@sink(\"exports/\" + X, partition_by=[\"day\"])",
-            "the path of @sink must be a string literal, got `\"exports/\" + X`",
+            "the path of sink() must be a string literal, got `\"exports/\" + X`",
             "Write the path as a string literal",
         ),
         (
-            "@asset()\n@sink(\"ok.json\")\n@sink(settings.EXPORT)",
-            "the path of @sink must be a string literal, got `settings.EXPORT`",
+            "@asset()\n@sink(settings.EXPORT)",
+            "the path of sink() must be a string literal, got `settings.EXPORT`",
             "See `barca docs sinks`.",
         ),
         (
             "@asset()\n@sink(None)",
-            "the path of @sink must be a string literal, got `None`",
+            "the path of sink() must be a string literal, got `None`",
             "Write the path as a string literal",
         ),
         (

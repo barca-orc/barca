@@ -13,6 +13,8 @@ partition_selection.selection.k : array
 partition_selection.selection.k[] : string
 partition_selection.skipped_nodes : array
 partition_selection.skipped_nodes[] : string
+sinks_mode : object
+sinks_mode.mode : string
 steps : array
 steps[] : object
 steps[].action : string

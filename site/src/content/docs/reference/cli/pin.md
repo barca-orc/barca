@@ -32,7 +32,7 @@ is pinned:
   pinned result is never overwritten. A pinned asset's upstream steps are not planned by a run
   that only needs them for it.
 - **What reads it is hashed against the pinned result.** A consumer's run hash folds in the
-  pinned materialization's run hash, exactly as when that materialization was current. A
+  pinned output digest. A
   consumer computed from it before is served from cache; otherwise it runs once against the
   pinned data, and later runs reuse that result.
 - **The pinned result is kept.** `barca gc` and the cache size limit never evict it, and the
@@ -52,7 +52,7 @@ barca pin 'orders[region=emea,day=2026-11-08]' --from-file fixed.json --reason "
 barca unpin 'orders[region=emea,day=2026-11-08]'
 ```
 
-The pin holds only that key. Its consumers use the replacement's run hash; neighboring keys
+The pin holds only that key. Its consumers use the replacement's bytes by default. Neighboring keys
 keep their own data and normal cache decisions. Uploading to an unknown value is refused.
 Runtime-derived keys are checked against their source's current recorded output; run the source
 first if its keys are not known. The source still supplies membership during a run: a pin does
@@ -135,7 +135,7 @@ configured server) act on the server's database.
 
 - Only assets or complete keys of partitioned assets can be pinned. Tasks, sensors and a whole partitioned asset cannot be pinned.
 - A pin lives in one metadata database. A server's pin holds for the server's own runs
-  (scheduled, requested, `--server`); a laptop's local `barca get` against that server's ledger
+  (scheduled, requested, `--server`); a laptop's `barca get --ledger`
   does not read the server's pins, and a local pin is not sent to a server.
 - If the pinned row or artifact disappears anyway (a restored database, a file deleted by hand),
   a run that reads the asset stops with exit 2 naming the pin (a scheduled tick reports its
@@ -147,6 +147,16 @@ configured server) act on the server's database.
   itself reads `cached` with reason `pinned` in `barca get --dry-run`.
 - An uploaded file is written to the local artifact directory of the machine that pins (the
   server's, for `--server` and the UI); with a remote store it is not copied to the store.
+
+## Pin a destination
+
+`barca pause sink=out.json --server` keeps the destination at its existing contents.
+Use the exact declared path, including a dataset’s trailing slash. The asset and its
+other sinks continue to update. The hold applies to subsequently planned server
+runs and survives deploys. List it with `barca pause --server`. After
+`barca resume sink=out.json --server`, get the asset to publish its current result.
+The hold controls Barca writes on that server. A local process or an outside writer
+can still change the destination.
 
 See also: [The Cache](/reference/cache/) (run hashes and artifacts), [Disk Use](/reference/disk/) (what eviction keeps),
 [Server Mode: a Shared Ledger and --server](/reference/server-mode/).

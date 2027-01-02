@@ -108,7 +108,7 @@ describe('the health map', () => {
     const ring = sunburst(project, ROOT, 1)
     expect(ring.map((a) => a.id)).toEqual(['file:orders.py', 'file:billing.py', 'group:orders.py:reporting'])
     expect(ring.map((a) => a.end - a.start)).toEqual([30 / 57, 24 / 57, 3 / 57].map((share) => expect.closeTo(share, 10)))
-    expect(ring.map((a) => a.bands.map((b) => b.part))).toEqual([['failing', 'no_refresh_path', 'queued', 'fresh'], ['failing'], ['queued', 'fresh']])
+    expect(ring.map((a) => a.bands.map((b) => b.part))).toEqual([['failing', 'no_refresh_path', 'queued', 'fresh'], ['failing'], ['undecided', 'fresh']])
     // A partitioned node's keys, as its entry counts them: the key never computed takes the
     // colour of the cause the server gives the keys not up to date.
     expect(entry('orders.py:sales_by_day').keys).toEqual({ failed: 1, behind: 1, ok: 3, cause: 'failing' })

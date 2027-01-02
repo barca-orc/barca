@@ -44,7 +44,7 @@ const SITE_PAGES: &[SitePage] = &[
         file: "graph.md",
         slug: "reference/cli/graph",
         title: "barca graph",
-        description: "Plan or run a local experimental JSON graph document.",
+        description: "Plan or run a JSON graph locally, or submit it to a server.",
     },
     SitePage {
         topic: "evaluate",
@@ -221,7 +221,7 @@ const SITE_PAGES: &[SitePage] = &[
         file: "sinks.md",
         slug: "reference/sinks",
         title: "Sinks",
-        description: "@sink exports results to local or remote paths, as one file or a \
+        description: "A sink exports results to local or remote paths, as one file or a \
                       partitioned dataset.",
     },
     SitePage {

@@ -1,6 +1,10 @@
 # Assets, inputs and freshness
 
-An asset is a function whose output barca caches and tracks.
+An asset is a pure Python function. The decorator returns the function unchanged, so you
+can call it directly in a test. `barca get` caches its output. Declare changing external
+data with `@sensor` and publish through a sink. Use `@task` for arbitrary effects.
+Barca does not inspect asset bodies for I/O. A file read inside an asset can therefore
+leave an apparently fresh result stale.
 
 ```python
 from barca import asset, Always, Manual, Schedule
@@ -139,7 +143,7 @@ answer for can bind, is an error, exit 2, where a node uses it: barca cannot tel
 the name is barca's, and does not read the node without it. The name is a node decorator
 (`@asset`, `@sensor`, `@task`, bare or called, or `@barca.asset` in a file that never
 imports barca), or a helper: `partitions(...)`, `collect(...)`, `Schedule(...)` and the
-other helpers in a decorator's arguments, `@sink` or `@unsafe` stacked on a node,
+other helpers in a decorator's arguments, `@unsafe` stacked on a node,
 `parallel()` in a node's body, a `group(...)` declaration. The star imports that leave the
 doubt are:
 
@@ -254,7 +258,7 @@ What the star import does to a name imported from barca depends on how `shared` 
   submodule's file), exit 2. barca reads a name in a node decorator (`@asset`, `@sensor`,
   `@task`), anywhere in a node decorator's arguments (`partitions(...)`, `partitions_from`,
   `collect`, `asset_ref`, `batches`, `batches_by`, `Schedule`, `Always`, `Manual`), in a
-  decorator stacked on a node (`@sink`, `@unsafe`), in a `group(...)` declaration and in a
+  decorator stacked on a node (`@unsafe`), in a `group(...)` declaration and in a
   `parallel()` or `parallel_map()` call in a node's body. Import the name from barca again
   below the star import, or under another name (`from barca import partitions as
   barca_partitions`) and use that. A name the file uses in none of those places is not
@@ -340,20 +344,22 @@ Star-import dependency hashing remains conservative.
 | `env=["NAME", ...]` | Environment variables the function reads. Their values are part of the cache key and are reported per step. See below. |
 | `weight=` | How much of the pool's capacity the step takes while it runs (default 1). Experimental. See "Heavy steps" below. |
 | `deterministic=False` | `@asset` only: new bytes for the same code and inputs are expected, so barca does not warn that the function is not deterministic. Caching is unchanged. See `barca docs artifacts`, "Recompute byte checks". |
-| `cutoff=True` | What reads the asset depends on the bytes it wrote, not its run hash: a rerun that writes the same bytes leaves everything below it cached. `@asset` only. Experimental. See `barca docs external-data`, "Early cutoff". |
+| `cutoff=True` (default) | Consumers always depend on output bytes. Omit this argument or use literal `True`. `@asset` only. See `barca docs external-data`, "Early cutoff". |
 | `batch=` | On partitioned assets and tasks, group stale keys into calls: a positive integer, `"all"`, `batches([...])` or `batches_by(fn)`. The function receives lists of keys; caching stays per key. See `barca docs partitions`, "Processing many keys per call". |
 | `sort_by=["col", ...]` | Sort a returned table by these columns before it is stored. See "Row order: `sort_by=`" below. |
 | `description=`, `tags=` | Metadata. |
 
-Stacked under `@asset`, `@sink("path")` writes the output to a file as well, and
-`@sink("prefix/", partition_by=[...], rows_per_file=N)` (a path ending in `/`) writes it as a
+Declare a sink after an asset with `sink("path", asset=report)`. Add `server_only=True`
+to skip local publication. Stacked sink declarations are rejected. A trailing slash in
+`sink("prefix/", asset=report, partition_by=[...], rows_per_file=N)` selects a
 Hive-partitioned dataset with one directory level per partition dimension of the asset. Sinks
 are published after the step, while the run goes on; one that cannot be published is owed and
 fails nothing. See `barca docs sinks`.
 
 `inputs=`, `serializer=` and the dimension names in `partitions=` are part of the asset's run
-hash: changing one runs the asset again. The other options, the partition keys and the
-formatting of the decorator are not: editing them re-runs nothing. `barca docs hashing` ("Which
+hash: changing one runs the asset again. Declared environment variables and output
+ordering also affect computation. Changing publication settings, the partition key list
+or decorator formatting preserves the cache for otherwise unchanged keys. `barca docs hashing` ("Which
 decorator arguments count") has the full list and the reason for each.
 
 A step that raises an exception fails without stopping its worker: the same Python process
@@ -374,7 +380,7 @@ These are all the arguments barca's decorators and helpers take:
 | `@asset` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `deterministic`, `cutoff`, `batch`, `extra_keys`, `sort_by` |
 | `@sensor` | none | `name`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight` |
 | `@task` | none | `name`, `inputs`, `partitions`, `serializer`, `freshness`, `timeout_seconds`, `retries`, `retry_backoff`, `description`, `tags`, `env`, `weight`, `batch`, `extra_keys`, `sort_by` |
-| `@sink` | one | `serializer`, `partition_by`, `rows_per_file` |
+| `sink()` | one | `asset`, `server_only`, `serializer`, `partition_by`, `rows_per_file` |
 | `partitions()` | one | none |
 | `partitions_from()` | one | none |
 | `batches()` | one | `strict` |
@@ -414,13 +420,13 @@ In JSON mode the first line is the envelope's `error` and the second its `remedi
   edit of what was written (two edits for a name longer than four characters), or two that
   tie: `input`, `partition`, `serialiser`. `after` or `when` get the list and no guess. It is
   the rule every mistyped name follows (`barca docs agents`).
-- The helpers and `@sink` take exactly one argument by position. Passing it by keyword
+- The helpers and `sink` take exactly one argument by position. Passing it by keyword
   (`partitions(values=[...])`, `collect(asset_fn=x)`, `Schedule(cron="...")`,
-  `@sink(path="...")`) is rejected, and the error says to pass the value as the first argument.
+  `sink(path="...")`) is rejected, and the error says to pass the value as the first argument.
   Before, these were read as "no keys", "no input", "an empty cron" and "no sink". A call with
-  none or with two (`@sink()`, `partitions(a, b)`, `@sink("out.txt", "json")`: write
+  none or with two (`sink()`, `partitions(a, b)`, `sink("out.txt", "json")`: write
   `serializer="json"`) is rejected too; Python refuses those calls as well.
-- `@sink`'s `partition_by=` (a list of column names) and `rows_per_file=` (a whole number)
+- `sink`'s `partition_by=` (a list of column names) and `rows_per_file=` (a whole number)
   apply to a dataset sink, a path ending in `/`; on a file sink, or written as anything but
   literals, they are rejected when the file is read, exit 2 (`barca docs sinks`).
 - `@asset`, `@sensor` and `@task` take keyword arguments only. `@asset(**options)`,
@@ -458,22 +464,23 @@ Barca reads each argument's value from the source, so it has to be written in a 
 read without running the file. Any other value is an error when barca reads the file: exit 2,
 `kind` `usage`, naming the argument, the file and line, and the form to write. Up to 0.33.1
 most of these were read as if the argument were not written: no inputs, no tags, the default
-timeout, and no sink at all for a `@sink` path that was not a string literal.
+timeout, and no sink at all for a `sink` path that was not a string literal.
 
 | Argument | Form |
 |---|---|
 | `name=`, `description=` | a string literal |
-| the path of `@sink` | a string literal (`@sink("exports/report.parquet")`) |
+| the path of `sink` | a string literal (`sink("exports/report.parquet", asset=report)`) |
 | `inputs=` | a dict literal: keys are string literals, each value names a step (`upstream`, `module.upstream`, `collect(upstream)`, `asset_ref("file.py:upstream")`) |
 | `partitions=` | a dict literal: keys are string literals, each value is `partitions(<keys>)` or `partitions_from(upstream)`. The keys inside `partitions(...)` may be any expression ("Static analysis" below) |
-| `serializer=` | a string literal: `"json"`, `"pickle"`, `"parquet"` or `"csv"` (on `@sink` too) |
+| `serializer=` | a string literal: `"json"`, `"pickle"`, `"parquet"` or `"csv"` (on `sink` too) |
 | `freshness=` | `Always`, `Manual` or `Schedule("<cron>", ...)`, written in the decorator |
 | `timeout_seconds=`, `retries=` | a whole-number literal |
 | `retry_backoff=` | a number literal (`2` or `2.0`) |
 | `tags=` | a dict literal whose keys and values are string literals |
 | `env=` | a list of string literals |
 | `weight=` | a whole-number literal of at least 1 |
-| `deterministic=`, `cutoff=` | `True` or `False` |
+| `deterministic=` | `True` or `False` |
+| `cutoff=` | Only `True` |
 
 `None` reads as "not written" for `name=`, `description=`, `inputs=`, `partitions=`,
 `serializer=` and `tags=`. A module constant, an f-string, a call or `**` in any of these is an
@@ -569,7 +576,8 @@ export SOURCE_CSV=b.csv
 barca get summary pipeline.py --agent     # raw and summary run again
 ```
 
-- Changing a declared variable re-materializes the asset and everything downstream of it.
+- Changing a declared variable re-materializes the asset. By default downstream
+  steps rerun only when its bytes change.
   Unset is its own value, distinct from an empty string. Variables that are not declared are
   not part of the cache key.
 - A declared variable that is not set in barca's environment is read from the project's `.env`
@@ -616,7 +624,7 @@ A DuckDB relation with no final `ORDER BY` can return its rows in an order that 
 thread count and on how its inputs arrive. Such a step writes other bytes for the same code
 and inputs from one run to the next: barca warns that the function is not deterministic
 (`barca docs artifacts`, "Recompute byte checks"), an artifact store gets the file again, a
-`@sink` is rewritten, and what reads a `cutoff=True` asset runs again for nothing. Either end
+`sink` is rewritten, and what reads a `cutoff=True` asset runs again for nothing. Either end
 the query in an `ORDER BY` on columns that order the rows completely, or declare the order on
 the step:
 
@@ -648,7 +656,7 @@ bytes, so `report` stays cached.
 
 - **What is sorted.** A pandas or polars frame (a LazyFrame too), an Arrow table or a DuckDB
   relation the step returns, by the named columns in that order, ascending, nulls last. The
-  artifact holds the rows in that order, and so does a file `@sink`; the files of a dataset `@sink` (a path ending in `/`)
+  artifact holds the rows in that order, and so does a file `sink`; the files of a dataset `sink` (a path ending in `/`)
   are not written in that order and can differ from run to run. Each library sorts its own
   table (a relation by DuckDB when the artifact is written, within its memory limit; a
   LazyFrame when it is collected for the write), so the format and the schema are what they
@@ -902,7 +910,7 @@ literal (`partitions(["us", OTHER_REGION])`). The other decorator arguments must
 the forms of "Values barca reads" above; any other value is an error. Dynamic decorator construction
 (building `inputs` in a loop, calling a decorator through a variable) is not visible to the
 planner. An argument barca does not define, and `**options` in a decorator call, are errors
-("Accepted arguments" above). Mark code barca cannot reason about with `@unsafe` (silences purity warnings only).
+("Accepted arguments" above). `@unsafe` is a marker with no runtime effect.
 
 ## Unused inputs
 
@@ -1029,8 +1037,8 @@ turns the warning off.
 ## Sensors
 
 `@sensor` observes external state and has no inputs. It is polled whenever a run needs
-it, including with its default `Manual` freshness. Use `Schedule(...)` for its own ticks
-under `barca serve`. `Always` is also accepted; sensors are polled either way. Under `barca
+it, including with its default `Always` freshness. Use `Schedule(...)` for its own ticks
+under `barca serve`. Explicit `Manual` also polls on demand. Under `barca
 serve` with the scheduler running, a request reads a sensor the scheduler polled since its last
 tick was due instead of polling it again (`barca docs scheduling`, "A request reads what the
 scheduler polled").

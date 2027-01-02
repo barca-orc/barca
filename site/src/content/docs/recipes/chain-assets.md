@@ -43,7 +43,7 @@ The first run executes all three steps. Progress goes to stderr and the result t
 
 ```
 [barca] 3/3 steps | done in 0.0s
-Run 51dc7bf7a540 | got 'summary' in 0.058s (3 steps, 1 phase)
+Run 51dc7bf7a540 | got 'summary' in 0.058s (3 steps, 3 phases)
 
 .barca/artifacts/pipeline.py--summary/....json
   {
@@ -53,14 +53,15 @@ Run 51dc7bf7a540 | got 'summary' in 0.058s (3 steps, 1 phase)
 ```
 
 The second run executes nothing. Every step has a run hash, computed from its code and its
-inputs' run hashes, and a result already stored under that hash is reused:
+inputs' output digests by default, and a result already stored under that hash is reused:
 
 ```
-Run 51dc748e4ce8 | got 'summary' in 0.003s (0 steps, 1 phase)
+Run 51dc748e4ce8 | got 'summary' in 0.003s (0 steps, 3 phases)
 ```
 
-Edit the body of `summary` and only `summary` runs again (`1/3 steps`). Edit `raw_orders` and
-all three run, because each downstream hash includes its upstream's.
+Edit the body of `summary` and only `summary` runs again (`1/3 steps`). Change an amount that survives cleaning and
+all three run. Add a row with a missing amount and `cleaned` still returns the same rows, so
+`summary` stays cached.
 
 To see the state of each step without running anything, and to look at a stored result:
 

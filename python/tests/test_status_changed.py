@@ -47,7 +47,7 @@ from pipelines.common import bucket_ltv
 from pipelines.sources import orders
 
 
-@asset(inputs={"rows": orders}, serializer="json")
+@asset(cutoff=True, inputs={"rows": orders}, serializer="json")
 def customer_ltv(rows: list) -> dict:
     return {r["customer"]: bucket_ltv(r["total"]) for r in rows}
 
@@ -111,8 +111,8 @@ def test_a_helper_edit_names_the_helper_in_status_the_dry_run_and_the_table(proj
     assert ltv["detail"] == "changed: helper pipelines/common.py:bucket_ltv"
     # The node below names its stale upstream, and what it would see change.
     below = cache["ltv_buckets"]
-    assert below["reason"] == "upstream_stale" and "customer_ltv" in below["detail"]
-    assert below["changed"] == ["input pipelines/transforms.py:customer_ltv"]
+    assert below["reason"] == "cutoff_pending" and "customer_ltv" in below["detail"]
+    assert "changed" not in below
     # Nodes that did not change carry no list.
     assert cache["orders"]["state"] == "cached" and "changed" not in cache["orders"]
 

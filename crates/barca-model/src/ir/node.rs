@@ -45,7 +45,7 @@ pub struct NodeDecl {
     /// declared (or `batch=None`): one key per call, and the step takes a single key.
     /// Scheduling only: not part of any hash.
     pub batch: Option<BatchSpec>,
-    /// Sink declarations (from stacked `@sink` decorators). Typically 0–2 items.
+    /// Publications from standalone or stacked sink declarations. Typically 0–2 items.
     pub sinks: SmallVec<[SinkDecl; 2]>,
     /// Set on the graph of a run whose sinks are off or redirected (`--sinks`, #1389): the
     /// sinks as the code declares them, while `sinks` holds the ones the run writes (none, or
@@ -88,9 +88,8 @@ pub struct NodeDecl {
 }
 
 impl NodeDecl {
-    /// The sinks that are part of the node's run hash: the ones the code declares, whatever
-    /// the run does with them (`crate::sinks_mode`). A run with sinks off or redirected then
-    /// reads and writes the same cached results as any other run.
+    /// Original declarations for graph evidence and validation, independent of
+    /// runtime redirection. The producer's computation hash excludes sinks.
     pub fn hashed_sinks(&self) -> &[SinkDecl] {
         self.declared_sinks.as_deref().unwrap_or(&self.sinks)
     }

@@ -84,7 +84,6 @@ def sales(region: str, a: list, b: int) -> dict:
         text(source),
         "\
 decorator functools.lru_cache(maxsize=None)
-decorator sink(\"out.json\", serializer=\"json\")
 argument inputs={\"a\": collect(up_a), \"b\": up_b}
 argument partitions={\"region\": keys}
 argument serializer=\"json\"
@@ -175,18 +174,6 @@ fn each_counted_part_changes_the_text() {
         (
             "partitions: partitions_from instead of partitions",
             "@asset(inputs={\"x\": up}, serializer=\"json\", partitions={\"region\": partitions_from(up)})\n@sink(\"a.json\")\n",
-        ),
-        (
-            "sink: the path",
-            "@asset(inputs={\"x\": up}, serializer=\"json\", partitions={\"region\": partitions([\"us\"])})\n@sink(\"b.json\")\n",
-        ),
-        (
-            "sink: its serializer",
-            "@asset(inputs={\"x\": up}, serializer=\"json\", partitions={\"region\": partitions([\"us\"])})\n@sink(\"a.json\", serializer=\"pickle\")\n",
-        ),
-        (
-            "sink: removed",
-            "@asset(inputs={\"x\": up}, serializer=\"json\", partitions={\"region\": partitions([\"us\"])})\n",
         ),
         (
             "another decorator",
@@ -315,12 +302,10 @@ def f(a, b, c):
     assert_eq!(
         got,
         [
-            "\"out.json\"",
             "\"p.py:up\"",
             "DIM",
             "FMT",
             "KEY",
-            "SINK_FMT",
             "make_codec(LEVEL)",
             "retry(times=ATTEMPTS)",
         ]
@@ -435,7 +420,10 @@ fn the_manual_lists_exactly_these_rules() {
     let expected: Vec<Vec<String>> = RULES
         .iter()
         .map(|rule| {
-            let part = if rule.part.starts_with('@') || rule.part.starts_with("any ") {
+            let part = if rule.part == super::SINK
+                || rule.part.starts_with('@')
+                || rule.part.starts_with("any ")
+            {
                 rule.part.to_string()
             } else {
                 format!("{}=", rule.part)

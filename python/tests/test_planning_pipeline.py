@@ -48,12 +48,6 @@ def short(node_id: str) -> str:
     return node_id.split(":", 1)[1]
 
 
-def run_hashes(root: Path) -> dict[str, str]:
-    status = barca(root, "status", "assets.py", "--json")
-    assert not status["truncated"]
-    return {short(n["id"]): n["cache"]["run_hash"] for n in status["nodes"]}
-
-
 # ─── The generator ────────────────────────────────────────────────────────────
 
 
@@ -176,14 +170,19 @@ HELPER_EDITS = {
 def test_editing_a_helper_module_invalidates_exactly_its_users(planning_pipeline, edit):
     module, old, new, users = HELPER_EDITS[edit]
     root = planning_pipeline.root
-    before = run_hashes(root)
+    # Materialize every input so each direct user's old content key is available.
+    barca(root, "get", "assets.py", "--json")
     path = root / module
     source = path.read_text()
     assert source.count(old) == 1, f"{old!r} not found once in {module}"
     path.write_text(source.replace(old, new))
-    after = run_hashes(root)
-    changed = {name for name in before if before[name] != after[name]}
-    assert changed == planning_pipeline.downstream(users)
+    status = barca(root, "status", "assets.py", "--json")
+    assert not status["truncated"]
+    cache = {short(n["id"]): n["cache"] for n in status["nodes"] if n["kind"] == "asset"}
+    assert {n for n, c in cache.items() if c["reason"] == "changed"} == users
+    assert {n for n, c in cache.items() if c["state"] != "cached"} == planning_pipeline.downstream(
+        users
+    ) & cache.keys()
 
 
 # Validators of the registries and the drivers built from them all stage their registry under
@@ -314,7 +313,7 @@ def test_a_registry_source_switch_is_seen_only_when_declared(planning_pipeline):
     declared = get_exited(root, V2_CSV)
     assert {s: declared[s]["status"] for s in declared} == {
         "account_exit_registry": "ran",
-        "exited_accounts": "ran",
+        "exited_accounts": "cached",  # newly declared input, same registry bytes
     }
     # The declared name covers the pattern; the other registry variables are still reported.
     assert "*_REGISTRY_CSV" not in declared["account_exit_registry"].get("undeclared_env", [])

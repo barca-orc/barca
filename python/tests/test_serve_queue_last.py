@@ -321,58 +321,49 @@ def test_a_read_only_server_lists_the_recorded_queue_in_the_same_order(project, 
 # A schedule's tick runs s1 (held until released), then s2 and s3; a request runs r1..r3 and
 # another q1..q3. Every step appends its name to `order` as it ends.
 ADMISSION = """
-@asset()
-def s1() -> int:
+@task()
+def s1() -> None:
     hold("s1")
-    return 1
 
-@asset(inputs={"s1": s1})
-def s2(s1: int) -> int:
+@task(inputs={"_s1": s1})
+def s2(_s1: None) -> None:
     mark("s2")
-    return s1 + 1
 
-@asset(inputs={"s2": s2})
-def s3(s2: int) -> int:
+@task(inputs={"_s2": s2})
+def s3(_s2: None) -> None:
     mark("s3")
-    return s2 + 1
 
-@task(inputs={"s3": s3}, freshness=Schedule("* * * * * *"))
-def tick(s3: int) -> None:
-    assert s3 == 3
+@task(inputs={"_s3": s3}, freshness=Schedule("* * * * * *"))
+def tick(_s3: None) -> None:
+    assert _s3 is None
 
 """
 
 # Two requests' chains: r1..r3 and q1..q3.
 CHAINS = """
-@asset()
-def r1() -> int:
+@task()
+def r1() -> None:
     mark("r1")
-    return 1
 
-@asset(inputs={"r1": r1})
-def r2(r1: int) -> int:
+@task(inputs={"_r1": r1})
+def r2(_r1: None) -> None:
     mark("r2")
-    return r1 + 1
 
-@asset(inputs={"r2": r2})
-def r3(r2: int) -> int:
+@task(inputs={"_r2": r2})
+def r3(_r2: None) -> None:
     mark("r3")
-    return r2 + 1
 
-@asset()
-def q1() -> int:
+@task()
+def q1() -> None:
     mark("q1")
-    return 1
 
-@asset(inputs={"q1": q1})
-def q2(q1: int) -> int:
+@task(inputs={"_q1": q1})
+def q2(_q1: None) -> None:
     mark("q2")
-    return q1 + 1
 
-@asset(inputs={"q2": q2})
-def q3(q2: int) -> int:
+@task(inputs={"_q2": q2})
+def q3(_q2: None) -> None:
     mark("q3")
-    return q2 + 1
 """
 
 
@@ -390,10 +381,10 @@ def test_the_steps_of_a_run_queued_last_wait_for_capacity_as_scheduled_steps_do(
     write(project, ADMISSION + CHAINS)
     server = serve("--capacity", "1", "--max-runs", "4")
     wait_until(lambda: started(project, "s1"), "the scheduled run's first step")
-    last = submit(server, "q3", command="get", queue="last")
+    last = submit(server, "q3", command="run", queue="last")
     assert last["status"] == "running", "a free run slot: it starts, and its steps wait"
     wait_until(lambda: waiting_steps(server) == [("q1", "scheduled")], "q1 to wait")
-    asked = submit(server, "r3", command="get")
+    asked = submit(server, "r3", command="run")
     # The line, in the order it is admitted: the request ahead of the run queued last.
     wait_until(
         lambda: waiting_steps(server) == [("r1", "requested"), ("q1", "scheduled")],
@@ -422,10 +413,10 @@ def test_a_step_queued_last_that_has_waited_long_enough_goes_ahead_of_requests(p
     server = serve("--no-schedule", "--capacity", "1", "--max-runs", "4")
     submit(server, "holder")
     wait_until(lambda: started(project, "holder"), "the requested step that holds the capacity")
-    last = submit(server, "q3", command="get", queue="last")
+    last = submit(server, "q3", command="run", queue="last")
     wait_until(lambda: waiting_steps(server) == [("q1", "scheduled")], "q1 to wait")
     time.sleep(2.5)  # a fixed wait: q1 has now waited longer than the bound
-    asked = submit(server, "r3", command="get")
+    asked = submit(server, "r3", command="run")
     wait_until(
         lambda: waiting_steps(server) == [("q1", "scheduled"), ("r1", "requested")],
         "the aged step to be first in line",
@@ -475,10 +466,10 @@ def test_the_flag_reaches_the_server_by_each_route(project, serve, tmp_path):
         client(elsewhere, "run", "one", "--server", server.url, "--queue", "last"),
         # The configured server, run remotely.
         client(elsewhere, "run", "two", "--server", "--queue=last", BARCA_SERVER=server.url),
-        # In the project: the server's socket, no flag naming a server.
-        client(project, "run", "three", "--queue", "last"),
+        # In the project: explicit project socket.
+        client(project, "run", "--server=project", "three", "--queue", "last"),
         # The default, spelled out.
-        client(project, "run", "one", "--queue", "next"),
+        client(project, "run", "--server=project", "one", "--queue", "next"),
     ]
     try:
         waiting = wait_until(
@@ -522,12 +513,21 @@ def test_the_flag_is_a_usage_error_where_the_command_runs_on_this_machine(projec
     # Beside the project's server, `--local` runs here.
     envelope = usage(barca(project, "run", "one", "pipeline.py", "--local", "--queue", "last"))
     assert wanted in envelope["error"], envelope
-    # A configured server without `--server` is this run's ledger: the run is still here.
+    # A configured server with `--ledger` is this run's ledger: the run is still here.
     other = tmp_path / "other"
     other.mkdir()
     write(other, TASKS)
     envelope = usage(
-        barca(other, "run", "one", "pipeline.py", "--queue", "last", BARCA_SERVER=server.url)
+        barca(
+            other,
+            "run",
+            "one",
+            "pipeline.py",
+            "--ledger",
+            "--queue",
+            "last",
+            BARCA_SERVER=server.url,
+        )
     )
     assert wanted in envelope["error"], envelope
     assert order(project) == [] and order(other) == [], "nothing ran"

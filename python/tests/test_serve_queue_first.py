@@ -232,57 +232,48 @@ def test_a_run_queued_first_takes_the_extra_slot_whatever_holds_the_others(proje
 # A schedule's tick runs s1 (held until released), then s2 and s3; a request runs r1..r3 and
 # another q1..q3. Every step appends its name to `order` as it ends.
 ADMISSION = """
-@asset()
-def s1() -> int:
+@task()
+def s1() -> None:
     hold("s1")
-    return 1
 
-@asset(inputs={"s1": s1})
-def s2(s1: int) -> int:
+@task(inputs={"_s1": s1})
+def s2(_s1: None) -> None:
     mark("s2")
-    return s1 + 1
 
-@asset(inputs={"s2": s2})
-def s3(s2: int) -> int:
+@task(inputs={"_s2": s2})
+def s3(_s2: None) -> None:
     mark("s3")
-    return s2 + 1
 
-@task(inputs={"s3": s3}, freshness=Schedule("* * * * * *"))
-def tick(s3: int) -> None:
-    assert s3 == 3
+@task(inputs={"_s3": s3}, freshness=Schedule("* * * * * *"))
+def tick(_s3: None) -> None:
+    assert _s3 is None
 
 """
 
 CHAINS = """
-@asset()
-def r1() -> int:
+@task()
+def r1() -> None:
     mark("r1")
-    return 1
 
-@asset(inputs={"r1": r1})
-def r2(r1: int) -> int:
+@task(inputs={"_r1": r1})
+def r2(_r1: None) -> None:
     mark("r2")
-    return r1 + 1
 
-@asset(inputs={"r2": r2})
-def r3(r2: int) -> int:
+@task(inputs={"_r2": r2})
+def r3(_r2: None) -> None:
     mark("r3")
-    return r2 + 1
 
-@asset()
-def q1() -> int:
+@task()
+def q1() -> None:
     mark("q1")
-    return 1
 
-@asset(inputs={"q1": q1})
-def q2(q1: int) -> int:
+@task(inputs={"_q1": q1})
+def q2(_q1: None) -> None:
     mark("q2")
-    return q1 + 1
 
-@asset(inputs={"q2": q2})
-def q3(q2: int) -> int:
+@task(inputs={"_q2": q2})
+def q3(_q2: None) -> None:
     mark("q3")
-    return q2 + 1
 """
 
 HOLDERS = """
@@ -310,9 +301,9 @@ def test_the_steps_of_a_run_queued_first_are_ahead_of_every_waiting_step(project
     write(project, ADMISSION + CHAINS)
     server = serve("--capacity", "1", "--max-runs", "4")
     wait_until(lambda: started(project, "s1"), "the scheduled run's first step")
-    asked = submit(server, "r3", command="get")
+    asked = submit(server, "r3", command="run")
     wait_until(lambda: waiting_steps(server) == [("r1", "requested")], "r1 to wait")
-    first = submit(server, "q3", command="get", queue="first")
+    first = submit(server, "q3", command="run", queue="first")
     assert first["status"] == "running", "a free run slot: it starts, and its steps wait"
     # The line, in the order it is admitted: the run queued first ahead of the request.
     wait_until(
@@ -342,9 +333,9 @@ def test_first_come_admission_still_puts_a_first_step_ahead(project, serve):
     server = serve("--no-schedule", "--max-runs", "4")
     submit(server, "holder")
     wait_until(lambda: started(project, "holder"), "the step that holds the capacity")
-    asked = submit(server, "r3", command="get")
+    asked = submit(server, "r3", command="run")
     wait_until(lambda: waiting_steps(server) == [("r1", "requested")], "r1 to wait")
-    first = submit(server, "q3", command="get", queue="first")
+    first = submit(server, "q3", command="run", queue="first")
     wait_until(
         lambda: waiting_steps(server) == [("q1", "first"), ("r1", "requested")],
         "q1 to wait ahead of the older r1",
@@ -369,10 +360,10 @@ def test_headroom_lets_a_first_step_run_beside_a_long_step(project, serve):
     server = serve("--no-schedule", "--max-runs", "4")
     submit(server, "holder")
     wait_until(lambda: started(project, "holder"), "the long step to hold the capacity")
-    asked = submit(server, "r3", command="get")
+    asked = submit(server, "r3", command="run")
     wait_until(lambda: waiting_steps(server) == [("r1", "requested")], "r1 to wait")
     # A run queued first finishes all three of its steps beside the long step.
-    quick = submit(server, "q3", command="get", queue="first")
+    quick = submit(server, "q3", command="run", queue="first")
     assert server.finished(quick["run_id"])["run"]["status"] == "success"
     assert order(project) == ["q1", "q2", "q3"], "the long step still runs, r1 still waits"
     # One that holds its step shows the weight in use above the capacity.
@@ -383,7 +374,7 @@ def test_headroom_lets_a_first_step_run_beside_a_long_step(project, serve):
     assert waiting_steps(server) == [("r1", "requested")], capacity
     assert capacity["waiting"][0]["waiting_for"] == "weight", capacity
     # The headroom is a bound too: a second first step waits, at the front of the line.
-    second = submit(server, "q3", command="get", queue="first", refresh_all=True)
+    second = submit(server, "q3", command="run", queue="first", refresh_all=True)
     wait_until(
         lambda: waiting_steps(server) == [("q1", "first"), ("r1", "requested")],
         "the second first step to wait for the headroom",
@@ -551,7 +542,7 @@ def test_the_flag_reaches_the_server_by_each_route(project, serve, tmp_path):
     elsewhere.mkdir()
     clients = [
         client(elsewhere, "run", "one", "--server", server.url, "--queue", "first"),
-        client(project, "run", "two", "--queue=first"),
+        client(project, "run", "--server=project", "two", "--queue=first"),
     ]
     try:
         waiting = wait_until(

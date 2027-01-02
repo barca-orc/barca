@@ -58,7 +58,7 @@ python/barca/           ← `ls python/barca` is the truth; one line each:
   _transfer_requests.py ← The transfer helper's open requests: one reply each, the attempt timeout's watchdog
   _transfer_lanes.py    ← The transfer helper's other processes (`--lane`) sharing its small uploads, their framing
   _state.py             ← Metadata backups in the store, store checks for `barca status` (RFC-0009)
-  _sinks.py             ← Dataset sinks: `@sink("exports/scored/")` writes a Hive-partitioned dataset
+  _sinks.py             ← Dataset sinks: `sink("exports/scored/", asset=scored)` writes a Hive-partitioned dataset
   _duckdb.py            ← DuckDB connections for steps that take or return relations
   _sql.py               ← `barca sql`: invoked by Rust as `python -m barca._sql`
   _sql_server.py        ← `POST /sql/query`: the server's one DuckDB helper, `barca.*` tables only, no file access

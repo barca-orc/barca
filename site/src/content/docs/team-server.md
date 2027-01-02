@@ -29,8 +29,8 @@ authenticating proxy.
 
 ## Also want laptops to compute against the same cache?
 
-Follow the three steps below. With this setup, plain `barca get` computes on the laptop
-and records the run on the server; `barca get --server` computes on the server. Both use
+Follow the three steps below. With this setup, `barca get --ledger` computes on the laptop
+and records the run on the server; plain `barca get` computes on the server. Both use
 one shared record of results and runs. `--local` deliberately uses a separate local record.
 
 <figure class="diagram">
@@ -86,11 +86,11 @@ network or behind a proxy that authenticates ([Deploying](/deploying/#authentica
 
 ## 3. Use barca as usual
 
-On your laptop nothing changes. The first `barca get` computes what is new and records it on
+On your laptop, the first `barca get --ledger` computes what is new and records it on
 the server:
 
 ```
-$ barca get revenue
+$ barca get revenue --ledger
 [barca] server http://barca.internal:8274 ([server] url in barca.toml)
 [barca] 2/2 steps | done in 2.1s
 ...
@@ -106,7 +106,7 @@ Your teammate runs the same command in their own checkout. Nothing runs: both re
 from the server's record, and the one they asked for is downloaded from the bucket:
 
 ```
-$ barca get revenue
+$ barca get revenue --ledger
 [barca] server http://barca.internal:8274 ([server] url in barca.toml)
 [barca] checking artifact store s3://team-bucket/barca/default/artifacts (timeout 10s)
 [barca] fetched 1 cached artifact (13 B) in 0.0s

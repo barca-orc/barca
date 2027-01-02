@@ -324,3 +324,57 @@ def test_a_removed_operation_drops_its_graph_and_nothing_else(tmp_path):
         errors = server.get("/health")["load_errors"]
         assert [e["file"] for e in errors] == ["graph:g"], errors
         assert len(get(server, "flowers")) == 150
+
+
+def test_cli_submits_exact_document_without_running_it(tmp_path):
+    from .helpers import barca as cli, clean_env
+
+    root = make_project(tmp_path / "p", ops=IRIS_OPS)
+    path = Path.cwd() / "flowers.json"
+    path.write_text(json.dumps(iris_graph(), indent=2) + "\n")
+    with server_on(root) as server:
+        for flag in ("--submit", f"--submit={server.url}"):
+            done = cli(
+                path.parent, "graph", path.name, flag, env=clean_env(BARCA_SERVER=server.url)
+            )
+            assert done.returncode == 0, done.stderr
+            receipt = json.loads(done.stdout)
+            assert receipt["graph_id"] == "flowers" and receipt["nodes"] == 2
+            with urllib.request.urlopen(server.url + "/dynamic/" + receipt["revision"]) as response:
+                assert response.read() == path.read_bytes()
+        assert not server.get("/runs")["runs"]
+        assert get(server, "species") == EACH_50
+
+
+def test_duckdb_uses_only_a_deployed_query_and_tracks_edits(tmp_path):
+    import shutil
+
+    if not shutil.which("duckdb"):
+        pytest.skip("needs DuckDB CLI")
+    root = make_project(tmp_path / "p", '[server]\noperations = ["approved.sql"]\n', ops="")
+    query = root / "approved.sql"
+    query.write_text("select 42 as answer")
+    sql = node(
+        "answer", runtime="duckdb", content={"source_file": "approved.sql"}, output_format="parquet"
+    )
+    with server_on(root, "--no-schedule") as server:
+        for content in [
+            {"sql": "select 1"},
+            {"source_file": "unlisted.sql"},
+            {"source_file": "approved.sql", "sql": "select 1"},
+        ]:
+            refused(
+                server, document("tables", {**sql, "content": content}), "listed .sql operation"
+            )
+        submit(server, document("tables", sql))
+
+        def answer():
+            result = server.post("/runs", {"command": "get", "targets": ["answer"]})
+            run = server.finished(result["run_id"])["run"]
+            assert run["status"] == "success", run
+            return run["outcome"]["steps"][0]["status"]
+
+        assert answer() == "ran"
+        assert answer() == "cached"
+        query.write_text("select 43 as answer")
+        assert answer() == "ran"

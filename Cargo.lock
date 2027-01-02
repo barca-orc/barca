@@ -411,6 +411,7 @@ version = "0.65.0"
 dependencies = [
  "axum",
  "barca-service",
+ "base64",
  "chrono",
  "croner",
  "dashmap",

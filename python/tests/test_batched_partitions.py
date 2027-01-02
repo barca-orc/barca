@@ -434,19 +434,20 @@ def test_a_call_that_raises_fails_every_key_and_a_retry_reruns_only_failed_keys(
 # ─── Failed keys block their own keys (#764) ─────────────────────────────────
 
 CHAIN = (
-    FAILING_KEYS
+    # This checks blocked-key diagnostics with known consumer hashes.
+    FAILING_KEYS.replace("@asset(", "@asset(cutoff=True, ")
     + """
 @asset()
 def prices() -> int:
     return 2
 
 # A second input ends the planner's chain: `promo` and `orders` are a phase after `scored`.
-@asset(partitions={"retailer": partitions_from(scored)}, batch="all", inputs={"prices": prices})
+@asset(cutoff=True, partitions={"retailer": partitions_from(scored)}, batch="all", inputs={"prices": prices})
 def promo(retailer: list[str], scored: dict, prices: int) -> dict:
     _called("promo", retailer)
     return {r: {"promo": scored[r]["r"] * prices} for r in retailer}
 
-@asset(partitions={"retailer": partitions_from(promo)})
+@asset(cutoff=True, partitions={"retailer": partitions_from(promo)})
 def orders(retailer: str, promo: dict) -> dict:
     return {"orders": promo["promo"]}
 
@@ -530,7 +531,7 @@ def test_a_failed_key_blocks_only_its_own_key_down_the_chain_and_a_fan_in_whole(
     scored = nodes["scored"]["partitions"]
     assert "blocked" not in scored and "blocked_on" not in scored
     assert scored["missing"] == scored["failed"] + scored["behind"]
-    assert nodes["summary"]["cache"]["state"] == "never_run"
+    assert nodes["summary"]["cache"]["reason"] == "cutoff_pending"
     assert status["summary"]["blocked"] == 2
     only = json.loads(run(keys5, "status", "pipeline.py", "--state", "blocked", "--json").stdout)
     assert {n["name"] for n in only["nodes"]} == {"promo", "orders"}
@@ -878,10 +879,10 @@ def test_cutoff_sinks_and_collect_stay_per_key(keys5):
             _called("downstream", retailer)
             return {r: stable[r]["retailer"] for r in retailer}
 
-        @sink("out/")
         @asset(partitions={"retailer": partitions_from(cleaned)}, batch="all")
         def table(retailer: list[str], cleaned: dict) -> pd.DataFrame:
             return pd.DataFrame({"retailer": retailer, "x": [1] * len(retailer)})
+        sink("out/", asset=table)
 
         @asset(inputs={"all_rows": collect(downstream)})
         def summary(all_rows: list) -> list:
@@ -891,7 +892,7 @@ def test_cutoff_sinks_and_collect_stay_per_key(keys5):
     assert value(keys5, "summary") == ["r1", "r2", "r3", "r4", "r5"]
     calls(keys5)
     # A dataset sink writes one directory per key.
-    get(keys5, "table")
+    get(keys5, "table", "--sinks", "declared")
     assert sorted(p.name for p in (keys5 / "out").iterdir() if p.is_dir()) == [
         f"retailer=r{i}" for i in range(1, 6)
     ]

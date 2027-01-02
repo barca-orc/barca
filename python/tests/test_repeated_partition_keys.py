@@ -46,7 +46,7 @@ def source() -> list:
     return KEYS
 
 
-@asset(partitions={{"k": {domain}}})
+@asset(cutoff=True, partitions={{"k": {domain}}})
 def first(k: str) -> str:
     ran("first", [k])
     return k * 2
@@ -258,9 +258,10 @@ def test_a_selected_repeated_key(tmp_path):
     result = run(tmp_path, "get", "pipeline.py", "--partition", "k=b,k07", "--json")
     assert result["status"] == "success"
     assert calls(tmp_path) == {"first": ["b", "k07"], "second": ["b", "k07"]}
-    view = key_view(tmp_path, "second")
+    view = key_view(tmp_path, "first")
     assert view["total"] == len(distinct(MANY))
     assert view["needs_run"] == len(distinct(MANY)) - 2
+    assert key_view(tmp_path, "second")["total"] == 0
 
 
 @pytest.mark.parametrize("count", LISTS)

@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '42'
-  description: 'Normative current wire contract; specification version 42 is independent of package versions.
+  version: '45'
+  description: 'Normative current wire contract; specification version 45 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -121,7 +121,7 @@ paths:
       description: 'Experimental. Computes targets with the nodes named in given taking the values of the
         request, and returns the values of the targets. Only the steps between the given nodes and the
         targets run; what is above a given node is not read, and an upstream outside that slice that
-        is not given is read from its latest recorded result (400 when it has none). Nothing is
+        is not given causes a 400 response even if recorded. Nothing is
         recorded as a result of the project: values and intermediate results stay in a scratch
         area of the server (.barca/evaluate/) that is bounded and discarded, the same given values
         are not computed twice while that scratch lives, and barca get, the ledger and the
@@ -176,7 +176,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/RunAccepted'}
         '400':
-          description: Malformed body, unknown field, no target, nothing given, a node given twice, a given value with an integer outside 64 bits, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or an upstream outside the slice with no recorded result
+          description: Malformed body, unknown field, no target, nothing given, a node given twice, a given value with an integer outside 64 bits, queue last, a timeout out of range, a slice that cannot be evaluated, a given value the node cannot take, or a missing input outside the slice
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -407,6 +407,135 @@ paths:
         '405':
           description: Registered path with unsupported method; Allow header identifies supported methods
           headers: *id001
+  /publish:
+    post:
+      operationId: publish_operator_result
+      summary: Publish trusted asset results through a managed host's owner-only socket
+      description: TCP requests are refused. The active deployment supplies every destination.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [deployment, node_id, imports]
+              oneOf:
+                - required: [value]
+                - required: [artifacts]
+              properties:
+                deployment: {type: string}
+                node_id: {type: string}
+                value: {}
+                artifacts:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [key, format, data, sha256]
+                    properties:
+                      key: {type: [string, 'null'], description: Canonical partition key or null for an unpartitioned asset}
+                      format: {enum: [json, parquet, csv, pickle]}
+                      data: {type: string, contentEncoding: base64}
+                      sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                imports:
+                  type: object
+                  additionalProperties: {type: string}
+      responses:
+        '200':
+          description: All destinations published
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_id, published]
+                properties:
+                  node_id: {type: string}
+                  published: {type: integer}
+        '400': {description: Invalid target or request}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Requires the owner-only socket of a writable server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409': {description: Stale deployment or input, held destination, or publication disabled}
+        '413': {description: Request exceeds 32 MiB}
+        '415': {description: Expected JSON}
+        '422': {description: Invalid handoff}
+        '500': {description: Server error}
+        '503': {description: Publication failed}
+  /project/version:
+    get:
+      summary: Current graph revision of this server
+      operationId: get_project_version
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Response
+          headers: *id_etag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [number, digest, graph_digest]
+                properties:
+                  number: {type: [integer, 'null'], minimum: 1}
+                  digest: {type: string}
+                  graph_digest: {type: string}
+        '409':
+          description: No stable graph revision
+        '304':
+          description: Not modified; the body is the one whose ETag the request's If-None-Match names. No body.
+          headers: *id_etag
+        '500':
+          description: Inspection infrastructure error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '405':
+          description: Registered path with unsupported method; Allow header identifies supported methods
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers: &graph_allow
+            Allow:
+              schema:
+                type: string
+              description: Methods accepted by this route
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/plain:
+              schema: &graph_text
+                type: string
+      description: The persisted revision and digest of the current graph.
+    head:
+      summary: Current graph revision of this server (headers only)
+      operationId: head_project_version
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Response
+        '409':
+          description: No stable graph revision
+        '500':
+          description: Inspection infrastructure error
+        '405':
+          description: Registered path with unsupported method; Allow header identifies supported methods
+          headers: *graph_allow
+        '400':
+          description: Invalid request
   /project:
     get:
       summary: The deployed tree
@@ -2859,7 +2988,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '200':
-          description: The ids this request paused (added) and every paused node
+          description: The ids this request paused (added) and every paused node. A wildcard holds the graph at existing results and sink=PATH holds writes to one destination.
           content:
             application/json:
               schema:
@@ -4265,6 +4394,16 @@ paths:
               schema: *id005
       description: Only a successful run of one target has a final output. Pickle is application/octet-stream.
       parameters: &id032
+      - name: versions
+        in: query
+        description: Return a JSON object with run_id and versions mapping exact output step IDs to run hashes for the completed single-target run. Mutually exclusive with partition. Missing exact versions return 409.
+        schema:
+          type: boolean
+      - name: partition
+        in: query
+        description: Exact key of a listed partition in a recent run. A successful keyed response includes X-Barca-Partitioned set to 1.
+        schema:
+          type: string
       - name: run_id
         in: path
         required: true
@@ -5525,7 +5664,7 @@ components:
       properties:
         target:
           type: string
-          description: A node, named as a run target is, or a source file (pipeline.py)
+          description: A node, a source file (pipeline.py), "*" for the graph or sink=PATH for a declared destination. A graph hold serves existing asset results. A destination hold leaves its asset computing.
         downstream:
           type: boolean
           description: Every node downstream of the target too
@@ -6823,7 +6962,7 @@ components:
     SinksMode:
       type: object
       additionalProperties: false
-      description: Where runs write their @sink destinations when not at the declared paths
+      description: Where runs write their sink destinations when not at the declared paths
         (BARCA_SINKS, or sinks under [env.<name>] in the server's barca.toml, read when the
         server starts; #1389). Absent wherever sinks are written as declared. Experimental.
       required:
@@ -10272,6 +10411,9 @@ components:
       required:
       - hashes
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         hashes:
           type: array
           items:
@@ -10311,6 +10453,9 @@ components:
       required:
       - results
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         results:
           type: array
           items:
@@ -10322,8 +10467,11 @@ components:
     LedgerRefresh:
       type: object
       additionalProperties: false
-      required: [run_id, accepted_at, nodes]
+      required: [run_id, graph_digest, accepted_at, nodes]
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         run_id: {type: string, minLength: 1}
         accepted_at:
           type: number
@@ -10342,11 +10490,15 @@ components:
     LedgerRun:
       type: object
       required:
+      - graph_digest
       - run_id
       - command
       - status
       - started_at
       properties:
+        graph_digest:
+          type: string
+          description: Digest of the complete graph, returned on an empty lookup and required on ledger writes.
         run_id:
           type: string
           description: The run id on the posting machine; recorded as client_run_id.

@@ -105,10 +105,10 @@ def envelope(proc: subprocess.CompletedProcess) -> dict:
         ),
         (
             "@asset()\n@sink(path='out.json')",
-            "`path` is passed by keyword to @sink, which takes it by position only. "
-            "@sink accepts: serializer, partition_by, rows_per_file",
+            "`path` is passed by keyword to sink(), which takes it by position only. "
+            "sink() accepts: asset, server_only, serializer, partition_by, rows_per_file",
             "Pass the value as the first argument, without `path=`, like "
-            '`@sink("path/to/file.json", serializer="json")`. See `barca docs sinks`.',
+            '`sink("path/to/file.json", asset=report, serializer="json")`. See `barca docs sinks`.',
         ),
         (
             "@asset(freshness=Schedule(cron='0 5 * * *'))",
@@ -134,9 +134,9 @@ def envelope(proc: subprocess.CompletedProcess) -> dict:
         ),
         (
             "@asset()\n@sink(EXPORT_PATH)",
-            "the path of @sink must be a string literal, got `EXPORT_PATH`; barca reads decorator "
+            "the path of sink() must be a string literal, got `EXPORT_PATH`; barca reads decorator "
             "arguments from the source without running it, so it cannot see what this is",
-            'Write the path as a string literal, like `@sink("exports/report.parquet")`. '
+            'Write the path as a string literal, like `sink("exports/report.parquet", asset=report)`. '
             "See `barca docs sinks`.",
         ),
         (
@@ -314,11 +314,11 @@ def test_partitions_and_serializer_work_on_tasks_and_sensors_as_on_0_18_1(tmp_pa
     [
         (
             "@asset()\n@sink()",
-            "@sink takes one positional argument (`path`), and is called with none.",
+            "sink() takes one positional argument (`path`), and is called with none.",
         ),
         (
             "@asset()\n@sink('out.txt', 'json')",
-            "@sink takes one positional argument (`path`), and is called with 2.",
+            "sink() takes one positional argument (`path`), and is called with 2.",
         ),
         (
             "@asset(partitions={'k': partitions(['a'], ['b'])})",
@@ -435,5 +435,5 @@ def test_every_documented_argument_still_works_standalone() -> None:
     split = dict(partitions={"k": partitions(["a"])}, serializer="pickle")
     assert sensor(freshness=Schedule("*/5 * * * *"), **split, **common)(fn) is fn
     assert task(inputs={"x": fn}, freshness=Manual, **split, **common)(fn) is fn
-    assert sink("out.json", serializer="json")(fn) is fn
+    assert sink("out.json", asset=fn, serializer="json") is None
     assert Schedule("0 5 * * *").cron == "0 5 * * *"

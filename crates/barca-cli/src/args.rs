@@ -102,9 +102,8 @@ impl From<LogStreamArg> for barca_service::LogStream {
 pub(crate) struct ServerFlags {
     /// Run this command on a barca server (`barca serve`) and print its result here: the URL
     /// given, or with no URL the configured one (BARCA_SERVER, else [server] url in
-    /// barca.toml). Without it, a `barca serve` running in this project is used the same way
-    /// (found by its socket under .barca/); with none, get and run run on this machine (against
-    /// a configured server's ledger), status, history, stats and logs are answered by a
+    /// barca.toml). Use --server=project to select the project socket where supported.
+    /// get, run, evaluate, list, status, history, stats and logs are answered by a
     /// configured server, and sql resolves its views from it (the query always runs here)
     #[arg(
         long,
@@ -113,13 +112,13 @@ pub(crate) struct ServerFlags {
         default_missing_value = "",
         conflicts_with = "local"
     )]
-    #[arg(help = "Use a server (URL or configured); get/run execute its deployed code", long_help = None)]
+    #[arg(help = "Select a server by URL, configuration or --server=project where supported", long_help = None)]
     pub(crate) server: Option<String>,
     /// Ignore any server for this command, a configured one and a `barca serve` running in
-    /// this project: run on this machine against its own ledger and records; nothing is read
+    /// this project. Run on this machine against its own ledger and records. Nothing is read
     /// from or sent to a server
     #[arg(long)]
-    #[arg(help = "Run on this machine; ignore a configured server and this project's barca serve", long_help = None)]
+    #[arg(help = "Run on this machine and ignore a configured server", long_help = None)]
     pub(crate) local: bool,
 }
 
@@ -226,9 +225,9 @@ Examples:
   barca get total pipeline.py other.py     # target defined across several files
   barca get orders pipeline.py --refresh orders --json  # check recomputed artifact bytes
   barca get total pipeline.py --refresh-all        # recompute everything in that cone
-  barca get total pipeline.py --refresh clean      # recompute clean and everything downstream of it
+  barca get total pipeline.py --refresh clean      # refresh clean and check downstream inputs
   barca get total pipeline.py --refresh 'clean[account=A],clean[account=C]' # refresh a set; retain full DAG
-  barca get total pipeline.py --refresh clean --no-cascade   # recompute only clean
+  barca get total pipeline.py --refresh clean --no-cascade   # legacy spelling, same content checks
   barca get total pipeline.py --dry-run    # what would run vs come from cache; no steps execute
   barca get total pipeline.py --dry-run --json   # also `uploads`: results still waiting for the store
   barca get scored pipeline.py --dry-run --json  # partitions.changed: per key, what changed (a dict sensor's new value)
@@ -242,7 +241,7 @@ Examples:
   barca get total pipeline.py -o url --expires 7d   # a link that works for 7 days (the maximum)
   barca get sales pipeline.py -o url --partition region=emea --expires 30m   # one key's link
   barca get sales pipeline.py              # a partitioned target: one path per key
-  barca get scored pipeline.py             # with @sink(\"exports/scored/\"): writes the keys that ran as a Hive dataset (barca docs sinks)
+  barca get scored pipeline.py --sinks declared   # publish declared sinks, including datasets (barca docs sinks)
   barca get sales pipeline.py --partition region=emea,amer   # only these keys: computed and returned
   barca get margin pipeline.py --partition region=apac   # upstream partitioned assets compute apac only
   barca get sales pipeline.py --partition region=emea --refresh sales   # recompute only that key
@@ -265,8 +264,9 @@ Examples:
   barca get total --server https://barca.example.com --json   # on that server (barca docs server-mode)
   barca get total --local                  # run in this process: not on this project's barca serve, nothing sent to a configured server
   barca get total pipeline.py --allow-paused   # run it even though it is paused (barca docs incidents)
-  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no @sink is written (barca docs sinks)
-  barca get pipeline.py --sinks local:out/experiment   # every @sink is written under out/experiment/ instead of its declared path
+  barca get daily_report --ledger  # compute locally with a shared store and ledger
+  barca get pipeline.py --sinks off --env experiment   # an experiment: every step runs or is read from cache, no sink is written (barca docs sinks)
+  barca get pipeline.py --sinks local:out/experiment   # every sink is written under out/experiment/ instead of its declared path
   BARCA_SINKS=local:out/experiment barca get pipeline.py   # the same from the environment; the flag wins
   barca get sales --server --queue last --refresh-all   # a backfill that waits its turn behind the server's scheduled runs (barca docs serve-ops)
   barca get validated --server --queue first            # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
@@ -280,9 +280,9 @@ Examples:
   barca run deploy                                     # find the task anywhere in the project and run it
   barca run deploy pipelines/                          # only read files under pipelines/
   barca run deploy pipeline.py                         # task runs; upstream assets come from cache
-  barca run deploy pipeline.py --refresh fetch,clean   # re-materialize these and everything downstream of them
+  barca run deploy pipeline.py --refresh fetch,clean   # refresh both and check downstream inputs
   barca run deploy pipeline.py --refresh 'fetch[account=A],fetch[account=C]' # refresh a set; retain full DAG
-  barca run deploy pipeline.py --refresh fetch --no-cascade   # re-materialize only fetch; downstream stays cached
+  barca run deploy pipeline.py --refresh fetch --no-cascade   # legacy spelling, same content checks
   barca run deploy pipeline.py --refresh-all           # re-materialize every upstream asset
   barca run deploy pipeline.py --dry-run --refresh fetch   # preview: which steps run, which are cached
   barca run deploy pipeline.py --dry-run --poll-sensors    # preview with the sensors evaluated now; nothing is recorded
@@ -299,8 +299,9 @@ Examples:
   barca run deploy --server --agent                    # run it on the configured barca server (barca docs server-mode)
   barca run deploy pipeline.py --local                 # run in this process: not on this project's barca serve, nothing posted to a configured server
   barca run deploy pipeline.py --allow-paused          # run it even though it is paused (barca docs incidents)
-  barca run deploy pipeline.py --sinks off             # the task and its cone, with no @sink written (barca docs sinks)
-  barca run deploy pipeline.py --sinks local:out/experiment   # every @sink of the cone under out/experiment/ instead of its declared path
+  barca run deploy --ledger  # compute locally with a shared store and ledger
+  barca run deploy pipeline.py --sinks off             # the task and its cone, with no sink written (barca docs sinks)
+  barca run deploy pipeline.py --sinks local:out/experiment   # every sink of the cone under out/experiment/ instead of its declared path
   barca run deploy --server --queue last               # behind the server's waiting runs, scheduled ones included (barca docs serve-ops)
   barca run hotfix --server --queue first              # ahead of every waiting run; the server needs [server] queue_first = true (barca docs serve-ops)
   barca list pipeline.py                               # not sure of the name? list assets and tasks first
@@ -312,6 +313,7 @@ Examples:
   barca graph pipeline.json summary --plan
   barca graph - summary --partition region=emea < pipeline.json
   barca graph pipeline.json summary publish
+  barca graph flowers.json --submit=https://barca.example.com  # replace this graph on the server
 
 More: barca docs graph";
 
@@ -322,10 +324,10 @@ Examples:
   barca evaluate threshold_ok --given threshold=0.75             # an inline JSON value
   barca evaluate scored pipeline.py --given rows=@rows.parquet   # a table in the format the node writes; name files to skip discovery
   barca evaluate scored --given rows=@rows.json                  # or its rows as a JSON list of objects
-  barca evaluate validated --given raw_form=@form.json --env staging   # read the other inputs as that environment recorded them
+  barca evaluate validated --given raw_form=@form.json --env staging   # use that environment’s scratch space
   barca evaluate validated --given raw_form=@form.json --json    # the output is always JSON; --json and --pretty change nothing
   barca evaluate validated --given raw_form=@form.json --timeout 5   # cancel it and fail (exit 3) when it takes longer than 5 seconds (default: 60)
-  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code and results; values are sent as JSON (experimental)
+  barca evaluate validated --given raw_form=@form.json --server http://localhost:8274   # on a server, against its deployed code; values are sent as JSON (experimental)
   barca evaluate validated --given raw_form=@form.json --server --queue first   # ahead of every run waiting in the server's queue ([server] queue_first)
   barca evaluate validated --given raw_form=@form.json --local   # on this machine, though a `barca serve` is running in this project
 
@@ -502,6 +504,8 @@ More: barca docs scheduling";
 
 const PAUSE_HELP: &str = "\
 Examples:
+  barca pause sink=out.json --server      # pin this destination while its asset keeps computing
+  barca pause '*' --server                 # hold the whole graph; get returns existing assets
   barca pause clean --server               # scheduled runs skip clean until it is resumed
   barca pause clean --downstream --server  # clean and everything below it
   barca pause pipeline.py --server         # every node of the file
@@ -715,6 +719,9 @@ pub(crate) enum Cli {
     /// multiple assets or split the work inside a single step before returning.
     #[command(after_help = quick_help("get", GET_HELP), after_long_help = GET_HELP, long_about = None)]
     Get {
+        /// Compute here using the configured server's shared ledger (experimental)
+        #[arg(long, conflicts_with_all = ["local", "server"])]
+        ledger: bool,
         /// Read completed results without execution; local excludes every store call
         #[arg(long, num_args = 0..=1, default_missing_value = "store", require_equals = true, value_parser = ["store", "local"], conflicts_with_all = ["refresh", "refresh_all", "no_cascade", "dry_run", "batch", "queue", "allow_paused", "sinks"])]
         cached_only: Option<String>,
@@ -757,15 +764,13 @@ pub(crate) enum Cli {
         #[arg(help = "Override declared batching: none, all, N or NODE=N (experimental)", long_help = None)]
         batch: Vec<String>,
         /// Assets to force re-materialize, as ONE comma-separated list (`--refresh a,b`, not
-        /// `--refresh a b`); the target itself may be named. Every asset downstream of them in
-        /// the target's cone re-materializes too (see --no-cascade)
+        /// `--refresh a b`); the target itself may be named. Consumers check output bytes.
         #[arg(long, value_delimiter = ',', conflicts_with = "refresh_all")]
-        #[arg(help = "Recompute assets or selected keys and their dependents: --refresh a,b", long_help = None)]
+        #[arg(help = "Recompute named assets or keys and check downstream inputs: --refresh a,b", long_help = None)]
         refresh: Option<Vec<String>>,
-        /// With --refresh: re-materialize only the named assets, not what is downstream of
-        /// them. Cached downstream assets then do not reflect the refresh; barca warns
+        /// Accepted for compatibility. Changed input bytes still invalidate consumers.
         #[arg(long, requires = "refresh")]
-        #[arg(help = "Refresh only named assets; cached downstream results may be outdated", long_help = None)]
+        #[arg(help = "Compatibility flag. Readers always check upstream bytes", long_help = None)]
         no_cascade: bool,
         /// Force re-materialize EVERY asset in the target's cone (nothing comes from cache)
         #[arg(long)]
@@ -796,13 +801,13 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Use a separate cache and history for this environment", long_help = None)]
         env: Option<String>,
-        /// Where this run writes its `@sink`s: `off` (nowhere), `local:<dir>` (under that
+        /// Where this run writes its sinks: `off` (nowhere), `local:<dir>` (under that
         /// directory, at a path made from each declared one) or `declared`. No sink writes
         /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
         /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
         /// server whose own mode is another. Experimental
         #[arg(long, value_name = "off|local:<dir>|declared")]
-        #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
+        #[arg(help = "Choose sink publication: off, local:<dir> or declared (experimental)", long_help = None)]
         sinks: Option<String>,
         /// Run a target that is paused (`barca pause`); without it, naming a paused node is a
         /// usage error. Experimental
@@ -826,21 +831,22 @@ pub(crate) enum Cli {
     /// upstream assets, or `--refresh-all` to refresh the entire upstream cone.
     #[command(after_help = quick_help("run", RUN_HELP), after_long_help = RUN_HELP, long_about = None)]
     Run {
+        /// Compute here using the configured server's shared ledger (experimental)
+        #[arg(long, conflicts_with_all = ["local", "server"])]
+        ledger: bool,
         /// TARGET [TARGET ...] [file.py|dir/ ...] — one or more targets, separated by spaces or
         /// commas (`a b` or `a,b`); no files reads the whole project (`barca docs discovery`)
         #[arg(required = true)]
         #[arg(help = "Target(s), then optional files/directories; omit files to discover the project", long_help = None)]
         args: Vec<String>,
         /// Upstream assets to force re-materialize, as ONE comma-separated list
-        /// (`--refresh a,b`, not `--refresh a b`). Every asset downstream of them in the
-        /// task's cone re-materializes too (see --no-cascade)
+        /// (`--refresh a,b`, not `--refresh a b`). Consumers check output bytes.
         #[arg(long, value_delimiter = ',', conflicts_with = "refresh_all")]
-        #[arg(help = "Recompute assets or selected keys and their dependents: --refresh a,b", long_help = None)]
+        #[arg(help = "Recompute named assets or keys and check downstream inputs: --refresh a,b", long_help = None)]
         refresh: Option<Vec<String>>,
-        /// With --refresh: re-materialize only the named assets, not what is downstream of
-        /// them. Cached downstream assets then do not reflect the refresh; barca warns
+        /// Accepted for compatibility. Changed input bytes still invalidate consumers.
         #[arg(long, requires = "refresh")]
-        #[arg(help = "Refresh only named assets; cached downstream results may be outdated", long_help = None)]
+        #[arg(help = "Compatibility flag. Readers always check upstream bytes", long_help = None)]
         no_cascade: bool,
         /// Force re-materialize EVERY asset in the task's cone (nothing comes from cache)
         #[arg(long)]
@@ -892,13 +898,13 @@ pub(crate) enum Cli {
         #[arg(long)]
         #[arg(help = "Use a separate cache and history for this environment", long_help = None)]
         env: Option<String>,
-        /// Where this run writes its `@sink`s: `off` (nowhere), `local:<dir>` (under that
+        /// Where this run writes its sinks: `off` (nowhere), `local:<dir>` (under that
         /// directory, at a path made from each declared one) or `declared`. No sink writes
         /// its declared destination unless it is `declared`. Before BARCA_SINKS and `sinks`
         /// under `[env.<name>]` in barca.toml. A usage error when the command runs on a
         /// server whose own mode is another. Experimental
         #[arg(long, value_name = "off|local:<dir>|declared")]
-        #[arg(help = "Write no @sink (off) or all under a directory (local:<dir>) (experimental)", long_help = None)]
+        #[arg(help = "Choose sink publication: off, local:<dir> or declared (experimental)", long_help = None)]
         sinks: Option<String>,
         /// Run a target that is paused (`barca pause`); without it, naming a paused node is a
         /// usage error. Experimental
@@ -918,8 +924,8 @@ pub(crate) enum Cli {
     /// Return what assets would be for values given in place of other assets (experimental)
     ///
     /// Each `--given NODE=VALUE` replaces a node's output for this command only. The assets
-    /// that read a given value on the way to a target are computed; every other input is read
-    /// as the project last recorded it and never computed. Nothing is recorded in the project:
+    /// that read a given value on the way to a target are computed; every other input must
+    /// be supplied explicitly. Nothing is recorded in the project:
     /// results are kept in a scratch directory.
     #[command(after_help = quick_help("evaluate", EVALUATE_HELP), after_long_help = EVALUATE_HELP, long_about = None)]
     Evaluate {
@@ -931,7 +937,7 @@ pub(crate) enum Cli {
         /// or `.csv` file, `NODE=<json>` is an inline JSON value. A table may be given as a
         /// JSON list of row objects. Repeat it for several nodes
         #[arg(long, value_name = "NODE=VALUE", required = true)]
-        #[arg(help = "Give NODE this value: @file (.json, .parquet, .csv) or inline JSON; repeatable", long_help = None)]
+        #[arg(help = "Supply each input as @file (.json, .parquet, .csv) or inline JSON; repeatable", long_help = None)]
         given: Vec<String>,
         /// Accepted for symmetry with the other commands: the output is always JSON
         #[arg(long)]
@@ -942,7 +948,7 @@ pub(crate) enum Cli {
         pretty: bool,
         /// Environment name (separates cache/state per environment)
         #[arg(long)]
-        #[arg(help = "Read the other inputs from this environment's results", long_help = None)]
+        #[arg(help = "Use this environment's evaluation scratch space", long_help = None)]
         env: Option<String>,
         /// How long the evaluation may take, in seconds (a fraction is allowed; at most
         /// 86400). Past it the evaluation is cancelled and the command fails (exit 3). On a
@@ -960,15 +966,18 @@ pub(crate) enum Cli {
         #[command(flatten)]
         server: ServerFlags,
     },
-    /// Plan or run a local graph document (experimental)
+    /// Plan, run or submit a graph document (experimental)
     #[command(after_help = quick_help("graph", GRAPH_HELP), after_long_help = GRAPH_HELP, long_about = None)]
     Graph {
         /// JSON graph file, or - to read stdin
         #[arg(value_name = "SOURCE")]
         source: PathBuf,
         /// Target node IDs or unambiguous names
-        #[arg(required = true, value_name = "TARGET")]
+        #[arg(required_unless_present = "submit", value_name = "TARGET")]
         targets: Vec<String>,
+        /// Replace a submitted graph on a server (configured or named URL), without running it
+        #[arg(long, value_name="URL", require_equals=true, num_args=0..=1, default_missing_value="", conflicts_with_all=["targets","plan","partition"])]
+        submit: Option<String>,
         /// Select partition keys in the target cones
         #[arg(long, value_name = "KEY=VALUE[,VALUE]|JSON")]
         partition: Option<String>,
@@ -1017,7 +1026,7 @@ pub(crate) enum Cli {
             default_missing_value = "",
             conflicts_with = "local"
         )]
-        #[arg(help = "Use a server (URL or configured); get/run execute its deployed code", long_help = None)]
+        #[arg(help = "Check a server by URL or configuration", long_help = None)]
         server: Option<String>,
         /// Check this machine only, without the configured server
         #[arg(long)]
@@ -1327,7 +1336,7 @@ pub(crate) enum Cli {
         #[command(flatten)]
         server: ServerFlags,
     },
-    /// Pause assets on a barca server: scheduled runs skip them until resumed (experimental)
+    /// Pause a graph, asset, sink or schedule on a barca server (experimental)
     ///
     /// TARGET is a node, named as for `barca get`, or a file (`pipeline.py`: every node of it).
     /// A scheduled tick does not compute a paused node: a paused target is a skipped step with
@@ -1337,7 +1346,7 @@ pub(crate) enum Cli {
     #[command(after_help = quick_help("pause", PAUSE_HELP), after_long_help = PAUSE_HELP, long_about = None)]
     Pause {
         /// The node or file to pause; omit to list the paused nodes
-        #[arg(help = "Node or file.py to pause; omit to list paused nodes and schedules", long_help = None)]
+        #[arg(help = "Node, file.py, sink=PATH or '*' for the whole graph; omit to list pauses", long_help = None)]
         target: Option<String>,
         /// Pause every node downstream of TARGET too
         #[arg(long, requires = "target")]
@@ -1367,14 +1376,14 @@ pub(crate) enum Cli {
         #[command(flatten)]
         server: ServerFlags,
     },
-    /// Resume paused assets on a barca server (experimental)
+    /// Resume a graph, asset, sink or schedule on a barca server (experimental)
     ///
     /// The next scheduled tick computes them again; the ticks they skipped are not caught up.
     #[command(after_help = quick_help("resume", RESUME_HELP), after_long_help = RESUME_HELP, long_about = None)]
     Resume {
         /// The node or file to resume
         #[arg(required_unless_present_any = ["all", "schedule"], conflicts_with = "all")]
-        #[arg(help = "Node or file.py to resume", long_help = None)]
+        #[arg(help = "Node, file.py, sink=PATH or '*' for the whole graph", long_help = None)]
         target: Option<String>,
         /// Resume one paused schedule instead: the scheduled NODE fires again from its next tick
         #[arg(long, value_name = "NODE", conflicts_with_all = ["target", "downstream", "all"])]

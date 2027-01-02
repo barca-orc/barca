@@ -94,10 +94,9 @@ the directory, the error says that);
 an `... File is locked by another process` error means something outside barca (a DB browser, a
 backup tool, an older barca) has `.barca/metadata.db` open.
 
-A command typed in a project where `barca serve` is running does not queue on that lock: it
-finds the server by its socket, `.barca/serve.sock`, and the server does the work (`get` and
-`run` join its queue, `gc` runs inside it; [Server Mode: a Shared Ledger and --server: In the server's own project](/reference/server-mode/#in-the-servers-own-project-the-project-socket)). `--local` runs the command in its own process, and then it waits on the lock like
-any second process. `BARCA_TRACE_TIMING=1` prints, at the end of a `get` or `run`, how often the
+Local commands can wait on the database lock while the server writes. To queue a
+command on the server, pass `--server=project` (see [Server Mode: a Shared Ledger and --server](/reference/server-mode/)).
+`BARCA_TRACE_TIMING=1` prints, at the end of a `get` or `run`, how often the
 process had to wait for the lock, for how long in total and at most:
 `[trace] metadata db opens 4, lock waits 2 (total 31.5ms, longest 20.1ms)`. Every command also
 prints how often it held the lock itself, for how long in total and at most (the longest

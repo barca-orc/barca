@@ -1,6 +1,6 @@
 ---
 title: Helpers API
-description: partitions, partitions_from, collect, asset_ref, @sink, parallel and parallel_map, qualified imports, and the other names barca exports.
+description: partitions, partitions_from, collect, asset_ref, sink, parallel and parallel_map, qualified imports, and the other names barca exports.
 ---
 
 The helpers that go with the decorators on [Decorators API](/reference/api/decorators/): fanning
@@ -113,8 +113,7 @@ Up to 0.11 this passed the list without an error.
 ### Other rules and limits
 
 - An unpartitioned asset in a partitioned asset's `inputs=` is passed whole to every key. It
-  runs once, before any key, and its run hash is part of every key's run hash, so changing it,
-  or `--refresh` on it, re-runs every key.
+  is computed once. With the default cutoff, only changed output bytes invalidate the keys.
 - Each key has an artifact file of its own, under the asset's directory: `.barca/artifacts/pipeline.py--sales/<hh>/<run_hash>.json`.
 - `barca get sales` on a partitioned asset returns every key: one artifact path per key, and a
   `final_output` object keyed by partition key (`region=emea`); past 1000 keys, only the keys
@@ -145,35 +144,39 @@ def process(data: dict) -> dict:
     return data
 ```
 
-## @sink
+## sink
 
 ```python
-@sink(
+sink(
     path: str,
     /,
     *,
+    asset: Callable,
+    server_only: bool = False,
     serializer: str | None = None,
-    partition_by: list[str] | None = None,
+    partition_by: list[str] | tuple[str, ...] | None = None,
     rows_per_file: int | None = None,
 )
 ```
 
-Stacked under `@asset`, it writes the asset's result to an extra path each time the asset
-runs. A cache hit writes the sink only when it holds another run hash's output (below). Paths are local or any fsspec URI (`abfss://`,
+A sink is a terminal publication from an asset. Declare it after the asset with
+`sink("out.json", asset=report)`. Use `server_only=True` to skip local publication.
+Local `get` requires explicit publication. Servers publish by default. Adding or changing a sink leaves the computation cached.
+Paths are local or any fsspec URI (`abfss://`,
 `s3://`, `gs://`); remote schemes need the matching extra (see
-[Remote storage](/reference/remote-storage/)). Several `@sink` decorators may be stacked on
-one asset. The path is a string literal: a constant, an f-string or a concatenation
-(`@sink(EXPORT_PATH)`) is an error when the file is read, exit 2 ([Decorators API: Values barca reads](/reference/api/decorators/#values-barca-reads)).
+[Remote storage](/reference/remote-storage/)). Several sinks can read one asset. The path is a string literal: a constant, an f-string or a concatenation
+(`sink(EXPORT_PATH)`) is an error when the file is read, exit 2 ([Decorators API: Values barca reads](/reference/api/decorators/#values-barca-reads)).
 Up to 0.33.1 such a sink was dropped without a message and never written.
 
 ```python
 from barca import asset, sink, Always
 
 @asset(freshness=Always)
-@sink('./output.json')
-@sink('abfss://exports@myacct.dfs.core.windows.net/output.parquet', serializer='parquet')
 def banana() -> dict:
     return {'a': 1}
+
+sink('./output.json', asset=banana)
+sink('s3://exports/banana.json', asset=banana, server_only=True)
 ```
 
 - The format comes from `serializer=` (`json`, `pickle`, `parquet`, `csv`), else the path's extension
@@ -183,20 +186,16 @@ def banana() -> dict:
 - Writes go to a temporary file first and are then renamed or uploaded, so a crash does not
   leave a partial file at the destination.
 - No other node may take a sink as an input.
-- A sink that fails fails the step (from 0.30.0): the step's error is a `SinkError` naming the
-  sink, the run exits 1 with a `step_failed` envelope, and the step is not recorded. Every sink
-  of the step is still attempted. Up to 0.29 a failed sink printed `[barca] SINK FAILED: ...` on
-  stderr and the asset succeeded.
+- If the destination refuses publication, the result stays recorded and the run reports
+  an owed sink in its JSON. A later eligible run retries publication from cache.
+  See [Computed and published](/reference/sinks/#computed-and-published).
 - On a partitioned asset each key writes its own file, with the key inserted before the
-  extension: `@sink("./exports/sales.json")` on keys `region=emea` and `region=amer` wrote
+  extension: `sink("./exports/sales.json", asset=sales)` on keys `region=emea` and `region=amer` wrote
   `exports/sales_region_emea.json` and `exports/sales_region_amer.json`.
-- Barca records the run hash each sink last published, per partition key (from 0.34.0). A cache
-  hit whose run hash differs (code A, then B, then A again) writes the sink again from the
-  cached artifact without running the step, and prints `[barca] sink out.json: republished the
-  cached result of banana` on stderr; one that matches writes nothing. Barca does not check
-  what is at the path, and the record is per machine: a remote sink another machine wrote is
-  not known here. Up to 0.33.1 a cache hit never wrote its sinks, so after A, B, A the sink
-  held B.
+- Barca tracks publication per destination and key. A cache hit can republish a changed
+  destination from the stored artifact. A recomputation that produces identical encoded
+  bytes skips the write. A write-only destination relies on a local upload receipt, so
+  another writer's changes can go undetected.
 
 ### Dataset sinks
 
@@ -209,9 +208,9 @@ import pandas as pd
 from barca import asset, partitions, sink
 
 @asset(partitions={"retailer": partitions(["r1", "r2"])})
-@sink("s3://bucket/exports/scored/", partition_by=["order_date"])
 def scored(retailer: str) -> pd.DataFrame:
     ...
+sink("s3://bucket/exports/scored/", asset=scored, partition_by=["order_date"])
 # s3://bucket/exports/scored/retailer=r1/order_date=2026-10-22/part-0.parquet
 ```
 
@@ -224,9 +223,9 @@ select * from read_parquet('s3://bucket/exports/scored/**/*.parquet', hive_parti
   files.
 - DuckDB writes a returned relation (streaming), polars a polars frame, pyarrow a pandas frame
   or an Arrow table; all three produce the same layout and file names.
-- A cached key writes nothing unless its directory holds another run hash's output; a key that
-  runs is written to staging and swapped in for its directory (one rename on a local disk; on
-  an object store the new files are uploaded, then the old ones deleted). A key the asset no longer has is deleted after the run.
+- Barca compares staged files before replacing a key's directory. When a key disappears
+  from a `partitions_from` source, its files stay in place. A full publication can prune
+  keys removed from a static list.
 - The sink owns its prefix and marks it with `_barca_sink.json`; a prefix that holds files
   barca did not write, or that another asset owns, is refused.
 - A write that creates more than 1,000 directories, or at least 100 files averaging under 1 MB,
@@ -308,9 +307,7 @@ but disables provenance-based validation and uses conservative hashing.
 
 Literal partition key lists need no import; a nonliteral `partitions(<expression>)` imports
 the pipeline module in a subprocess to evaluate its keys. A decorator built in a loop or
-installed through a runtime assignment is not seen. The signatures here are those of
-`python/barca/__init__.py`; unless a version is named, the behavior was checked by running
-0.18.0.
+installed through a runtime assignment is not seen. See `python/barca/__init__.py` for the Python signatures.
 
 ## Other exports
 
@@ -319,8 +316,8 @@ installed through a runtime assignment is not seen. The signatures here are thos
 | `duckdb_connection()` | The DuckDB connection barca binds `duckdb.DuckDBPyRelation` inputs to, one per worker process. Configure it at import time of your module. See [Output Formats and Types](/reference/types/). |
 | `ParallelError` | What `parallel()` returns in place of a branch that raised. |
 | `BranchResultError` | Raised by `parallel()` when a branch returned a value that cannot be passed back to the caller. |
-| `get`, `run`, `plan`, `history`, `stats` | Python functions that start the `barca` binary and return parsed results. See [Scripts and AI Agents: Getting values, not pointers](/reference/agents/#getting-values-not-pointers). |
-| `evaluate()` | Experimental. `barca.evaluate("validated", given={"raw_form": form})` returns what `validated` would be if `raw_form` had that value, computing only the assets that read it and recording nothing in the project; a list of targets returns a dict. `server=`, `queue=` and `timeout=` as the command's flags. See [barca evaluate](/reference/cli/evaluate/#in-python). |
+| `get`, `run`, `plan`, `history`, `stats` | Python functions that start the `barca` binary and return parsed results. A configured server runs `get` and `run` by default. Use `server=False` to compute locally and `sinks="off"` to skip publication on a local run. See [Scripts and AI Agents: Getting values, not pointers](/reference/agents/#getting-values-not-pointers). |
+| `evaluate()` | Experimental. `barca.evaluate("validated", given={"raw_form": form})` returns what `validated` would be if `raw_form` had that value, computing the requested slice without publishing results. Supply every boundary input, including cached and pinned values; a list of targets returns a dict. `server=`, `queue=` and `timeout=` as the command's flags. See [barca evaluate](/reference/cli/evaluate/#in-python). |
 | `BarcaError` | Raised by those functions; carries `kind`, `code`, `remediation`, and for a failed step `node`, `traceback`, `artifact_dir`, `phase`. |
 | `Client`, `Run` | HTTP client for `barca serve`. See [Server API](/reference/server-api/#python-client). |
 | `sql()` | Query cached results with DuckDB from Python, as `barca sql` does. See [SQL](/reference/cli/sql/). |
@@ -346,7 +343,7 @@ runtime side effects or dynamically imported dependencies.
 ### CSV outputs
 
 `@asset(serializer="csv")`, `@sensor(serializer="csv")` and `@task(serializer="csv")`
-write frames as CSV. `@sink("exports/orders.csv")` infers CSV from the extension.
+write frames as CSV. `sink("exports/orders.csv", asset=orders)` infers CSV from the extension.
 Pandas, Polars (including LazyFrame), Arrow tables and DuckDB relations are supported.
 Writers include column headers and omit the pandas index. Parameter annotations select
 pandas (the default), Polars, Arrow or DuckDB readers. Readers infer types; CSV does not

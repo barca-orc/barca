@@ -100,7 +100,11 @@ pub fn pause_cover(
     target: &str,
     downstream: bool,
 ) -> Result<PauseCover, barca_model::BarcaError> {
-    let targets = barca_store::pauses::scope(dag, target, false)?;
+    let targets = if target == "*" {
+        dag.topo_order().into_iter().map(str::to_owned).collect()
+    } else {
+        barca_store::pauses::scope(dag, target, false)?
+    };
     let named: HashSet<&str> = targets.iter().map(String::as_str).collect();
     let below: Vec<String> = if downstream {
         barca_store::pauses::below(dag, &targets)

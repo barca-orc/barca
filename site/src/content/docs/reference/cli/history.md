@@ -39,7 +39,7 @@ RUN_ID         CMD     TARGET                   STATUS      STEPS CACHED   TIME 
 Times are UTC. `--fields` takes `run_id`, `command`, `files`, `target`, `job`, `status`,
 `steps_total`, `steps_executed`, `steps_cached`, `attempts`, `started_at`, `finished_at`,
 `elapsed_seconds`, `triggered_by`, `scheduled_at`, `schedule_id`, `client_run_id`, `failure`, `failed_node`, `error`, `principal`, `trigger_reason`, `cancellation`, `sinks_mode`. `sinks_mode`
-(experimental) is on a run whose `@sink`s were off or redirected (`{"mode": "off"}`, or
+(experimental) is on a run whose sinks were off or redirected (`{"mode": "off"}`, or
 `{"mode": "local", "dir": ...}`) and absent otherwise; the table prints `sinks off` or
 `sinks redirected to <dir>/` under such a run
 ([Sinks](/reference/sinks/#redirecting-or-disabling-sinks-for-a-run)). `triggered_by` says what

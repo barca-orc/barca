@@ -8,7 +8,7 @@ description: A task does something (deploy, notify, migrate), always runs, and i
 A `@task` is a step that does something: deploy, notify, migrate. It is never cached. It runs
 every time it is in a run, and you run it with `barca run <task> <files>`.
 
-Everything on this page was first run with barca 0.18.0 and rechecked with 0.42.0. The terminal manual covers tasks in
+The terminal manual covers tasks in
 [Tasks](/reference/tasks/).
 
 ## Assets and tasks
@@ -16,8 +16,8 @@ Everything on this page was first run with barca 0.18.0 and rechecked with 0.42.
 | | `@asset` | `@task` |
 |---|---|---|
 | Cached | yes | no, always runs |
-| May depend on | assets, sensors | assets, sensors, tasks |
-| May be an input to | assets, tasks | tasks only |
+| May read | assets, sensors | assets, sensors |
+| May supply data to | assets, tasks, sinks | none |
 | Run with | `barca get` | `barca run` |
 
 ## Example
@@ -43,14 +43,15 @@ def deploy(model: dict) -> dict:
     return {"endpoint_id": "ep-1"}
 
 
-@task(inputs={"d": deploy})
-def smoke_test(d: dict) -> dict:
-    return {"endpoint_id": d["endpoint_id"], "passed": True}
+@task(inputs={"_deployed": deploy, "model": trained_model})
+def smoke_test(_deployed, model: dict) -> dict:
+    # Raise on failure to stop the notification.
+    return {"endpoint_id": f"ep-{model['version']}", "passed": True}
 
 
-@task(inputs={"result": smoke_test})
-def notify(result: dict) -> None:
-    print("deploy succeeded" if result["passed"] else "deploy failed")
+@task(inputs={"_tested": smoke_test})
+def notify(_tested) -> None:
+    print("deploy succeeded")
 
 
 @task()
@@ -63,7 +64,8 @@ def warm_cache(_migrate) -> None:
     print(f"warming cache; _migrate is {_migrate!r}")
 ```
 
-Tasks use the same `inputs=` as assets: each key names a parameter of the function.
+The model supplies data to both tasks. The underscore parameters receive `None`
+and enforce ordering. A failed task stops the tasks waiting for it.
 
 ## Running a task
 
@@ -81,7 +83,7 @@ barca run notify pipeline.py --agent
 [barca] step:pipeline.py:smoke_test completed 0.0s (4/5)
 [barca] step:pipeline.py:notify completed 0.0s (5/5)
 [barca] 5/5 steps | done in 0.0s
-{"elapsed_seconds":0.154927667,"final_output":null,"phases":1,"run_id":"5209eb30e900","status":"success","steps":[...],"steps_executed":5,"warnings":[]}
+{"elapsed_seconds":0.154927667,"final_output":null,"run_id":"5209eb30e900","status":"success","steps":[...],"steps_executed":5,"warnings":[]}
 ```
 
 The same command again runs three steps: the two assets are cached and the three tasks run.
@@ -124,26 +126,14 @@ will run  tasks always re-run  pipeline.py:notify
 ## Recomputing upstream assets
 
 ```bash
-barca run deploy pipeline.py --refresh raw_data                # raw_data and everything downstream of it
+barca run deploy pipeline.py --refresh raw_data                # refresh raw_data and check the model
 barca run deploy pipeline.py --refresh raw_data --no-cascade   # raw_data only
 barca run deploy pipeline.py --refresh-all                     # every upstream asset
 ```
 
-`--refresh` takes one comma-separated list (`--refresh raw_data,trained_model`). With
-`--refresh raw_data`, three steps run:
-
-```
-[barca] step:pipeline.py:raw_data completed 0.0s (1/3)
-[barca] step:pipeline.py:trained_model completed 0.0s (2/3)
-deploying model v1
-[barca] step:pipeline.py:deploy completed 0.0s (3/3)
-```
-
-With `--no-cascade`, `trained_model` stays cached and barca says so:
-
-```
-[barca] warning: 'trained_model' was served from cache but depends on refreshed 'raw_data', so it does not reflect the refresh. Drop --no-cascade, add it to --refresh (for example --refresh raw_data,trained_model) or use --refresh-all.
-```
+`--refresh` takes one comma-separated list (`--refresh raw_data,trained_model`). Here, `--refresh raw_data` recomputes the same list, so `trained_model` stays
+cached with or without `--no-cascade`. The requested `deploy` task always runs.
+Use `--refresh-all` to recompute both assets.
 
 `--no-cache` was removed in 0.24.0; use `--refresh-all` (or `refresh_all=True` in Python).
 
@@ -203,8 +193,8 @@ A task as the target of `barca get`, and an asset as the target of `barca run`, 
 ```
 
 `barca get pipeline.py` with no target computes the assets and skips every task, naming them on
-stderr. A task as an input to an asset is rejected when the graph is built (exit 2); a sensor
-cannot have inputs of any kind, so a task cannot feed one either. See
+stderr. No node can read a task result. Connect tasks with an underscore input
+when the second task must wait for the first. See
 [Asset-to-Task](/recipes/asset-to-task/#limits) for the messages.
 
 ## Related pages

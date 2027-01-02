@@ -1,7 +1,6 @@
 <h1 align="center">barca</h1>
 
-<p align="center"><strong>Run Python tasks. Cache assets. Recompute only the partitions that changed.<br />
-Start locally; add one server to manage runs across machines.</strong></p>
+<p align="center"><strong>Write a Python function with @asset. Use barca get to compute it and reuse the result.</strong></p>
 
 <p align="center">
   <a href="https://barca.sh">Docs</a> ·
@@ -23,10 +22,12 @@ Start locally; add one server to manage runs across machines.</strong></p>
 > **Status: pre-1.0.** A breaking change to the CLI ships in a minor release with a "Breaking"
 > line in the [changelog](CHANGELOG.md).
 
-Barca runs Python functions and keeps their results and run history together. Use `@asset`
-for a cached result, `@task` for an action that runs every time, and partitions for work
-that should be cached separately by customer, date or another key. Declare dependencies
-with `inputs={"parameter": upstream_function}`.
+Decorate a pure Python function with `@asset()` and ask for it with `barca get`.
+Barca caches the result and rebuilds stale inputs on the way. You can still call the
+function directly in a test. In a notebook, `barca.get("summary")` returns the value.
+
+Use a sensor for data that changes outside Python, a sink for a tracked write, and a task
+for imperative work. Barca does not check your function body for I/O.
 
 | You want to | Start with |
 |---|---|
@@ -94,7 +95,7 @@ def summary(data: list[dict]) -> dict:
 ```
 $ barca get pipeline.py
 [barca] 2/2 steps | done in 0.1s
-Run dc8e11f9d49e | all assets in 0.064s (2 steps, 1 phase)
+Run dc8e11f9d49e | all assets in 0.064s (2 steps, 2 phases)
 
 .barca/artifacts/pipeline.py--summary/2d10c4c5ef45...json
   {
@@ -103,7 +104,7 @@ Run dc8e11f9d49e | all assets in 0.064s (2 steps, 1 phase)
   }
 
 $ barca get pipeline.py
-Run dc8f6d863e28 | all assets in 0.003s (0 steps, 1 phase)
+Run dc8f6d863e28 | all assets in 0.003s (0 steps, 2 phases)
 ...
 ```
 
@@ -122,7 +123,7 @@ summary   asset  stale   changed: code  success 2026-10-21 19:52:47 UTC 0.00s  d
 
 $ barca get summary
 [barca] 1/2 steps | done in 0.0s
-Run dc8c75a5f03a | got 'summary' in 0.034s (1 step, 1 phase)
+Run dc8c75a5f03a | got 'summary' in 0.034s (1 step, 2 phases)
 ...
 ```
 
@@ -130,7 +131,7 @@ Only `summary` runs again; `raw_data` comes from the cache (in a partitioned cha
 keys whose inputs changed run: `barca docs partitions`). The summary line adds `unsynced` and
 `blocked` counts when they are not zero; the JSON `summary` always has all eight states.
 To recompute by hand, name the
-assets: `barca get summary --refresh raw_data` (and everything downstream of it), or
+assets with `barca get summary --refresh raw_data` (consumers check output bytes), or
 `--refresh-all`. Do not delete files under `.barca/` to force a recompute.
 
 Refresh a partition set while keeping complete publication with
@@ -139,28 +140,26 @@ Fresh siblings stay cached. See `barca docs cache`.
 
 An asset that reads a file, a bucket or a table in its own body has the same code and inputs
 on every run, so it is served from cache even after the data changes. Data from outside comes
-in through a `@sensor`, which runs every time and returns something identifying the current
-version; the assets that take it as an input re-run only when that value changes:
+in through a `@sensor`. Read the CSV once and pass its contents to the asset so that the
+data processed is the same data Barca observed.
 
 ```python
-import hashlib
 from pathlib import Path
 
 from barca import asset, sensor
 
 
 @sensor()
-def orders_version() -> str:
-    return hashlib.md5(Path("orders.csv").read_bytes()).hexdigest()
+def orders_csv() -> str:
+    return Path("orders.csv").read_text()
 
 
-@asset(inputs={"version": orders_version})
-def orders(version: str) -> list:
-    return Path("orders.csv").read_text().splitlines()[1:]
+@asset(inputs={"text": orders_csv})
+def orders(text: str) -> list:
+    return text.splitlines()[1:]
 ```
 
-More: `barca docs cache` ("External data that changes in place"), which also lists what the
-run hash does not see.
+See `barca docs external-data` for sensor observations and `barca docs hashing` for cache keys.
 
 `barca serve` runs the same files on cron schedules, with an HTTP API and a web UI that shows
 what is cached, running and queued:
@@ -187,7 +186,7 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 | `barca get [<ARGS>...]` | Get assets; reuse unchanged results and print their artifact paths |
 | `barca run <ARGS>...` | Run a task and its dependencies; the task runs every time |
 | `barca evaluate [<ARGS>...]` | Return what assets would be for values given in place of other assets (experimental) |
-| `barca graph <SOURCE> <TARGET>...` | Plan or run a local graph document (experimental) |
+| `barca graph <SOURCE> [<TARGET>...]` | Plan, run or submit a graph document (experimental) |
 | `barca plan [<FILES>...]` | Parse source files and emit the execution plan as JSON (experimental) |
 | `barca doctor [<FILES>...]` | Diagnose project prerequisites without running pipeline steps (experimental) |
 | `barca logs [<RUN_ID>]` | Read a run's recorded step output (stdout and stderr), without progress messages |
@@ -199,8 +198,8 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 | `barca serve [<FILES>...]` | Manage runs, schedules and results on a server (experimental) |
 | `barca cancel <RUN_ID>` | Cancel a queued or running server run (experimental) |
 | `barca queue [<ACTION>]` | Show a barca server's run queue, or pause or resume it (experimental) |
-| `barca pause [<TARGET>]` | Pause assets on a barca server: scheduled runs skip them until resumed (experimental) |
-| `barca resume [<TARGET>]` | Resume paused assets on a barca server (experimental) |
+| `barca pause [<TARGET>]` | Pause a graph, asset, sink or schedule on a barca server (experimental) |
+| `barca resume [<TARGET>]` | Resume a graph, asset, sink or schedule on a barca server (experimental) |
 | `barca list [<FILES>...]` | List all discovered definitions (assets, tasks, sensors) with their deps |
 | `barca status [<ARGS>...]` | Show every node's cache state, last materialization and artifact shape (read-only) |
 | `barca sql [<QUERY>] [<FILES>...]` | Query cached results with SQL (DuckDB) — each asset is a named view (experimental) |
@@ -214,6 +213,9 @@ runnable example collection, and `barca docs <topic>` for detailed behavior.
 The table is generated from the CLI definition (`cargo test -p barca`); a command's row says
 `(experimental)` when it may still change before 1.0 (`barca docs contract`). `barca state`
 has `backups`, `restore` and `reset`; `barca queue` takes `pause` or `resume`.
+
+With a configured server, `get` and `run` use deployed code by default. Use `--local`
+for an independent run or `--ledger` to compute locally with the shared ledger and store.
 
 Common flags on `get` and `run`: `--refresh a,b`, `--no-cascade`, `--refresh-all`,
 `--batch all` / `--batch 1000` / `--batch scored=none` (override calls of nodes declaring `batch=`),

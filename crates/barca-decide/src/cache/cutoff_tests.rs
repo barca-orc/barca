@@ -24,7 +24,7 @@ def aligned(c: str, k: str) -> str:
 def fan_in(ks: dict) -> int:
     return len(ks)
 
-@asset()
+@asset(cutoff=True)
 def plain() -> int:
     return 1
 
@@ -119,13 +119,13 @@ fn upstreams(dims: &str, kx: &str, ky: &str) -> HashMap<String, String> {
 }
 
 #[test]
-fn the_cutoff_argument_is_read_and_only_true_or_false_is_accepted() {
+fn the_cutoff_argument_is_read_and_only_true_is_accepted() {
     let dag = dag();
     assert!(is_cutoff(&dag, "t.py:dims"));
     assert!(is_cutoff(&dag, "t.py:keyed"));
-    assert!(!is_cutoff(&dag, "t.py:plain"));
+    assert!(is_cutoff(&dag, "t.py:plain"));
     assert!(folds_output(&dag, "t.py:dims"));
-    assert!(!folds_output(&dag, "t.py:plain"));
+    assert!(folds_output(&dag, "t.py:plain"));
     // A cutoff asset is still checked for new bytes under the same run hash.
     assert!(checks_bytes(dag.get_node("t.py:dims").unwrap()));
     for bad in ["1", "\"yes\"", "None", "FLAG"] {
@@ -134,7 +134,7 @@ fn the_cutoff_argument_is_read_and_only_true_or_false_is_accepted() {
         );
         let err = barca_python::parse::extract_nodes(&source, "t.py").unwrap_err();
         assert!(
-            err.to_string().contains("cutoff= must be True or False"),
+            err.to_string().contains("cutoff= must be True"),
             "{bad}: {err}"
         );
     }
@@ -155,7 +155,7 @@ fn cutoff_does_not_change_the_assets_own_definition_hash() {
     let nodes = barca_python::parse::extract_nodes(&source, "t.py").unwrap();
     let without = barca_python::link::build(&nodes).unwrap();
     let without = without.get_node("t.py:dims").unwrap();
-    assert!(!without.decl.cutoff);
+    assert!(without.decl.cutoff);
     assert_eq!(with, without.fingerprint.definition_hash);
 }
 
@@ -187,7 +187,7 @@ fn a_consumer_folds_in_the_cutoff_output_instead_of_its_run_hash() {
 }
 
 #[test]
-fn an_upstream_without_cutoff_still_counts_by_its_run_hash() {
+fn a_legacy_result_without_an_output_digest_uses_its_run_hash() {
     let hashes = map(&[("t.py:plain", "h1")]);
     let other = map(&[("t.py:plain", "h2")]);
     assert_ne!(
@@ -280,7 +280,7 @@ fn consumers_of_a_cutoff_asset_are_planned_after_it() {
     assert!(phase_of(&phases, "t.py:fan_in") > phase_of(&phases, "t.py:keyed"));
     // And the ledger is asked for them in their own phase, not before anything runs.
     let keys = cone_keys(&dag, &phases);
-    assert!(keys.iter().any(|(id, _)| id == "t.py:plain"));
+    assert!(!keys.iter().any(|(id, _)| id == "t.py:plain"));
     assert!(
         !keys
             .iter()

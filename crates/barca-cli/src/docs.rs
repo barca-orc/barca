@@ -124,7 +124,7 @@ pub const TOPICS: &[Topic] = &[
     ),
     topic!(
         "sinks",
-        "@sink exports to local or remote paths",
+        "A sink exports to local or remote paths",
         "sinks.md"
     ),
     topic!(

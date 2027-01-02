@@ -22,7 +22,17 @@ duckdb = pytest.importorskip("duckdb")
 
 
 def get(cwd: Path, target: str, check: bool = True):
-    proc = barca(cwd, "get", target, "pipeline.py", "--json", env=os.environ.copy(), timeout=SERVE)
+    proc = barca(
+        cwd,
+        "get",
+        target,
+        "pipeline.py",
+        "--sinks",
+        "declared",
+        "--json",
+        env=os.environ.copy(),
+        timeout=SERVE,
+    )
     if check:
         assert proc.returncode == 0, proc.stdout + proc.stderr
     return proc
@@ -49,9 +59,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("out.json")
 def exported() -> dict:
     return {"version": "VERSION"}
+sink("out.json", asset=exported)
 """
 
 PARTITIONED_FILE = """
@@ -59,9 +69,9 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"region": partitions(["eu", "us"])})
-@sink("out.json")
 def exported(region: str) -> dict:
     return {"region": region, "version": "VERSION"}
+sink("out.json", asset=exported)
 """
 
 DATASET = """
@@ -70,9 +80,9 @@ from barca import asset, sink
 
 
 @asset()
-@sink("out/", partition_by=["day"])
 def exported() -> pd.DataFrame:
     return pd.DataFrame({"day": ["d1", "d2"], "version": ["VERSION", "VERSION"]})
+sink("out/", partition_by=["day"], asset=exported)
 """
 
 PARTITIONED_DATASET = """
@@ -81,9 +91,9 @@ from barca import asset, partitions, sink
 
 
 @asset(partitions={"region": partitions(["eu", "us"])})
-@sink("out/")
 def exported(region: str) -> pd.DataFrame:
     return pd.DataFrame({"version": ["VERSION"]})
+sink("out/", asset=exported)
 """
 
 
@@ -171,10 +181,10 @@ def version(region: str) -> int:
 
 
 @asset(inputs={"version": version}, partitions={"region": partitions(["eu", "us"])})
-@sink("out.json")
-@sink("out/")
 def exported(region: str, version: int) -> list:
     return [{"region": region, "version": version}]
+sink("out.json", asset=exported)
+sink("out/", asset=exported)
 """
 
 
