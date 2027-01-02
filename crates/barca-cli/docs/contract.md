@@ -5012,6 +5012,10 @@ See `barca docs disk` for the reason codes, safety restrictions and sizing guida
 
 ### get and run: over the cache size limit (experimental)
 
+Automatic cleanup keeps the latest result for each `partitions_from` key when
+there is no store copy, even if the source no longer lists that key. Explicit
+`barca gc` follows the selected size limit and can evict these results.
+
 <!-- BEGIN GENERATED schema get_cache_evicted -->
 | Key | Type | Present |
 |---|---|---|

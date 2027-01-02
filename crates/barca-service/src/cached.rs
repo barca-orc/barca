@@ -368,7 +368,7 @@ async fn read(
             &cfg,
             &own,
             Some(&protection),
-            crate::submitted::manual_nodes,
+            crate::submitted::retained_nodes::<true>,
         )
         .await;
     }

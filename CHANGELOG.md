@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Keep the last available result of each upstream partition key during
+  automatic cache cleanup, even after the key disappears. Explicit `barca gc`
+  can still reclaim these results.
+
 - Build against partitioned server inputs with `barca.deploy build --input`.
   Preserve per-key versions across cache hits and replay. CSV and Parquet keep
   their original formats. Pickle inputs require `--trust-pickle`.

@@ -9,6 +9,16 @@ use std::path::Path;
 /// files a walk of the project finds and those of `named` (root-relative) that exist. `None`
 /// when one of those files cannot be read or parsed: then no node is known not to be `Manual`.
 pub fn manual_nodes(root: &Path, named: &HashSet<String>) -> Option<HashSet<String>> {
+    retained_nodes(root, named, false)
+}
+
+/// Automatic cleanup cannot tell whether a key produced upstream will ever
+/// come back. Preserve the latest result per key without running its source.
+pub fn retained_nodes(
+    root: &Path,
+    named: &HashSet<String>,
+    automatic: bool,
+) -> Option<HashSet<String>> {
     let toml = barca_model::config::load_toml(root)
         .ok()?
         .unwrap_or_default();
@@ -26,7 +36,12 @@ pub fn manual_nodes(root: &Path, named: &HashSet<String>) -> Option<HashSet<Stri
     for file in files {
         let source = std::fs::read_to_string(root.join(&file)).ok()?;
         for node in crate::parse::extract_nodes(&source, &file).ok()? {
-            if node.freshness == barca_model::model::Freshness::Manual {
+            if node.freshness == barca_model::model::Freshness::Manual
+                || automatic
+                    && node.partitions.values().any(|spec| {
+                        matches!(spec, barca_model::model::PartitionSpec::DerivedFrom { .. })
+                    })
+            {
                 out.insert(node.continuity_key());
             }
         }

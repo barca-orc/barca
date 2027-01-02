@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 /// The Python frontend as a run uses it ([`barca_run::execution::Frontend`]).
 pub(crate) const FRONTEND: Frontend = Frontend {
     load: barca_python::load::build_dag_blocking_until,
-    manual_nodes: crate::submitted::manual_nodes,
+    manual_nodes: crate::submitted::retained_nodes::<true>,
     labels: barca_python::batch_spec::evaluate_labels_of,
 };
 

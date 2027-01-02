@@ -38,7 +38,10 @@ owner decision 2026-11-22). Unknown writes and protected bytes may overshoot wit
 bound. Over-target automatic passes reconsider all older superseded generations and current
 protections, even with active runs and queued work; unchanged size is not evidence that an
 old protection still holds. Deletion remains bounded per pass and respects the same safety
-rules as manual GC. A later pass retries unfinished eligible work.
+rules as manual GC. Automatic passes additionally protect the newest successful
+result per `partitions_from` key without a confirmed store copy. A missing key may
+never be computed again. Explicit GC may reclaim these results under its normal
+eviction order. A later pass retries unfinished eligible work.
 
 Completed passes expose `pressure` in GC JSON and the latest completed pass in server health
 (`cache.pressure`, null initially). Budgeted bytes exclude backups. Protected reasons are

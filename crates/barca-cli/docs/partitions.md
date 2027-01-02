@@ -310,6 +310,9 @@ partial   9999 of 10000 keys cached; will run: retailer=r000010 (input pipeline.
 - A removed key runs nothing; `barca get scored` returns the remaining keys. A new key runs
   that key only. A `collect(scored)` downstream runs whenever a key is added, removed or
   changed in content.
+  For `partitions_from`, Barca keeps the missing key's published files and
+  protects its latest cached result during automatic cleanup. A local copy
+  backed by the store remains evictable. See `barca docs disk` for explicit cleanup.
 - Return the smallest observation the asset needs, such as a count and a timestamp: the whole dict is written once per poll and read by every worker that runs a
   key.
 - The cost of a tick grows with the number of keys even when one changed: each key is hashed

@@ -18,7 +18,7 @@ the branch after this change. Proposed rules and unanswered questions are eviden
 | T-1–T-3, R-1 | `check_data_edge` now rejects reading a task from another task as well as an asset or sensor. An underscore edge only sequences effects and passes `None`. A standalone task can run without inputs. No task result is cached for a subsequent invocation. |
 | G-1–G-3 | `get` resolves targets, computes stale inputs and respects freshness. Assets default to `Always`. Scheduled observations can be reused on the server. Explicit `--cached-only` remains an exception. |
 | E-1–E-3, E-5 | `barca-service/src/evaluate.rs` checks every slice input before execution. The CLI, Python and HTTP paths reject missing inputs even with fresh, stale or pinned records. The manual covers validation and fuzzing. The existing scratch cache, pin and serializer checks, and server run history remain. This is not literally zero persistence. |
-| K-1–K-4 | Static, Python-evaluated and upstream keys are separate forms in `PartitionSpec`. Per-key caching, batch calls, and subset selection exist. `execution/select.rs` now excludes upstream domains from both ordinary and incremental dataset pruning. Static list removal still prunes on a complete run. Ordinary GC remains independent. No new scale benchmark was run. |
+| K-1–K-4 | Static, Python-evaluated and upstream keys are separate forms in `PartitionSpec`. Per-key caching, batch calls, and subset selection exist. `execution/select.rs` now excludes upstream domains from both ordinary and incremental dataset pruning. Static list removal still prunes on a complete run. Automatic cleanup protects the latest result per upstream key without a store copy. Explicit GC can reclaim it. No new scale benchmark was run. |
 | F-4–F-5 | Configuration now selects deployed execution for `get`, `run`, `list` and `evaluate` before discovery. `--local` and Python `server=False` bypass it. Without a URL the local project socket can still handle a command. The server returns values or streams artifacts through the output route. Python can request every listed partition of a recent run by key. Larger domains require a selection. Inspection and administrative commands retain their individual routing rules. |
 | F-6–F-8 | The managed workflow imports selected scalar or keyed JSON, Parquet, CSV and explicitly trusted pickle inputs from a server, computes locally and can publish into a local directory or hand selected partition keys and JSON, Parquet, CSV or copy-only pickle artifacts back over SSH with `barca.deploy publish`. The managed host validates the deployment and imported versions and writes the deployed sinks through its private socket without changing code or pins. A trusted operator can pull, inspect and patch a remote managed host over SSH. The host checks source integrity and activates the reviewed result bundle after replay. Managed servers reject legacy ledger writes and dynamic mutation. Ordinary `--ledger` checks graph identity on admission and writes without allocating deployment versions. |
 | D-1–D-3, V-1–V-4 | `python -m barca.deploy` snapshots Python bodies, project helpers and the parsed graph. Definitions and inputs identify computations. Consumers depend on asset bytes by default, with `cutoff=False` for legacy run-hash dependencies. Deployment numbers stay out of computation keys. |
@@ -29,6 +29,13 @@ the branch after this change. Proposed rules and unanswered questions are eviden
 | Tokens, submitted graphs | Project tokens authenticate server requests. `graph SOURCE --submit[=URL]` now submits the original UTF-8 document to `POST /dynamic`. It grants no new authority to supply code. |
 
 ## Conflicts and open questions
+
+- **K-4** — the previous disk layout contract applied the same eviction
+  protections to automatic and explicit cleanup. Under cache pressure an
+  unrelated get could delete the only copy of a missing key. The revised
+  contract protects the latest result for every upstream key during automatic
+  cleanup because cleanup cannot run the source to infer membership. This
+  may leave the cache above its size target.
 
 - **Scope** — ordinary writable servers now snapshot the graph and loaded sources
   beside the metadata database. `GET /project/version` reports the durable

@@ -506,7 +506,10 @@ pub(crate) fn python_content(node: &DagNode) -> Result<Option<PythonFunction>, B
 
 /// [`barca_python::manual::manual_nodes`] in a project that may hold submitted graphs: the
 /// files cannot say which of their nodes are `Manual`, so then none is known not to be.
-pub(crate) fn manual_nodes(root: &Path, named: &HashSet<String>) -> Option<HashSet<String>> {
+pub(crate) fn retained_nodes<const AUTOMATIC: bool>(
+    root: &Path,
+    named: &HashSet<String>,
+) -> Option<HashSet<String>> {
     let submitted = std::fs::read_dir(root.join(".barca/dynamic"))
         .into_iter()
         .flatten()
@@ -516,7 +519,7 @@ pub(crate) fn manual_nodes(root: &Path, named: &HashSet<String>) -> Option<HashS
     if submitted {
         return None;
     }
-    barca_python::manual::manual_nodes(root, named)
+    barca_python::manual::retained_nodes(root, named, AUTOMATIC)
 }
 
 pub(crate) fn check_duckdb(dag: &Dag, node: &barca_model::ir::DagNode) -> Result<(), BarcaError> {
