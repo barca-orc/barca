@@ -1045,6 +1045,21 @@ does not confirm the digest. Refresh requests and posted runs must carry their
 original digest. A missing or stale digest on write returns HTTP 409. Sync
 the sources and recompute, or use `--local` for independent work.
 
+## Graph revisions
+
+`GET /project/version` returns `number`, `digest` and `graph_digest`. A writable
+server records a revision on the first stable load and whenever its graph or the
+loaded Python and SQL sources change. Reverting a change gets a new number with
+the earlier digest. The ledger uses `graph_digest` to compare definitions across
+machines. Neither number enters the cache key of an individual step.
+
+The server stores its receipts and snapshots under `metadata.db.graphs/` beside
+the environment's database. These include source code. Protect them like the
+checkout and retain them separately from database backups. Read-only servers
+never allocate numbers. Their number is null if the current digest has no
+matching current receipt. Managed release and patch numbers below name operator
+activations and are scoped to their own store.
+
 ## Trusted operator deployments
 
 Use `python -m barca.deploy` for a single POSIX host with a private store per
@@ -1094,7 +1109,25 @@ python -m barca.deploy build checkout --parent parent.json --target report > pat
 For a JSON boundary, add `--server http://localhost:8274 --input source` to
 fetch an upstream value for local computation. Repeat `--target` or `--input`
 as needed. Local builds suppress sinks unless you pass `--publish-local DIR`.
-The operator transfers the reviewed bundle back, drains and stops the managed
+
+To publish a result on the running host without deploying your code, use the
+following commands with an active `barca.deploy serve` instance.
+
+```sh
+python -m barca.deploy build checkout --parent parent.json --target report --server https://barca.example.com --input source > result.json
+python -m barca.deploy publish /srv/store result.json --host production
+```
+
+The SSH command sends the parent, imported versions and computed results. The
+host uses its owner-only project socket. HTTP tokens cannot authorize this write.
+The host trusts the operator's JSON result and checks its digest, deployment,
+imported run hashes and pauses. The server supplies the destinations, including
+server-only sinks. This operation supports unpartitioned assets with declared
+destinations. It leaves pins, deployed code and cached asset values unchanged.
+An ordinary get can publish the deployed result again. Targets and destinations
+are written separately, so a failure can leave some destinations updated.
+
+For a code change, the operator transfers the reviewed bundle back, drains and stops the managed
 server, then runs these commands on the host.
 
 ```sh

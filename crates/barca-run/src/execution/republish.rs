@@ -132,7 +132,15 @@ pub(super) async fn republish_sinks<'p>(
             {
                 let dest = barca_engine::runtime::duckdb::destination(&sink.path, id);
                 let src = output.path.clone();
+                let dataset = sink.is_dataset().then(|| (sink.clone(), id.clone()));
                 let error = tokio::task::spawn_blocking(move || {
+                    if let Some((decl, step)) = dataset {
+                        return barca_engine::runtime::duckdb::dataset::publish(
+                            std::path::Path::new(&src),
+                            &decl,
+                            &step,
+                        );
+                    }
                     super::publisher::publish_local(
                         std::path::Path::new(&src),
                         std::path::Path::new(&dest),

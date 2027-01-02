@@ -75,7 +75,7 @@ pub(crate) fn staging_dir(run_id: &str) -> std::io::Result<PathBuf> {
 }
 
 pub(super) fn local_file(path: &str) -> bool {
-    !path.contains("://") && !path.ends_with('/')
+    !path.contains("://")
 }
 
 /// Compare in bounded memory and replace atomically beside the destination.
@@ -203,6 +203,8 @@ impl SinkPublisher {
         }
         let staged = PathBuf::from(item["publish"]["staged"].as_str().unwrap());
         let dest = PathBuf::from(path);
+        let dataset = item["publish"]["declaration"].clone();
+        let step = node.to_owned();
         let id = self.sent.len();
         self.sent.push((
             node.to_owned(),
@@ -211,7 +213,16 @@ impl SinkPublisher {
         let answers = self.answers.clone();
         self.local.push(tokio::task::spawn_blocking(move || {
             let start = std::time::Instant::now();
-            let error = publish_local(&staged, &dest).err().map(|e| e.to_string());
+            let result = if dataset.is_null() {
+                publish_local(&staged, &dest)
+            } else {
+                serde_json::from_value(dataset)
+                    .map_err(std::io::Error::other)
+                    .and_then(|decl| {
+                        barca_engine::runtime::duckdb::dataset::publish(&staged, &decl, &step)
+                    })
+            };
+            let error = result.err().map(|e| e.to_string());
             let _ = std::fs::remove_file(staged);
             answers
                 .lock()

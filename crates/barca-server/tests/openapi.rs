@@ -521,6 +521,7 @@ async fn inspection_methods_errors_read_only_and_ui_match_contract() {
         ("/runs?limit=0", "/runs"),
         ("/logs/missing", "/logs/{run_id}"),
         ("/project", "/project"),
+        ("/project/version", "/project/version"),
         ("/list", "/list"),
         ("/nodes", "/nodes"),
         ("/nodes?targets=first&sample=1", "/nodes"),
@@ -595,6 +596,14 @@ async fn inspection_methods_errors_read_only_and_ui_match_contract() {
     assert_eq!(steps["total"], 0);
     assert_eq!(steps["limit"], 1000);
     checked(&router, "GET", "/nodes?state=failed", "/nodes", 400).await;
+    let (status, _) = request_json(
+        &router,
+        "POST",
+        "/publish",
+        json!({"deployment":"1:test","node_id":"first","value":1,"imports":{}}),
+    )
+    .await;
+    assert_eq!(status, 403);
     for (method, url, path) in [
         ("POST", "/run", "/run"),
         ("POST", "/run/publish", "/run/{target}"),

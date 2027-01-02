@@ -299,3 +299,103 @@ def test_candidate_cannot_change_configuration_during_replay(project, monkeypatc
     with pytest.raises(ValueError, match="source or configuration"):
         deploy.promote(store, candidate, "patch", "drift")
     assert deploy.current(store) == head
+
+
+def test_ordinary_server_graph_versions_survive_restart(project):
+    repo, _, _ = project
+    with Serve(repo, "--no-schedule") as server:
+        first = server.get("/project/version")
+        assert first == server.get("/project/version")
+        (repo / "helper.py").write_text("def value(): return 5 + 0\n")
+        second = server.get("/project/version")
+        assert second["number"] == first["number"] + 1
+        assert second["digest"] != first["digest"]
+    with Serve(repo, "--no-schedule") as server:
+        assert second == server.get("/project/version")
+        (repo / "helper.py").write_text("def value(): return 5\n")
+        reverted = server.get("/project/version")
+        assert reverted["number"] == second["number"] + 1
+        assert reverted["digest"] == first["digest"]
+
+
+def test_publish_local_computation_on_managed_host_without_patching(project, tmp_path, monkeypatch):
+    repo, store, head = project
+    root = store / head["directory"]
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "barca.deploy",
+            "serve",
+            str(store),
+            "--port",
+            str(port),
+            "--no-schedule",
+        ],
+        env=clean_env(),
+    )
+    try:
+        wait_until((root / ".barca/serve.sock").exists, "operator socket", proc=proc)
+        pipeline = repo / "pipeline.py"
+        pipeline.write_text(PIPELINE.replace("return n + 1", "return n + 4"))
+        bundle = deploy.build(repo, head, ["report"], server=url, inputs=["source"])
+        with pytest.raises(ValueError, match="stale parent"):
+            deploy.publish(store, {**bundle, "parent": {}})
+        assert not (root / "served.json").exists()
+        # The deployed server must reconcile a previously published cache hit too.
+        prior = barca(repo, "get", "report", "--server", url, "-o", "value")
+        assert json.loads(prior.stdout) == 6
+        versions = bundle["imports"]["source"]["versions"]
+        previous = versions["pipeline.py:source"]
+        versions["pipeline.py:source"] = "stale"
+        with pytest.raises(ValueError, match="upstream input changed"):
+            deploy.publish(store, bundle)
+        versions["pipeline.py:source"] = previous
+        held = barca(repo, "pause", "sink=served.json", "--server", url)
+        assert held.returncode == 0, held.stderr
+        with pytest.raises(ValueError, match="paused"):
+            deploy.publish(store, bundle)
+        resumed = barca(repo, "resume", "sink=served.json", "--server", url)
+        assert resumed.returncode == 0, resumed.stderr
+        # Execute the SSH sender and host command with local transport. The
+        # host receives result data, never the edited pipeline or helpers.
+        import os
+
+        ssh = tmp_path / "ssh"
+        ssh.write_text('#!/bin/sh\nexec /bin/sh -c "$6"\n')
+        ssh.chmod(0o700)
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+        path = tmp_path / "result.json"
+        path.write_text(json.dumps(bundle))
+        sent = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "barca.deploy",
+                "publish",
+                str(store),
+                str(path),
+                "--host",
+                "operator",
+                "--host-python",
+                sys.executable,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            cwd=tmp_path,
+        )
+        assert sent.returncode == 0, sent.stderr
+        receipt = json.loads(sent.stdout)
+        assert receipt["results"] == [{"node_id": "pipeline.py:report", "published": 2}]
+        assert json.loads((root / "served.json").read_text()) == 9
+        assert deploy.current(store) == head
+        assert (root / "pipeline.py").read_text() == PIPELINE
+        report = barca(repo, "get", "report", "--server", url, "-o", "value")
+        assert json.loads(report.stdout) == 6
+        assert json.loads((root / "served.json").read_text()) == 6
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)

@@ -111,3 +111,69 @@ def test_sql_uploads_parquet_to_configured_store(tmp_path):
         ).strip()
         == "42"
     )
+
+
+@pytest.mark.skipif(not shutil.which("duckdb"), reason="needs DuckDB CLI")
+def test_batched_sql_and_datasets_without_python(tmp_path):
+    (tmp_path / "barca.toml").touch()
+    (tmp_path / "duckdb").symlink_to(shutil.which("duckdb"))
+    binary = shutil.copy(_find_binary(), tmp_path / "barca")
+    keys = ["east", "north/west"]
+    source = {
+        "id": "sales",
+        "kind": "asset",
+        "runtime": "duckdb",
+        "output_format": "parquet",
+        "batch": {"type": "all"},
+        "partitions": {"area": {"type": "static", "values": keys}},
+        "content": {
+            "sql": "select getvariable('barca_area') as area, getvariable('barca_batch_size') as size, 'a' as category, i from range(5) as t(i)"
+        },
+    }
+    dest = {"path": "out/", "partition_by": ["category"], "rows_per_file": 2}
+    doc = {
+        "schema_version": 1,
+        "graph_id": "batch",
+        "nodes": [source],
+        "sinks": [{"asset": "sales", "destination": dest}],
+    }
+
+    def run():
+        env = clean_env()
+        env.pop("VIRTUAL_ENV", None)
+        env["PATH"] = str(tmp_path)
+        proc = subprocess.run(
+            [binary, "graph", "-", "sales"],
+            input=json.dumps(doc),
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        assert "warning:" not in proc.stderr, proc.stderr
+        return json.loads(proc.stdout)["steps_executed"]
+
+    assert run() == 2
+    assert len(list((tmp_path / "out/area=north%2Fwest/category=a").glob("*.parquet"))) == 3
+    assert (
+        subprocess.check_output(
+            [
+                "duckdb",
+                "-csv",
+                "-noheader",
+                "-c",
+                "select size,count(*) from read_parquet('out/**/*.parquet') group by size",
+            ],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+        == "2,10"
+    )
+    dest["path"] = "fresh/"
+    assert run() == 0
+    assert len(list((tmp_path / "fresh").rglob("*.parquet"))) == 6
+    keys.pop()
+    run()
+    assert not (tmp_path / "fresh/area=north%2Fwest").exists()

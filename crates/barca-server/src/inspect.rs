@@ -24,6 +24,14 @@ fn root() -> Option<String> {
         .map(|root| root.display().to_string())
 }
 
+pub async fn graph_version(State(reads): State<Reads>) -> Result<Json<Value>, ApiError> {
+    let graph = reads.sources.current_graph().await?;
+    if graph.revision.is_null() {
+        return Err(ApiError::Conflict("no stable graph revision".into()));
+    }
+    Ok(Json(graph.revision))
+}
+
 /// `GET /list` — `barca list --json --all` (the client applies `--limit` and `--fields`).
 pub async fn list(State(reads): State<Reads>) -> Result<Response, ApiError> {
     let dag = reads.loaded_dag().await?;

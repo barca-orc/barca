@@ -534,12 +534,11 @@ pub(crate) fn check_duckdb(dag: &Dag, node: &barca_model::ir::DagNode) -> Result
                 .is_none_or(|obj| obj.len() != 1)
             || decl.kind != NodeKind::Asset
             || decl.artifact_serializer != parquet
-            || decl.batch.is_some()
             || decl.sinks.iter().any(|s| {
-                s.is_dataset()
-                    || s.serializer
-                        .is_some_and(|kind| kind != SerializerKind::Parquet)
+                s.serializer
+                    .is_some_and(|kind| kind != SerializerKind::Parquet)
                     || (s.serializer.is_none()
+                        && !s.is_dataset()
                         && !s.path.to_ascii_lowercase().ends_with(".parquet"))
             })
             || node
@@ -552,7 +551,7 @@ pub(crate) fn check_duckdb(dag: &Dag, node: &barca_model::ir::DagNode) -> Result
                 })
         {
             return Err(BarcaError::Usage(format!(
-                "{}: DuckDB requires content.sql, a Parquet asset, Parquet inputs, Parquet file sinks and no batching",
+                "{}: DuckDB requires content.sql, a Parquet asset, Parquet inputs, Parquet sinks",
                 node.id
             )));
         }

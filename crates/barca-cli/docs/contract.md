@@ -244,7 +244,7 @@ own row above.
   `{database, moved_to, moved, undo}` is unchanged since 0.28.0 and pinned by
   `python/tests/test_state_reset.py`. `POST /state/reset` stays with `serve`.
 - `barca graph`: experimental JSON graph execution. `--submit[=URL]` sends the document to `POST /dynamic` and prints the JSON receipt (`graph_id` and `revision` strings, `nodes` count). `--plan` uses the plan schema,
-  and execution uses the single- or multi-target run schema. See `barca docs graph`.
+  and execution uses the single- or multi-target run schema. SQL-only graphs return Parquet artifact metadata for every listed key. See `barca docs graph`.
 - `barca evaluate`: experimental, new (#1434). Partitioned nodes, named evaluations, a token
   scope and binary values are undecided (`specs/behavior/evaluate.md`, "Open questions and
   gaps"). See `barca docs evaluate`.

@@ -437,7 +437,7 @@ impl Reads {
         {
             return Ok(dag);
         }
-        let crate::sources::Graph { dag, settled } = self.sources.current_graph().await?;
+        let crate::sources::Graph { dag, settled, .. } = self.sources.current_graph().await?;
         self.cache.dag_loads.fetch_add(1, Ordering::Relaxed);
         let sources = Stamp::of(source_paths(&self.config.files, &dag));
         // An edit within the last moment may not show in the stamp yet: keep nothing. Nor a

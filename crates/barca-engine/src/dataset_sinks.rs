@@ -181,9 +181,38 @@ pub async fn prune(
     storage_options: Option<&str>,
     sinks: Option<&str>,
 ) -> Vec<String> {
-    let request = request(datasets);
+    let mut request = request(datasets);
+    let mut lines = Vec::new();
+    if sinks.is_none() {
+        request.retain(|item| {
+            let Some(dir) = item["path"].as_str().and_then(local_prefix) else {
+                return true;
+            };
+            let Some(marker) = std::fs::read(dir.join(MARKER))
+                .ok()
+                .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            else {
+                return true;
+            };
+            if marker["duckdb"] != true {
+                return true;
+            }
+            match crate::runtime::duckdb::dataset::prune(&dir, item) {
+                Ok(0) => (),
+                Ok(n) => lines.push(format!(
+                    "[barca] dataset sink {}: deleted {n} obsolete keys",
+                    dir.display()
+                )),
+                Err(e) => lines.push(format!(
+                    "[barca] warning: dataset sink {}: {e}",
+                    dir.display()
+                )),
+            }
+            false
+        });
+    }
     if request.is_empty() {
-        return Vec::new();
+        return lines;
     }
     let mut cmd = barca_proc::helper_proc::python_module(python, "barca._sinks", storage_options);
     // The run's sinks mode (`barca_model::sinks_mode`): the helper refuses a path outside it.
@@ -218,10 +247,9 @@ pub async fn prune(
             )];
         }
     };
-    answer
-        .datasets
+    lines
         .into_iter()
-        .filter_map(|ds| match ds.error {
+        .chain(answer.datasets.into_iter().filter_map(|ds| match ds.error {
             Some(error) => Some(format!(
                 "[barca] warning: dataset sink {}: the keys its asset no longer has were not \
                  deleted: {error}",
@@ -234,7 +262,7 @@ pub async fn prune(
                 if ds.removed == 1 { "key" } else { "keys" }
             )),
             None => None,
-        })
+        }))
         .collect()
 }
 

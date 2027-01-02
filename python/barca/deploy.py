@@ -10,11 +10,13 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -413,6 +415,65 @@ def pull(store: Path, dest: Path) -> dict:
     return _checkout(snapshot(store), dest)
 
 
+def _identity(head: dict, manifest: dict) -> str:
+    sources = json.dumps(
+        manifest["files"], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+    return f"{head['number']}:{hashlib.sha256(sources).hexdigest()}"
+
+
+def publish(store: Path, bundle: dict) -> dict:
+    """Deliver trusted values to deployed destinations without installing code or pins."""
+    deployed = snapshot(store)
+    head = deployed["head"]
+    if bundle["parent"] != head:
+        raise ValueError("stale parent. Pull current and recompute")
+    manifest = deployed["manifest"]
+    if not bundle["results"]:
+        raise ValueError("publish needs a build with at least one target")
+    assets = [n for n, k in _ids(manifest["graph"]).items() if k == "asset"]
+    versions = {}
+    for record in bundle["imports"].values():
+        versions[record["id"]] = record["versions"][record["id"]]
+    requests = []
+    for target, result in bundle["results"].items():
+        matches = [n for n in assets if target in (n, n.rsplit(":", 1)[-1])]
+        if len(matches) != 1 or matches[0] not in result["inputs_and_definitions"]:
+            raise ValueError(f"expected a single deployed asset for {target}")
+        if _digest(result["value"]) != result["content"]:
+            raise ValueError(f"result digest mismatch for {target}")
+        requests.append(
+            {
+                "node_id": matches[0],
+                "deployment": _identity(head, manifest),
+                "value": result["value"],
+                "imports": versions,
+            }
+        )
+    answers = []
+    # Keep the Unix address short even when the store is nested deeply.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory) / "server"
+        path.symlink_to((store / head["directory"] / ".barca/serve.sock").resolve())
+        for request in requests:
+            conn = http.client.HTTPConnection("localhost", timeout=300)
+            try:
+                conn.sock = socket.socket(socket.AF_UNIX)
+                conn.sock.settimeout(300)
+                conn.sock.connect(str(path))
+                conn.request(
+                    "POST", "/publish", _encode(request), {"Content-Type": "application/json"}
+                )
+                response = conn.getresponse()
+                answer = json.loads(response.read())
+                if response.status != 200:
+                    raise ValueError(answer.get("error", "server refused publication"))
+                answers.append(answer)
+            finally:
+                conn.close()
+    return {"number": head["number"], "results": answers}
+
+
 def _remote(args: argparse.Namespace) -> dict:
     """Use the operator's SSH session. The host runs the same activation checks."""
     if not args.store.is_absolute() or not args.host.strip() or args.host.startswith("-"):
@@ -420,6 +481,12 @@ def _remote(args: argparse.Namespace) -> dict:
     action = "snapshot" if args.action == "pull" else args.action
     command = [args.host_python, "-I", "-m", "barca.deploy", action, str(args.store)]
     data = b""
+    if action == "publish":
+        bundle = _read(args.bundle)
+        data = _encode(
+            {"parent": bundle["parent"], "results": bundle["results"], "imports": bundle["imports"]}
+        )
+        command.append("-")
     if action == "patch":
         data = _encode(_read(args.bundle))
         command.extend(["-", f"--reason={args.reason}"])
@@ -447,11 +514,7 @@ def _launch(store: Path, args: list[str], fd: int) -> subprocess.Popen:
             raise ValueError("no active deployment")
         work = store / head["directory"]
         manifest = _active_manifest(db, store, head)
-        # Match the compact UTF-8 serialization of a Rust BTreeMap in Sources.
-        sources = json.dumps(
-            manifest["files"], sort_keys=True, ensure_ascii=False, separators=(",", ":")
-        ).encode()
-        identity = f"{head['number']}:{hashlib.sha256(sources).hexdigest()}"
+        identity = _identity(head, manifest)
         binary = _find_binary()
         return subprocess.Popen(
             [binary, "serve", *args],
@@ -502,9 +565,9 @@ def serve(store: Path, args: list[str]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ["current", "release", "build", "patch", "pull", "snapshot", "serve"]:
+    for name in ["current", "release", "build", "patch", "pull", "snapshot", "serve", "publish"]:
         cmd = commands.add_parser(name)
-        if name in {"current", "pull", "patch"}:
+        if name in {"current", "pull", "patch", "publish"}:
             cmd.add_argument("--host", help="trusted deployment host or SSH alias")
             cmd.add_argument("--host-python", help="remote Python with Barca installed")
         if name != "build":
@@ -522,7 +585,7 @@ def main() -> None:
             cmd.add_argument("--server")
             cmd.add_argument("--input", action="append", default=[])
             cmd.add_argument("--publish-local", type=Path)
-        if name == "patch":
+        if name in {"patch", "publish"}:
             cmd.add_argument("bundle")
         if name == "serve":
             cmd.add_argument("--port", type=int, default=8274)
@@ -555,6 +618,8 @@ def main() -> None:
                 a.reason,
                 restart=a.restart,
             )
+        elif a.action == "publish":
+            result = publish(a.store, _read(a.bundle))
         elif a.action == "patch":
             result = promote(a.store, _read(a.bundle), "patch", a.reason, restart=a.restart)
         elif a.action == "pull":

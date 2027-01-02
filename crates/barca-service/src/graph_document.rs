@@ -21,6 +21,12 @@ pub struct GraphRequest {
 }
 
 impl GraphRequest {
+    pub fn sql_only(&self) -> bool {
+        self.dag
+            .graph
+            .node_weights()
+            .all(|n| n.invoke.runtime == barca_engine::runtime::duckdb::RUNTIME)
+    }
     pub fn parse(
         document: &str,
         targets: &[String],

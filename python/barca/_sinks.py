@@ -1333,7 +1333,17 @@ def publish_one(item: dict) -> dict:
     started = time.perf_counter()
     answer = {key: item.get(key) for key in ("id", "node_id", "sink", "path")}
     try:
-        if item.get("kind") == "dataset":
+        if item.get("kind") == "duckdb_dataset":
+            from barca import _duckdb
+
+            declaration = item["declaration"]
+            _guard(declaration["path"])
+            try:
+                result = _duckdb.connection().read_parquet(item["staged"], hive_partitioning=False)
+                write(result, declaration, item["partition"], item["asset"])
+            finally:
+                Path(item["staged"]).unlink(missing_ok=True)
+        elif item.get("kind") == "dataset":
             target = _target(item["prefix"])
             layout = item["layout"]
             stage = Path(item["staged"])

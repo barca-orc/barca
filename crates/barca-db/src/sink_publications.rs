@@ -35,6 +35,50 @@ pub(crate) const CREATE: &str = "CREATE TABLE IF NOT EXISTS sink_publications (
     PRIMARY KEY (node_id, sink)
 )";
 
+/// A trusted handoff changes destinations independently of this server's
+/// materializations. Check the imported boundary and invalidate old receipts
+/// before writing so even a partial failure cannot certify obsolete bytes.
+pub async fn begin_handoff(
+    db_path: &str,
+    node: &str,
+    imports: &BTreeMap<String, String>,
+) -> Result<bool, BarcaError> {
+    let _g = db::db_guard_for(db_path).await;
+    let (_db, conn) = db::open_conn(db_path).await?;
+    db::with_tx(&conn, "BEGIN IMMEDIATE", "server publication", async {
+        for (id, hash) in imports {
+            let mut rows = conn
+                .query(
+                    "SELECT run_hash FROM materializations WHERE node_id=?1 AND status='success'
+                 ORDER BY id DESC LIMIT 1",
+                    [id.clone()],
+                )
+                .await
+                .map_err(failed("checking imported input"))?;
+            let latest = rows
+                .next()
+                .await
+                .map_err(failed("reading imported input"))?;
+            if latest.and_then(|r| r.get::<String>(0).ok()).as_ref() != Some(hash) {
+                return Ok(false);
+            }
+        }
+        conn.execute(CREATE, ())
+            .await
+            .map_err(failed("creating publication table"))?;
+        conn.execute(
+            "UPDATE sink_publications SET run_hash=?1, run_id=NULL WHERE node_id=?2",
+            ["operator-handoff", node],
+        )
+        .await
+        .map_err(failed("invalidating old publications"))?;
+        // A fresh proof can skip the publication check on a cached result.
+        db::pins::forget_proofs(&conn).await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// The `run_hash` recorded for a sink that was not published (#1006): it matches no run hash,
 /// so the sink is stale for whatever its step computes or holds, and is published again.
 pub const OWED: &str = "";

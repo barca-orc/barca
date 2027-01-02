@@ -92,7 +92,7 @@ publication settings still apply.
 ## Local DuckDB assets
 
 With the DuckDB CLI on PATH, a local document can compute tables without starting a
-Python worker. Each query runs in its own DuckDB process. Inputs become temporary
+Python worker. Each call runs in its own DuckDB process. Inputs become temporary
 views named after the input parameters. For example, save this as `tables.json`
 and run `barca graph tables.json doubled`.
 
@@ -114,8 +114,22 @@ Use one trusted query per asset. Each Parquet input becomes a temporary view.
 Partitioned steps read their key with `getvariable('barca_area')` for a dimension
 named `area`. Use `mode: "collect"` to read all selected input partitions together.
 `sort_by` orders the output. File sinks support Parquet, including a separate
-file per key. Batches and dataset sinks are unsupported. Remote artifact storage
-and redirected publication can require Python helpers.
+file per key. In an SQL-only graph the JSON result describes the Parquet artifacts,
+including a reference per listed partition. Read these files with DuckDB.
+
+For a partitioned asset, set `"batch":{"type":"size","size":16}` or
+`"batch":{"type":"all"}` to run the selected keys in one DuckDB process per batch.
+The query runs once per key with its own input views. The SQL expression
+`getvariable('barca_batch_size')` returns the number of keys in this call.
+Each result has its own cache entry. A query failure fails that batch.
+
+A path ending in `/` writes a Parquet dataset. For example,
+`"destination":{"path":"sales/","partition_by":["category"],"rows_per_file":5000}`
+writes Hive directories for asset dimensions, then for category. Return at least one
+data column besides these fields. Every full run of a static key set prunes
+obsolete key directories. A narrowed run leaves other keys alone.
+The writer refuses foreign directories and incompatible layouts. Remote artifact
+storage and redirected publication can require Python helpers.
 
 Local SQL runs with your account’s access to files and services. For submission,
 list a trusted query file such as `approved.sql` in `[server] operations` and use

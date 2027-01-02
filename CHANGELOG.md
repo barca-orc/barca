@@ -2,7 +2,13 @@
 
 Release notes for barca, newest first: each `## <version> (<date>)` section is published as that
 version's [GitHub release](https://github.com/barca-orc/barca/releases) body, and changes not
-released yet collect under `## Pending`. Releases 0.1.2 to 0.23.x have their notes only on
+released yet collect under `## Pending
+
+- Store graph revisions across server restarts and report them at `GET /project/version`.
+  Trusted operators can publish local JSON results on a managed host with
+  `python -m barca.deploy publish` without activating code or changing pins.
+- Run batches and publish local Parquet datasets in DuckDB graph documents without
+  starting Python, including publication from cached artifacts.`. Releases 0.1.2 to 0.23.x have their notes only on
 GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; the "0.1.2 to
 0.8.0" summary below lists what the earlier of them shipped.
 
@@ -25,6 +31,9 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 - Report a busy metadata file during scheduled WAL maintenance and retry on the next check.
 
 ### Breaking
+
+- Partitioned SQL-only graph results now return Parquet artifact references for
+  each key consistently, including when Python is installed.
 
 - `barca list` shows deployed nodes by default with a configured server. Use `--local` for local files.
 - A configured server now receives `evaluate` inputs by default, including values

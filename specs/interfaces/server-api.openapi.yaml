@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '42'
-  description: 'Normative current wire contract; specification version 42 is independent of package versions.
+  version: '43'
+  description: 'Normative current wire contract; specification version 43 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -407,6 +407,120 @@ paths:
         '405':
           description: Registered path with unsupported method; Allow header identifies supported methods
           headers: *id001
+  /publish:
+    post:
+      operationId: publish_operator_result
+      summary: Publish a trusted JSON value through a managed host's owner-only socket
+      description: TCP requests are refused. The active deployment supplies every destination.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [deployment, node_id, value, imports]
+              properties:
+                deployment: {type: string}
+                node_id: {type: string}
+                value: {}
+                imports:
+                  type: object
+                  additionalProperties: {type: string}
+      responses:
+        '200':
+          description: All destinations published
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_id, published]
+                properties:
+                  node_id: {type: string}
+                  published: {type: integer}
+        '400': {description: Invalid target or request}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Requires the owner-only socket of a writable server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409': {description: Stale deployment or input, held destination, or publication disabled}
+        '413': {description: Request exceeds 32 MiB}
+        '415': {description: Expected JSON}
+        '422': {description: Invalid handoff}
+        '500': {description: Server error}
+        '503': {description: Publication failed}
+  /project/version:
+    get:
+      summary: Current graph revision of this server
+      operationId: get_project_version
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Response
+          headers: *id_etag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [number, digest, graph_digest]
+                properties:
+                  number: {type: [integer, 'null'], minimum: 1}
+                  digest: {type: string}
+                  graph_digest: {type: string}
+        '409':
+          description: No stable graph revision
+        '304':
+          description: Not modified; the body is the one whose ETag the request's If-None-Match names. No body.
+          headers: *id_etag
+        '500':
+          description: Inspection infrastructure error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '405':
+          description: Registered path with unsupported method; Allow header identifies supported methods
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          headers: &graph_allow
+            Allow:
+              schema:
+                type: string
+              description: Methods accepted by this route
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+            text/plain:
+              schema: &graph_text
+                type: string
+      description: The persisted revision and digest of the current graph.
+    head:
+      summary: Current graph revision of this server (headers only)
+      operationId: head_project_version
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '200':
+          description: Response
+        '409':
+          description: No stable graph revision
+        '500':
+          description: Inspection infrastructure error
+        '405':
+          description: Registered path with unsupported method; Allow header identifies supported methods
+          headers: *graph_allow
+        '400':
+          description: Invalid request
   /project:
     get:
       summary: The deployed tree

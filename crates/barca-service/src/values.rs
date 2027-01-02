@@ -96,6 +96,23 @@ pub async fn returned_values(
     }
 }
 
+/// A SQL graph always returns artifact references, including for partitioned targets.
+pub fn graph_artifacts(
+    single: Option<&OutputRef>,
+    keys: Option<&[(String, OutputRef)]>,
+    summary: Option<&crate::results::KeySummary>,
+) -> Option<Value> {
+    match crate::results::KeySummary::listed(summary, keys) {
+        Some(keys) => Some(crate::results::keyed_output(
+            keys.iter()
+                .map(|(k, v)| (k.clone(), read_final_output(v)))
+                .collect(),
+            summary,
+        )),
+        None => single.map(read_final_output),
+    }
+}
+
 /// A task's returned value, preserving every partition key. Unpartitioned tasks retain
 /// their existing JSON-or-artifact representation; partitioned tasks return keyed values.
 pub async fn task_output(

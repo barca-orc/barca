@@ -20,23 +20,32 @@ pub(crate) async fn perform(request: GraphRequest, python: &Path) -> Result<(), 
         return Ok(());
     }
     let mode = OutputMode::Json;
+    let sql_only = graph.sql_only();
     match graph
         .run(&cfg, python, super::execute::cancel_on_ctrl_c())
         .await
         .inspect_err(|e| super::execute::print_failed_run(e, mode))?
     {
         RunResult::Multi(result) => {
-            super::execute::print_multi(&result, mode, "ran", None, &cfg, python).await
+            super::execute::print_multi(&result, mode, "ran", None, sql_only, &cfg, python).await
         }
         RunResult::Single(result) => {
-            let output = barca_service::values::task_output(
-                python,
-                &cfg,
-                result.final_output.as_ref(),
-                result.partitions.as_deref(),
-                result.key_summary.as_ref(),
-            )
-            .await;
+            let output = if sql_only {
+                barca_service::values::graph_artifacts(
+                    result.final_output.as_ref(),
+                    result.partitions.as_deref(),
+                    result.key_summary.as_ref(),
+                )
+            } else {
+                barca_service::values::task_output(
+                    python,
+                    &cfg,
+                    result.final_output.as_ref(),
+                    result.partitions.as_deref(),
+                    result.key_summary.as_ref(),
+                )
+                .await
+            };
             super::emit(barca_service::report::render_run(
                 &result,
                 &request.targets[0],
