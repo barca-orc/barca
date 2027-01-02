@@ -509,3 +509,99 @@ def test_handed_off_pickle_is_never_loaded(tmp_path, monkeypatch):
     answer = _sinks.republish({"items": [item]})
     assert "only be copied" in answer["items"][0]["sinks"][0]["error"]
     assert not (tmp_path / "out.json").exists()
+
+
+def test_partitioned_server_inputs_through_cache_publication_and_replay(project):
+    repo, store, base = project
+    pipeline = repo / "pipeline.py"
+    pipeline.write_text("""
+import pandas as pd
+from barca import asset, partitions, sink
+
+@asset(partitions={"region": partitions(["eu","uk"])})
+def sales(region) -> pd.DataFrame:
+    return pd.DataFrame({"amount": [5 if region == "eu" else 8]})
+
+@asset(serializer="csv")
+def rates() -> pd.DataFrame:
+    return pd.DataFrame({"factor": [2]})
+
+@asset(partitions={"region": partitions(["eu","uk"])}, inputs={"rows":sales, "factors": rates})
+def report(region, rows: pd.DataFrame, factors: pd.DataFrame):
+    return {"region":region,"total": int(rows.amount.sum() * factors.factor.sum())}
+
+sink("totals.json", asset=report, server_only=True)
+""")
+    head = deploy.promote(store, deploy.build(repo, base, []), "release", "tables")
+    root = store / head["directory"]
+    with _managed_host(store, root) as url:
+
+        def build(selection=None):
+            return deploy.build(
+                repo, head, ["report"], server=url, inputs=["sales", "rates"], partition=selection
+            )
+
+        first = build()
+        cached = build()
+        assert first["imports"] == cached["imports"]
+        assert len(first["imports"]["sales"]["versions"]) == 2
+        assert deploy.publish(store, cached)["results"][0]["published"] == 2
+        assert sorted(json.loads(f.read_text())["total"] for f in root.glob("totals*.json")) == [
+            10,
+            16,
+        ]
+        selected = build("region=eu")
+        assert list(selected["imports"]["sales"]["versions"]) == ["pipeline.py:sales[region=eu]"]
+        stale = copy.deepcopy(selected)
+        stale["imports"]["sales"]["versions"]["pipeline.py:sales[region=eu]"] = "stale"
+        with pytest.raises(ValueError, match="upstream input changed"):
+            deploy.publish(store, stale)
+        assert deploy.publish(store, selected)["results"][0]["published"] == 1
+        assert not deploy._run(root, "pin")["pins"]
+    assert deploy.promote(store, selected, "patch", "verified")["number"] == head["number"] + 1
+
+
+def test_pickle_input_requires_trusted_server(project):
+    repo, store, base = project
+    (repo / "pipeline.py").write_text("""
+from barca import asset
+@asset(serializer="pickle")
+def pair():
+    return (3,4)
+
+@asset(inputs={"values":pair})
+def total(values):
+    return sum(values)
+""")
+    head = deploy.promote(store, deploy.build(repo, base, []), "release", "pair")
+    with Serve(store / head["directory"], "--no-schedule") as server:
+        with pytest.raises(ValueError, match="--trust-pickle"):
+            deploy.build(repo, head, ["total"], server=server.url, inputs=["pair"])
+        bundle = deploy.build(
+            repo, head, ["total"], server=server.url, inputs=["pair"], trust_pickle=True
+        )
+        assert bundle["results"]["total"]["value"] == 7
+
+
+def test_runtime_keys_import_their_source_before_replay(project):
+    repo, store, base = project
+    (repo / "pipeline.py").write_text("""
+from barca import asset, partitions_from
+@asset()
+def regions():
+    return ["eu", "uk"]
+
+@asset(partitions={"region": partitions_from(regions)})
+def raw(region):
+    return {"name": region}
+
+@asset(partitions={"region": partitions_from(raw)})
+def report(region, raw):
+    return raw["name"] + region
+""")
+    head = deploy.promote(store, deploy.build(repo, base, []), "release", "regions")
+    with Serve(store / head["directory"], "--no-schedule") as server:
+        bundle = deploy.build(repo, head, ["report"], server=server.url, inputs=["raw"])
+    assert set(bundle["imports"]) == {"regions", "raw"}
+    wire = json.loads(deploy._encode(bundle))
+    assert deploy.promote(store, wire, "patch", "runtime")["number"] == head["number"] + 1

@@ -92,6 +92,7 @@ fn insert_run(
         RunState {
             handle: handle.to_string(),
             db_run_id: None,
+            cached_versions: Default::default(),
             command: command.into(),
             target: target.map(str::to_string),
             nodes: node.map(str::to_string).into_iter().collect(),

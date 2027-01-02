@@ -8,6 +8,10 @@ GitHub Releases, apart from the upgrade notes kept below for 0.10.0 to 0.20.0; t
 
 ## Pending
 
+- Build against partitioned server inputs with `barca.deploy build --input`.
+  Preserve per-key versions across cache hits and replay. CSV and Parquet keep
+  their original formats. Pickle inputs require `--trust-pickle`.
+
 - Store graph revisions across server restarts and report them at `GET /project/version`.
   Trusted operators can publish selected partitions of JSON, Parquet, CSV or pickle
   results on a managed host with `python -m barca.deploy publish` without activating

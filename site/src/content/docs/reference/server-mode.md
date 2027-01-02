@@ -1107,9 +1107,21 @@ python -m barca.deploy pull /srv/store checkout > parent.json
 python -m barca.deploy build checkout --parent parent.json --target report > patch.json
 ```
 
-For a JSON boundary, add `--server http://localhost:8274 --input source` to
-fetch an upstream value for local computation. Repeat `--target` or `--input`
-as needed. Local builds suppress sinks unless you pass `--publish-local DIR`.
+Add `--server http://localhost:8274 --input source` to fetch upstream artifacts
+for local computation. Repeat `--target` or `--input` as needed. JSON, CSV and
+Parquet inputs can be scalar or partitioned. Pickle inputs require
+`--trust-pickle` because loading them can run code on the client. Use this only
+with a trusted server. Local builds suppress sinks unless you pass
+`--publish-local DIR`.
+
+For example, `--input sales --partition region=eu` imports the selected sales
+keys and computes that slice of the target. The client reads each artifact
+from the same run and pins it in a temporary workspace. If a pin needs
+a runtime list of keys, the client imports that source first. Each input
+can contain up to 32 MiB of artifact bytes. The bundle carries
+input digests and versions. Patch replay verifies them before activation.
+For partitioned inputs, upgrade the server and client together. The server
+must list the requested keys. Select a smaller slice for large inputs.
 
 To publish a result on the running host without deploying your code, use the
 following commands with an active `barca.deploy serve` instance.

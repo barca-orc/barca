@@ -59,7 +59,7 @@ pub async fn admit_as(
     } else {
         fresh_read(state, &spec, &run_id).await
     };
-    if let Some((result, outcome, lines)) = fresh {
+    if let Some((result, outcome, lines, versions)) = fresh {
         ensure_db(state).await?;
         // A cache read has no durable queue entry to recover. Refuse it if its terminal
         // record cannot be written, rather than acknowledge an identity that can be lost.
@@ -95,7 +95,11 @@ pub async fn admit_as(
         )
         .await?;
         track(state, &run_id, &spec, accepted_at, channel.clone());
-        state.runs.registry.get_mut(&run_id).unwrap().db_run_id = Some(run_id.clone());
+        {
+            let mut entry = state.runs.registry.get_mut(&run_id).unwrap();
+            entry.db_run_id = Some(run_id.clone());
+            entry.cached_versions = versions;
+        }
         channel.emit(barca_service::RunEvent::RunStarted {
             run_id: run_id.clone(),
         });
@@ -206,6 +210,7 @@ fn track(state: &AppState, run_id: &str, spec: &RunSpec, accepted_at: f64, chann
         RunState {
             handle: run_id.to_string(),
             db_run_id: None,
+            cached_versions: Default::default(),
             command: spec.command_name().into(),
             target: (!spec.targets.is_empty()).then(|| spec.targets.join(",")),
             nodes: spec.nodes.clone(),
@@ -603,6 +608,7 @@ async fn fresh_read(
     Option<barca_service::results::GetResult>,
     barca_service::outcome::Outcome,
     Vec<(barca_service::lines::LineWhen, String)>,
+    std::collections::BTreeMap<String, String>,
 )> {
     use barca_service::{
         cached,
@@ -690,7 +696,16 @@ async fn fresh_read(
     };
     if spec.targets.len() <= 1 {
         let outcome = Outcome::success_with(&result, answer.final_output);
-        return Some((Some(result), outcome, answer.lines));
+        let mut versions = std::collections::BTreeMap::new();
+        for output in &answer.outcomes {
+            let node = output["node"].as_str()?;
+            let id = match output["partition"].as_str() {
+                Some(key) => format!("{node}[{key}]"),
+                None => node.to_owned(),
+            };
+            versions.insert(id, output["run_hash"].as_str()?.to_owned());
+        }
+        return Some((Some(result), outcome, answer.lines, versions));
     }
     let mut targets = Vec::new();
     let mut values = Vec::new();
@@ -761,6 +776,7 @@ async fn fresh_read(
         None,
         Outcome::multi_with(&multi, &values, &super::context(spec.command, &spec.files)),
         answer.lines,
+        Default::default(),
     ))
 }
 

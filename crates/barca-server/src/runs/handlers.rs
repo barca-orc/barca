@@ -751,6 +751,56 @@ pub async fn output(
         ))
     };
     let partition = query.get("partition");
+    if query.get("versions").is_some_and(|v| v == "true") {
+        use barca_service::resolutions::Line;
+        if partition.is_some() {
+            return Err(ApiError::BadRequest(
+                "versions covers all output keys".into(),
+            ));
+        }
+        let run = view(&state, &run_id).await?;
+        if run.run.outcome.as_ref().map(Outcome::status) != Some(OutcomeStatus::Success) {
+            return Err(no_output());
+        }
+        if let Some(entry) = state.runs.registry.get(&run_id)
+            && !entry.cached_versions.is_empty()
+        {
+            return Ok(
+                Json(json!({"run_id":run_id,"versions":entry.cached_versions})).into_response(),
+            );
+        }
+        // The step summary collapses keys. Read the same run ledger as history --keys,
+        // including the versions resolved from cache, without exposing artifact paths.
+        let target = run
+            .run
+            .target
+            .as_deref()
+            .filter(|t| !t.contains(','))
+            .ok_or_else(no_output)?;
+        let snapshot = state.reads.snapshot_db().await?;
+        let mut versions = std::collections::BTreeMap::new();
+        let mut complete = true;
+        barca_service::resolutions::visit(
+            &snapshot.path,
+            &run_id,
+            Some(target),
+            |line| match line {
+                Line::Run(run) => complete &= run.recorded,
+                Line::Key(key) => match key.run_hash {
+                    Some(hash) if key.exact => {
+                        versions.insert(key.node_id, hash);
+                    }
+                    _ => complete = false,
+                },
+                Line::Node(node) => complete &= node.exact,
+            },
+        )
+        .await?;
+        if !complete || versions.is_empty() {
+            return Err(ApiError::Conflict("run lacks exact key versions".into()));
+        }
+        return Ok(Json(json!({"run_id": run_id, "versions": versions})).into_response());
+    }
     let live = state.runs.registry.get(&run_id).and_then(|r| {
         if r.status != RunStatus::Success {
             return None;

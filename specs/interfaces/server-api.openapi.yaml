@@ -2,8 +2,8 @@
 openapi: 3.1.0
 info:
   title: Barca current HTTP API
-  version: '44'
-  description: 'Normative current wire contract; specification version 44 is independent of package versions.
+  version: '45'
+  description: 'Normative current wire contract; specification version 45 is independent of package versions.
     Scope: registered barca-server routes and fallback responses. Authentication defaults off. Opt-in token mode requires a bearer token for every API method,
     including health, HEAD, ETag and SSE; read-only is an independent operating mode.
     Only exact UI static routes and GET /auth/status are public reads. POST /auth/bootstrap
@@ -4394,6 +4394,11 @@ paths:
               schema: *id005
       description: Only a successful run of one target has a final output. Pickle is application/octet-stream.
       parameters: &id032
+      - name: versions
+        in: query
+        description: Return a JSON object with run_id and versions mapping exact output step IDs to run hashes for the completed single-target run. Mutually exclusive with partition. Missing exact versions return 409.
+        schema:
+          type: boolean
       - name: partition
         in: query
         description: Exact key of a listed partition in a recent run. A successful keyed response includes X-Barca-Partitioned set to 1.

@@ -29,6 +29,7 @@ fn live(handle: &str) -> RunState {
     RunState {
         handle: handle.into(),
         db_run_id: None,
+        cached_versions: Default::default(),
         command: "get".into(),
         target: Some("first".into()),
         nodes: vec![],

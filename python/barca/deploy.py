@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -27,7 +28,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from barca.api import _find_binary
+from barca.api import BarcaError, _find_binary
 
 LIMIT = 32 * 1024 * 1024
 EMPTY = {"number": 0, "digest": None, "baseline": None}
@@ -166,14 +167,21 @@ def _result(root: Path, target: str, mode: str = "off", partition: str | None = 
     else:
         versions = {step["id"]: step["run_hash"] for step in run["steps"]}
         refs = [(None, output["_barca_artifact"])]
+    return _capture(
+        refs, versions, partition, lambda key, meta: _packs.read_any(root / meta["path"])
+    )
+
+
+def _capture(refs, versions, partition, read) -> dict:
     artifacts = []
     size = 0
     for key, meta in refs:
-        path = root / meta["path"]
         size += meta["size_bytes"]
         if size > LIMIT:
             raise ValueError("results exceed 32 MiB. Select fewer keys with --partition")
-        raw = _packs.read_any(path)
+        raw = read(key, meta)
+        if len(raw) != meta["size_bytes"]:
+            raise ValueError("artifact size changed during transfer")
         if key is None and meta["format"] == "json":
             value = json.loads(raw)
             return {"inputs_and_definitions": versions, "value": value, "content": _digest(value)}
@@ -193,38 +201,143 @@ def _result(root: Path, target: str, mode: str = "off", partition: str | None = 
     }
 
 
-def _import_input(work: Path, server: str, name: str) -> dict:
-    """Pin a server result only in this build's temporary workspace."""
+def _fetch_input(
+    work: Path, server: str, name: str, partition: str | None, trust_pickle: bool
+) -> dict:
+    """Read bytes and exact versions from one server run, including cached keys."""
+    from urllib.parse import quote, urlencode
+
+    from barca.client import _Connection
+
     if not name or name.startswith("-"):
         raise ValueError("invalid input name")
     env = _environment()
     if "BARCA_SERVER_TOKEN" in os.environ:
         env["BARCA_SERVER_TOKEN"] = os.environ["BARCA_SERVER_TOKEN"]
-    response = subprocess.run(
-        [_find_binary(), "get", name, "--server", server, "--json", "-o", "value"],
-        cwd=work,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    connection = _Connection(server, timeout=300)
+
+    def fetch(selection):
+        args = ["--partition", selection] if selection else []
+        return subprocess.run(
+            [_find_binary(), "get", name, "--server", server, "--json", *args],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+
+    response = fetch(partition)
+    if partition and response.returncode == 2 and "Drop --partition." in response.stderr:
+        # A scalar input shared by the selected target keys has no selector.
+        partition = None
+        response = fetch(None)
     if response.returncode:
         raise ValueError(response.stderr.strip())
     run = json.loads(response.stdout)
-    value = run["final_output"]
-    identity = _pin_input(work, name, value)
-    versions = {s["id"]: s["run_hash"] for s in run["steps"]}
-    if identity not in versions:
-        raise ValueError("input does not identify the same unpartitioned server asset")
-    return {"id": identity, "versions": versions, "content": _digest(value)}
+    output = run["final_output"]
+    if not output or "_barca_partitions" in output:
+        raise ValueError("input needs listed keys. Select fewer keys with --partition")
+    if "_barca_artifact" in output:
+        refs = [(None, output["_barca_artifact"])]
+    else:
+        refs = [(key, ref["_barca_artifact"]) for key, ref in sorted(output.items())]
+    endpoint = "/runs/" + quote(run["run_id"], safe="") + "/output"
+    if any("run_hash" not in step for step in run["steps"]):
+        ledger = json.loads(connection._send("GET", endpoint + "?versions=true"))
+        if ledger.get("run_id") != run["run_id"] or not ledger.get("versions"):
+            raise ValueError("server did not confirm exact input versions")
+        versions = ledger["versions"]
+    else:
+        versions = {step["id"]: step["run_hash"] for step in run["steps"]}
+
+    def read(key, meta):
+        if meta["format"] == "pickle" and not trust_pickle:
+            raise ValueError(
+                "pickle can execute code. Use --trust-pickle only with a trusted server"
+            )
+        query = "?" + urlencode({"partition": key}) if key is not None else ""
+        return connection._send("GET", endpoint + query, partitioned=key is not None)
+
+    return {**_capture(refs, versions, partition, read), "partition": partition}
 
 
-def _pin_input(work: Path, name: str, value: Any) -> str:
-    with tempfile.NamedTemporaryFile(suffix=".json") as f:
-        f.write(_encode(value))
-        f.flush()
-        pin = _run(work, "pin", name, "--from-file", f.name)
-    return pin["node_id"]
+def _pin_input(work: Path, name: str, result: dict) -> str:
+    """Reproduce the same temporary upload pins in the local build and replay."""
+    items: list[dict] = result.get("artifacts") or [{"key": None, "format": "json"}]
+    identities = set()
+    for item in items:
+        fmt = item["format"]
+        if fmt not in ("json", "parquet", "csv", "pickle"):
+            raise ValueError("unsupported input format")
+        key = item["key"]
+        target = name if key is None else f"{name}[{key}]"
+        with tempfile.NamedTemporaryFile(suffix=f".{fmt}") as f:
+            f.write(
+                _encode(result["value"])
+                if "value" in result
+                else base64.b64decode(item["data"], validate=True)
+            )
+            f.flush()
+            pin = _run(work, "pin", target, "--from-file", f.name)
+        step = pin["node_id"]
+        if step not in result["inputs_and_definitions"]:
+            raise ValueError("input does not identify the same server asset key")
+        identities.add(step.split("[", 1)[0])
+    if len(identities) != 1:
+        raise ValueError("expected one input asset")
+    return identities.pop()
+
+
+def _input_versions(node: str, versions: dict) -> dict:
+    return {
+        step: version
+        for step, version in versions.items()
+        if step == node or step.startswith(node + "[")
+    }
+
+
+def _import_inputs(
+    work: Path, server: str, names: list[str], partition: str | None, trust_pickle: bool
+) -> dict:
+    imported: dict[str, dict] = {}
+    pending: set[str] = set()
+
+    def load(name: str, selection: str | None) -> None:
+        if name in imported:
+            return
+        pending.add(name)
+        result = _fetch_input(work, server, name, selection, trust_pickle)
+        while True:
+            try:
+                identity = _pin_input(work, name, result)
+                break
+            except ValueError as error:
+                # The pin command validates runtime membership against a recorded
+                # source. Load that source first, then retry the same bytes.
+                try:
+                    detail = json.loads(str(error))
+                except ValueError:
+                    raise error from None
+                source = re.fullmatch(
+                    r"partition keys are unknown: run (\w+) first", detail.get("error", "")
+                )
+                if not source or detail.get("code") != 2 or source[1] in pending | imported.keys():
+                    raise
+                load(source[1], None)
+        pending.remove(name)
+        imported[name] = {
+            "id": identity,
+            "versions": _input_versions(identity, result["inputs_and_definitions"]),
+            "content": result["content"],
+            "partition": result["partition"],
+            # JSON sorts object keys. Replay needs membership sources first.
+            "order": len(imported),
+        }
+
+    for name in names:
+        load(name, partition)
+    return imported
 
 
 def build(
@@ -234,6 +347,7 @@ def build(
     *,
     server: str | None = None,
     inputs: list[str] | None = None,
+    trust_pickle: bool = False,
     publish_local: Path | None = None,
     partition: str | None = None,
 ) -> dict:
@@ -248,17 +362,21 @@ def build(
             raise ValueError("empty graph")
         if inputs and (not server or not targets):
             raise ValueError("--input requires --server and --target")
-        imported = {name: _import_input(work, server, name) for name in inputs or [] if server}
+        imported = (
+            _import_inputs(work, server, inputs or [], partition, trust_pickle) if server else {}
+        )
         mode = f"local:{publish_local.resolve()}" if publish_local else "off"
         results = {target: _result(work, target, mode, partition) for target in targets}
         for record in imported.values():
-            used = False
-            for result in results.values():
-                versions = result["inputs_and_definitions"]
-                if record["id"] in versions:
-                    used = True
+            used = {
+                step
+                for result in results.values()
+                for step in _input_versions(record["id"], result["inputs_and_definitions"])
+            }
             if not used:
                 raise ValueError("the chosen server input is outside the target graph")
+            if not used.issubset(record["versions"]):
+                raise ValueError("the server did not supply every input key used by the target")
     manifest = {"files": files, "graph": graph}
     bundle = {
         "parent": parent,
@@ -333,19 +451,25 @@ def _ids(graph: list[dict]) -> dict[str, str]:
 
 
 def _verify_results(work: Path, bundle: dict) -> None:
-    # A supplied JSON input has an upload hash on the laptop. Recreate that
+    # A supplied input has an upload hash on the laptop. Recreate that
     # exact boundary separately so validation never changes a live operator pin.
     with tempfile.TemporaryDirectory() as tmp:
         replay = Path(tmp)
         if bundle["imports"]:
             _write(replay, bundle["manifest"]["files"])
             (replay / "barca.toml").touch()
-        for name, record in bundle["imports"].items():
-            observed = _result(work, name)
+        for name, record in sorted(
+            bundle["imports"].items(), key=lambda item: item[1].get("order", 0)
+        ):
+            observed = _result(work, name, partition=record.get("partition"))
+            versions = observed["inputs_and_definitions"]
+            # Earlier scalar bundles also recorded the input's ancestors.
+            if "partition" in record:
+                versions = _input_versions(record["id"], versions)
             if (
                 observed["content"] != record["content"]
-                or observed["inputs_and_definitions"] != record["versions"]
-                or _pin_input(replay, name, observed["value"]) != record["id"]
+                or versions != record["versions"]
+                or _pin_input(replay, name, observed) != record["id"]
             ):
                 raise ValueError(f"upstream {name} changed. Pull current and recompute")
         for target, claimed in bundle["results"].items():
@@ -505,7 +629,10 @@ def publish(store: Path, bundle: dict) -> dict:
     assets = [n for n, k in _ids(manifest["graph"]).items() if k == "asset"]
     versions = {}
     for record in bundle["imports"].values():
-        versions[record["id"]] = record["versions"][record["id"]]
+        imported = _input_versions(record["id"], record["versions"])
+        if not imported:
+            raise ValueError("missing server input versions")
+        versions.update(imported)
     requests = []
     for target, result in bundle["results"].items():
         matches = [n for n in assets if target in (n, n.rsplit(":", 1)[-1])]
@@ -663,6 +790,11 @@ def main() -> None:
             cmd.add_argument("--parent", required=True)
             cmd.add_argument("--target", action="append", default=[])
             cmd.add_argument("--server")
+            cmd.add_argument(
+                "--trust-pickle",
+                action="store_true",
+                help="allow executable pickle inputs from this trusted server",
+            )
             cmd.add_argument("--input", action="append", default=[])
             cmd.add_argument("--publish-local", type=Path)
             cmd.add_argument("--partition", help="select result keys as in barca get --partition")
@@ -687,6 +819,7 @@ def main() -> None:
                 a.target,
                 server=a.server,
                 inputs=a.input,
+                trust_pickle=a.trust_pickle,
                 publish_local=a.publish_local,
                 partition=a.partition,
             )
@@ -713,6 +846,7 @@ def main() -> None:
             result = current(a.store)
         print(_encode(result).decode())
     except (
+        BarcaError,
         OSError,
         ValueError,
         KeyError,
